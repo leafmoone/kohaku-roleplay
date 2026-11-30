@@ -19,6 +19,7 @@ plugins:
   - name: roleplay
     module: kt_roleplay.runtime
     class: RoleplayPlugin
+    description: Character card and interactive novel/tavern roleplay runtime
 ui:
   sdk: '>=1,<2'
   entry: ui/index.js

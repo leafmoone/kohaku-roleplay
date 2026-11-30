@@ -188,6 +188,7 @@ class RoleplayPlugin(BasePlugin):
     """Creature-owned persona overlay or session-owned tavern play."""
 
     name = "roleplay"
+    description = "Character card and interactive novel/tavern roleplay runtime"
     prompt_renderers = frozenset({"kt_roleplay.choices"})
 
     def __init__(self, **options: object) -> None:
@@ -206,9 +207,12 @@ class RoleplayPlugin(BasePlugin):
         self._committed_choices: ChoicePrompt | None = None
         self._committed_image: ImagePart | None = None
         self._restore_feedback: Callable[[], None] | None = None
+        self._runtime_active = False
 
     async def on_load(self, context: PluginContext) -> None:
+        self._detach_runtime_hooks()
         self.binding = context
+        self._runtime_active = True
         self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
         agent = context.host_agent
         if self.mode == 'tavern' and agent is not None:
@@ -222,17 +226,20 @@ class RoleplayPlugin(BasePlugin):
             # KT 2.2.2 appends native results before draining input and queuing
             # feedback. Keep that settlement; defer queued player turns only
             # when a successful scene tool ends the model continuation.
+            if agent._collect_and_push_feedback is not finish_feedback:
+                return await original(controller, handles, handle_order, native_tool_call_ids, native_mode)
             drain, push = agent._drain_mid_turn_pending_inputs, controller.push_event
             owner = current_task()
             settled = False
-            withheld = False
+            withheld: TriggerEvent | None = None
 
             async def drain_input(active_controller) -> int:
                 nonlocal settled
                 marker = self._scene_feedback
                 if self._committed_prose is not None:
                     marker = ("rp_commit_scene", self._committed_prose)
-                if (current_task() is owner and active_controller is context.controller and marker is not None and handles
+                if (agent._collect_and_push_feedback is finish_feedback
+                        and current_task() is owner and active_controller is context.controller and marker is not None and handles
                         and (not native_mode or self._has_tool_result(controller.conversation.get_messages(), native_tool_call_ids.values(), *marker))):
                     settled = True
                     return 0
@@ -240,8 +247,9 @@ class RoleplayPlugin(BasePlugin):
 
             async def push_feedback(event: TriggerEvent) -> None:
                 nonlocal withheld
-                if current_task() is owner and settled and event.type == "tool_complete":
-                    withheld = True
+                if (agent._collect_and_push_feedback is finish_feedback
+                        and current_task() is owner and settled and event.type == "tool_complete"):
+                    withheld = event
                 else:
                     await push(event)
 
@@ -250,8 +258,14 @@ class RoleplayPlugin(BasePlugin):
             try:
                 again = await original(controller, handles, handle_order, native_tool_call_ids, native_mode)
             finally:
-                agent._drain_mid_turn_pending_inputs = drain
-                controller.push_event = push
+                if agent._drain_mid_turn_pending_inputs is drain_input:
+                    agent._drain_mid_turn_pending_inputs = drain
+                if controller.push_event is push_feedback:
+                    controller.push_event = push
+            if agent._collect_and_push_feedback is not finish_feedback:
+                if withheld is not None:
+                    await push(withheld)
+                return again
             self._scene_feedback = None
             if not withheld:
                 return again
@@ -332,6 +346,8 @@ class RoleplayPlugin(BasePlugin):
                     self.ui_emit("state", self.ui_state())
 
     def watch_reports(self, context) -> None:
+        if not self._runtime_active:
+            raise SceneError("The novel director's roleplay plugin is disabled")
         group = resolve_group_context(context, require_privileged=False)
         if not self.binding or resolve_story_director(group).agent is not self.binding.host_agent:
             raise ValueError("Reports must be collected by this graph's director")
@@ -390,7 +406,8 @@ class RoleplayPlugin(BasePlugin):
             self._save(play.model_copy(update={'legacy_reply_web': reply}).model_dump())
             self.ui_emit('state', self.ui_state())
 
-    async def on_unload(self) -> None:
+    def _detach_runtime_hooks(self) -> None:
+        self._runtime_active = False
         if self._legacy_reply_capture is not None:
             self._legacy_reply_capture.detach()
             if self.binding and self.binding.host_agent:
@@ -401,6 +418,17 @@ class RoleplayPlugin(BasePlugin):
         if self._restore_feedback is not None:
             self._restore_feedback()
             self._restore_feedback = None
+        self._scene_feedback = None
+        self._committed_prose = None
+        self._committed_choices = None
+        self._committed_image = None
+
+    def on_disable(self) -> None:
+        self._detach_runtime_hooks()
+
+    async def on_unload(self) -> None:
+        self._detach_runtime_hooks()
+        self.binding = None
 
     def presentation_contribution(self, context: PluginContext) -> str | None:
         if self.mode != "tavern" or not (self._record() or {}).get("enableStoryChoices", True):
