@@ -54,7 +54,13 @@ export const SelectionStudioPanel = {
 
     const lockSignature = computed(() => {
       const lock = props.selectionLock || {};
-      return JSON.stringify([lock.number, lock.start, lock.end, lock.selectedText]);
+      return JSON.stringify([
+        lock.number,
+        lock.start,
+        lock.end,
+        lock.selectedText,
+        lock.variantId || "",
+      ]);
     });
 
     watch(
@@ -115,7 +121,7 @@ export const SelectionStudioPanel = {
       generating.value = true;
       errorText.value = "";
       try {
-        const res = await props.onSuggest({
+        const suggestPayload = {
           number: lock.number,
           start: lock.cpStart,
           end: lock.cpEnd,
@@ -123,8 +129,21 @@ export const SelectionStudioPanel = {
           preset: activePreset.value,
           instruction: instruction.value.trim(),
           count: 2,
-        });
+        };
+        if (typeof lock.variantId === "string" && lock.variantId) {
+          suggestPayload.variantId = lock.variantId;
+        }
+        const res = await props.onSuggest(suggestPayload);
         if (seq !== suggestSeq || lockSignature.value !== sigSnap) return;
+        if (
+          typeof lock.variantId === "string" &&
+          lock.variantId &&
+          typeof res?.variantId === "string" &&
+          res.variantId &&
+          res.variantId !== lock.variantId
+        ) {
+          return;
+        }
         const list = Array.isArray(res?.candidates)
           ? res.candidates.filter((c) => typeof c === "string" && c.length > 0)
           : [];
@@ -151,13 +170,17 @@ export const SelectionStudioPanel = {
       applying.value = true;
       errorText.value = "";
       try {
-        await props.onApply({
+        const applyPayload = {
           number: lock.number,
           start: lock.cpStart,
           end: lock.cpEnd,
           expectedText: lock.selectedText,
           replacementText,
-        });
+        };
+        if (typeof lock.variantId === "string" && lock.variantId) {
+          applyPayload.variantId = lock.variantId;
+        }
+        await props.onApply(applyPayload);
       } catch (err) {
         if (seq === applySeq && lockSignature.value === sigSnap) {
           errorText.value = err?.response?.data?.detail?.message || err?.message || String(err);

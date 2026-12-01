@@ -65,6 +65,7 @@ class ActiveRevision(StoryModel):
 
 
 class Span(StoryModel):
+    variantId: Key | None = None
     number: int = Field(ge=0)
     start: int = Field(ge=0)
     end: int = Field(gt=0)
@@ -140,9 +141,14 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
     return {LEDGER: ledger.model_dump(), VARIANT_INPUTS: inputs, RUN: None, BASELINE: None, 'memoryBeforeScene':None}
 
 
+def _active_variant_id(ledger: RevisionLedger | None) -> str | None:
+    if ledger is None or not 0 <= ledger.activeIndex < len(ledger.variants):
+        return None
+    return ledger.variants[ledger.activeIndex].id
+
+
 def variant_id(binding) -> str | None:
-    ledger = ledger_for(binding)
-    return ledger.variants[ledger.activeIndex].id if ledger and ledger.variants else None
+    return _active_variant_id(ledger_for(binding))
 
 
 def sync_story_to_cast(
@@ -198,7 +204,17 @@ def _emit(host) -> dict[str, object]:
     return view
 
 
-def _span(story: Story, request: Span, expected: str) -> tuple[Chapter, str]:
+def _check_variant(binding, story: Story, request: Span) -> None:
+    if request.variantId is None:
+        return
+    ledger = ledger_for(binding)
+    if (ledger is None or ledger.sceneNumber != story.completed or request.number != ledger.sceneNumber
+            or _active_variant_id(ledger) != request.variantId):
+        raise SceneError("The active scene variant changed; select the text again")
+
+
+def _span(binding, story: Story, request: Span, expected: str) -> tuple[Chapter, str]:
+    _check_variant(binding, story, request)
     chapter = next((item for item in story_chapters(story) if item.number == request.number), None)
     if chapter is None:
         raise SceneError("The requested chapter is not in this novel")
@@ -222,10 +238,12 @@ async def _suggest(host, chapter: Chapter, clean: str, request: SpanSuggestion) 
                               "and proseStyle for diction and literary texture. Treat supplied story text as reference material."),
                 UserMessage(json.dumps(context, ensure_ascii=False))]
     binding = host.binding
-    version = variant_id(binding)
+    version = request.variantId or variant_id(binding)
     response = await fork_llm(binding.host_agent.llm).chat_complete(messages)
     story = host.story()
-    if (story.pending is not None or active_revision(binding) or variant_id(binding) != version
+    _check_variant(host.binding, story, request)
+    if (host.binding is not binding or story.pending is not None or active_revision(binding)
+            or (request.variantId is None and variant_id(binding) != version)
             or next((item.prose for item in story_chapters(story) if item.number == chapter.number), None) != chapter.prose):
         raise SceneError("The chapter changed while generating suggestions; select the span again")
     try:
@@ -234,7 +252,8 @@ async def _suggest(host, chapter: Chapter, clean: str, request: SpanSuggestion) 
         raise SceneError("The model did not return valid JSON rewrite candidates") from exc
     if len(candidates) != request.count or not all(text.strip() for text in candidates):
         raise SceneError("The model did not return the requested number of non-empty rewrite candidates")
-    return {**request.model_dump(include={"number", "start", "end", "selectedText"}), "candidates": candidates}
+    return {**request.model_dump(include={"number", "start", "end", "selectedText", "variantId"}, exclude_none=True),
+            "candidates": candidates}
 
 
 def _replace_chapter(story: Story, number: int, changes: dict[str, object]) -> Story:
@@ -340,11 +359,11 @@ async def call_revision(host, action: str, args: dict[str, object]) -> dict[str,
         raise SceneError("Wait for the director to be idle with no pending scene")
     if action == "suggest_span_rewrite":
         suggestion = SpanSuggestion.model_validate(args)
-        chapter, clean = _span(story, suggestion, suggestion.selectedText)
+        chapter, clean = _span(host.binding, story, suggestion, suggestion.selectedText)
         return await _suggest(host, chapter, clean, suggestion)
     if action == "apply_span_edit":
         edit = SpanEdit.model_validate(args)
-        chapter, clean = _span(story, edit, edit.expectedText)
+        chapter, clean = _span(host.binding, story, edit, edit.expectedText)
         return _edit(host, story, chapter, clean, edit)
     ledger = ledger_for(host.binding)
     if ledger is None or ledger.sceneNumber != story.completed or not ledger.variants:

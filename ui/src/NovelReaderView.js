@@ -344,6 +344,21 @@ export const NovelReaderView = {
       { immediate: true },
     );
 
+    function activeVariantIdForChapter(chapterNumber) {
+      const rev = revision.value;
+      if (!rev || rev.sceneNumber !== chapterNumber || !Array.isArray(rev.variants)) {
+        return null;
+      }
+      const active =
+        rev.variants.find((v) => v.index === rev.activeIndex) || rev.variants[rev.activeIndex];
+      return typeof active?.id === "string" && active.id ? active.id : null;
+    }
+
+    const activeRevisionVariantId = computed(() => {
+      const rev = revision.value;
+      return rev ? activeVariantIdForChapter(rev.sceneNumber) : null;
+    });
+
     watch(
       () => chapters.value.map((c) => `${c.number}:${c.cleanProse || c.prose}`).join("\u0000"),
       () => {
@@ -352,8 +367,23 @@ export const NovelReaderView = {
         const target = chapters.value.find((c) => c.number === lock.number);
         const clean = target ? target.cleanProse || target.prose || "" : "";
         if (!target || clean.slice(lock.start, lock.end) !== lock.selectedText) {
-          selectionLock.value = null;
-          selectionPreviewText.value = null;
+          clearSelectionStudio();
+        }
+      },
+    );
+
+    watch(
+      () => [
+        revision.value?.sceneNumber ?? null,
+        revision.value?.activeIndex ?? null,
+        activeRevisionVariantId.value,
+      ],
+      () => {
+        const lock = selectionLock.value;
+        if (!lock) return;
+        const currentVarId = activeVariantIdForChapter(lock.number);
+        if ((lock.variantId ?? null) !== currentVarId) {
+          clearSelectionStudio();
         }
       },
     );
@@ -431,6 +461,7 @@ export const NovelReaderView = {
         cpStart: utf16OffsetToCodePoint(cleanProse, lo),
         cpEnd: utf16OffsetToCodePoint(cleanProse, hi),
         selectedText,
+        variantId: activeVariantIdForChapter(chapterNumber),
       };
       selectionPreviewText.value = null;
       return true;
@@ -528,14 +559,108 @@ export const NovelReaderView = {
       selectionPreviewText.value = typeof nextText === "string" ? nextText : null;
     }
 
+    function selectionLockSignature(lock) {
+      if (!lock) return "";
+      return JSON.stringify([
+        lock.number,
+        lock.start,
+        lock.end,
+        lock.selectedText,
+        lock.variantId || "",
+      ]);
+    }
+
+    function currentReaderScopeKey() {
+      const sid = isDirectNovelOwner.value
+        ? String(currentScopeSessionId.value || "")
+        : String(activeSessionId.value || "");
+      const cid = isDirectNovelOwner.value ? "" : String(activeCreatureId.value || "root");
+      const rev = revision.value;
+      const revVarId = rev ? activeVariantIdForChapter(rev.sceneNumber) : null;
+      return JSON.stringify([
+        isDirectNovelOwner.value ? "direct" : "bridge",
+        sid,
+        cid,
+        rev?.sceneNumber ?? null,
+        revVarId || "",
+      ]);
+    }
+
+    let readerVariantEpoch = 0;
+    watch(
+      currentReaderScopeKey,
+      () => {
+        readerVariantEpoch += 1;
+      },
+      { flush: "sync" },
+    );
+
+    function canApplySpanStateReply(res, args, snap) {
+      if (
+        unmounted ||
+        readerVariantEpoch !== snap.epoch ||
+        currentReaderScopeKey() !== snap.scopeKey
+      ) {
+        return false;
+      }
+      if (
+        typeof args?.variantId === "string" &&
+        args.variantId &&
+        activeVariantIdForChapter(args.number) !== args.variantId
+      ) {
+        return false;
+      }
+      if (res && typeof res === "object" && res.mode === "novel") {
+        const replyRev = projectNovelView(res).revision;
+        const replyVarId =
+          replyRev && Array.isArray(replyRev.variants)
+            ? (
+                replyRev.variants.find((v) => v.index === replyRev.activeIndex) ||
+                replyRev.variants[replyRev.activeIndex]
+              )?.id || null
+            : null;
+        const curRev = revision.value;
+        const curVarId = curRev ? activeVariantIdForChapter(curRev.sceneNumber) : null;
+        if (
+          (replyRev?.sceneNumber ?? null) !== (curRev?.sceneNumber ?? null) ||
+          (replyVarId || "") !== (curVarId || "")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     async function handleSuggestSpan(payload) {
       return await callNovelOwner("suggest_span_rewrite", payload);
     }
 
     async function handleApplySpanEdit(payload) {
-      await callNovelOwner("apply_span_edit", payload);
-      clearSelectionStudio();
+      const epochSnap = readerVariantEpoch;
+      const scopeSnap = currentReaderScopeKey();
+      const lockSnap = selectionLock.value;
+      const lockSigSnap = selectionLockSignature(lockSnap);
+      const snap = { epoch: epochSnap, scopeKey: scopeSnap };
+
+      const res = await callNovelOwner("apply_span_edit", payload);
+      if (!canApplySpanStateReply(res, payload, snap)) {
+        return res;
+      }
+
+      // Only clear the selection studio if the active lock is still the exact one applied
+      // (avoid clearing a new selection the user made after our edit was already flushed).
+      if (
+        lockSnap &&
+        selectionLock.value === lockSnap &&
+        selectionLockSignature(selectionLock.value) === lockSigSnap
+      ) {
+        clearSelectionStudio();
+      }
+      // Notify success whenever we remain in the exact same scope/epoch and the reply was
+      // accepted—even if Vue's chapter-prose watcher already cleared selectionLock to null
+      // in an earlier microtask after owner.state / bridgedState updated.
       notify(t("selectionStudioAppliedToast"), "success");
+      return res;
     }
 
     function toggleRewriteDrawer() {
@@ -916,9 +1041,19 @@ export const NovelReaderView = {
     }
 
     async function callNovelOwner(action, args) {
+      const isSpanApply = action === "apply_span_edit";
+      const snap = {
+        epoch: readerVariantEpoch,
+        scopeKey: currentReaderScopeKey(),
+      };
       if (isDirectNovelOwner.value) {
         const res = await owner.call(action, args);
-        if (res && typeof res === "object" && res.mode === "novel") {
+        if (
+          res &&
+          typeof res === "object" &&
+          res.mode === "novel" &&
+          (!isSpanApply || canApplySpanStateReply(res, args, snap))
+        ) {
           owner.state.value = res;
         }
         return res;
@@ -940,7 +1075,14 @@ export const NovelReaderView = {
         },
       });
       const result = resp?.data?.result ?? null;
-      if (result && typeof result === "object" && result.mode === "novel") {
+      if (
+        result &&
+        typeof result === "object" &&
+        result.mode === "novel" &&
+        activeSessionId.value === sid &&
+        (activeCreatureId.value || "root") === cid &&
+        (!isSpanApply || canApplySpanStateReply(result, args, snap))
+      ) {
         bridgedState.value = result;
       }
       return result;
@@ -1295,6 +1437,7 @@ export const NovelReaderView = {
       chapterParagraphs,
       paragraphSegments,
       isRevisionChapter,
+      activeVariantIdForChapter,
       activeVariantLabel,
       lockSelectionSpan,
       handleStageSelection,
