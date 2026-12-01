@@ -2,6 +2,7 @@ import { defineExtension } from "@kohakuterrarium/ui-sdk";
 
 import { CardLibraryView } from "./src/CardLibraryView.js";
 import { ChoiceBlock } from "./src/ChoiceBlock.js";
+import { DiceBlock } from "./src/DiceBlock.js";
 import { NovelBookPanel } from "./src/NovelBookPanel.js";
 import { NovelReaderView } from "./src/NovelReaderView.js";
 import { RoleplayDockPanel } from "./src/RoleplayDockPanel.js";
@@ -66,4 +67,5 @@ export default defineExtension((kt) => {
   kt.registerPanel("roleplay", RoleplaySurface);
   kt.registerPanel("gameplay", RoleplayMiniSurface);
   kt.registerMessageRenderer("choices", ChoiceBlock);
+  kt.registerMessageRenderer("dice", DiceBlock);
 });

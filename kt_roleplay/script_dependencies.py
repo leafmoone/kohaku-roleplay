@@ -88,7 +88,7 @@ def _schema_helper(root: Node, source: bytes) -> bool:
         if statement.type != 'import_statement':
             continue
         spec = _literal(statement.child_by_field_name('source'), source)
-        if _kind(spec, False) != 'https' or urlsplit(spec).path.rsplit('/', 1)[-1] not in ('mvu_zod.js', 'mvu_zod.mjs'):
+        if not isinstance(spec, str) or _kind(spec, False) != 'https' or urlsplit(spec).path.rsplit('/', 1)[-1] not in ('mvu_zod.js', 'mvu_zod.mjs'):
             continue
         for clause in statement.named_children:
             if clause.type != 'import_clause':

@@ -8,13 +8,13 @@ import sys
 from pathlib import Path
 from typing import Protocol
 
-from kohakuterrarium.modules.tool.base import BaseTool, ExecutionMode, ToolResult
+from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .card_scripts import CardScript, ScriptButton
 from .mvu import validate_updated_values
 from .script_values import CardScriptError, assert_js_numbers, validated_script_values
-from .script_vm import OPENING_SCHEMA_RESULT_BYTES
+from .tool_base import DirectTool
 
 
 def effective_buttons(script: CardScript, appended: list[ScriptButton]) -> list[ScriptButton]:
@@ -39,15 +39,15 @@ def _run_worker(script: CardScript, values: dict[str, JsonValue], event: str, ar
     return _worker_result(data)
 
 
-def _worker_result(data: dict, *, mvu: bool = False, schema: bool = False) -> dict:
+def _worker_result(data: dict, *, mvu: bool = False) -> dict:
     try:
         payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode("ascii")
         worker = Path(__file__).with_name("script_vm.py").resolve()
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
-        argv = [sys.executable, '-I', '-B', str(worker)] + (['mvu'] if mvu else ['schema'] if schema else [])
-        process = subprocess.run(argv, cwd=worker.parent, env=env,
+        argv = [sys.executable, '-I', '-B', str(worker)] + (['mvu'] if mvu else [])
+        process = subprocess.run(argv, cwd=worker.parent, env=env, check=False,
                                  input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3.0 if mvu else 2.0)
-        if process.returncode or (schema and len(process.stdout) > OPENING_SCHEMA_RESULT_BYTES):
+        if process.returncode:
             raise CardScriptError("Card script worker stopped without a result")
         result = json.loads(process.stdout)
     except subprocess.TimeoutExpired as exc:
@@ -61,9 +61,7 @@ def _worker_result(data: dict, *, mvu: bool = False, schema: bool = False) -> di
                   "unsupported_api": "Card script referenced an unavailable JavaScript or Tavern Helper API"}
         if mvu and status == 'invalid_update':
             raise CardScriptError(result['reason'])
-        if schema and status == 'script_error':
-            raise CardScriptError('The selected opening schema failed; no derived state was saved')
-        raise CardScriptError(reason.get(status, "Card script used an unsupported API or failed"))
+        raise CardScriptError(reason.get(str(status), "Card script used an unsupported API or failed"))
     return result
 
 
@@ -132,10 +130,9 @@ class ScriptHost(Protocol):
     async def invoke_card_script(self, script_id: str, args: JsonValue) -> None: ...
 
 
-class RunCardScript(BaseTool):
-    tool_name = "rp_run_card_script"
-    description = "Run one approved, named current-tavern card script by ID with JSON data. Do not send code or URLs."
-    execution_mode = ExecutionMode.DIRECT
+class RunCardScript(DirectTool):
+    tool_id = "rp_run_card_script"
+    tool_description = "Run one approved, named current-tavern card script by ID with JSON data. Do not send code or URLs."
 
     def __init__(self, host: ScriptHost):
         super().__init__()
@@ -144,7 +141,7 @@ class RunCardScript(BaseTool):
     def get_parameters_schema(self) -> dict:
         return ScriptToolArgs.model_json_schema()
 
-    async def _execute(self, args: dict) -> ToolResult:
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         call = ScriptToolArgs.model_validate(args)
         await self.host.invoke_card_script(call.scriptId, call.args)
         return ToolResult(output="Card script ran in this tavern. Its validated state updates were applied.")

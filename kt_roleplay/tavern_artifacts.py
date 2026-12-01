@@ -58,10 +58,11 @@ def inspect_tavern_artifacts(book: dict | None) -> list[Artifact]:
     for name, text in _entry_texts(book):
         texts.setdefault(name, []).append(text)
     found: list[Artifact] = []
-    for kind, key, model, versions in (
+    profiles: tuple[tuple[Literal['gamelogic','statusmenu'], str, type[_GameRegistry | _MenuRegistry], set[str]], ...] = (
         ('gamelogic', '[GameLogicPack:Registry]', _GameRegistry, {'1.0', '1.1'}),
         ('statusmenu', '[StatusMenuPack:Registry]', _MenuRegistry, {'1.0'}),
-    ):
+    )
+    for kind,key,model,versions in profiles:
         if key not in texts:
             continue
         row: Artifact = {'kind': kind, 'id': None, 'version': None, 'format': None,

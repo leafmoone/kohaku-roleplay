@@ -197,6 +197,7 @@ class CardCatalog(UIOwnerMixin):
                         or not isinstance(url, str) or not 0 < len(url) <= 2048
                         or ("parentUrl" in args and (not isinstance(parent, str) or not 0 < len(parent) <= 2048))):
                     raise OwnerArgumentError("Confirm the card and one module URL from its saved opening page or parent module")
+                assert parent is None or isinstance(parent,str)
                 module = await asyncio.to_thread(snapshot_opening_module, directory, _id(args), url, parent_url=parent)
                 return {"openingModule": module}
             if action == "import":

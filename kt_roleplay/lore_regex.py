@@ -9,7 +9,7 @@ try:
 except ImportError:  # --no-deps installations can still use literal keywords.
     regex = None
 
-_DELIMITED = re.compile(r"/(.+)/([a-zA-Z]*)", re.S)
+_DELIMITED = re.compile(r"/(.+)/([a-zA-Z]*)", re.DOTALL)
 _REPEAT = re.compile(r"(?<!\\)\{([0-9]+)(?:,([0-9]*))?\}")
 _EXTENSION = re.compile(r"\(\?(?![:=!]|<[=!])|\(\*|\)\{")
 _MAX_PATTERN = 256

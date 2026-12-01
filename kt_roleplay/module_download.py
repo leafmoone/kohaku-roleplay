@@ -1,10 +1,10 @@
 """Fetch one reviewed JavaScript module without a proxy, redirect, or second DNS lookup."""
 
-from http.client import HTTPException, HTTPSConnection
-from ipaddress import ip_address
 import re
 import socket
 import ssl
+from http.client import HTTPException, HTTPSConnection
+from ipaddress import ip_address
 from time import monotonic
 from urllib.parse import quote, urlsplit
 

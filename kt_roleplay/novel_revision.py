@@ -12,6 +12,8 @@ from kohakuterrarium.terrarium.tools.context import (
 )
 from pydantic import Field, ValidationError
 
+from .director_state import AuthorNote, ObjectiveItem
+from .memory_tables import MemoryTableStore
 from .novel import (
     Chapter,
     CharacterSheet,
@@ -57,6 +59,9 @@ class VariantInput(StoryModel):
 class ActiveRevision(StoryModel):
     mode: Literal["director_rewrite", "full_rerun"]
     instruction: str
+    owner_note: AuthorNote | None = None
+    owner_objectives: list[ObjectiveItem] | None = None
+    owner_memory: MemoryTableStore | None = None
 
 
 class Span(StoryModel):
@@ -122,6 +127,8 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
     else:
         captured = binding.get_state(BASELINE) if before.pending else None
         baseline = Story.model_validate(captured) if captured is not None else before.model_copy(update={"pending": None})
+        if (memory_before := binding.get_state('memoryBeforeScene')) is not None:
+            baseline=baseline.model_copy(update={'memory_tables':MemoryTableStore.model_validate(memory_before)})
         ledger = RevisionLedger(sceneNumber=final.completed, baseline=baseline, lastPlayerInput=binding.get_state(PLAYER_INPUT) or "")
         stored_inputs = {}
     variant = SceneVariant(id=uuid4().hex, mode=run.mode if run else "initial", instruction=run.instruction if run else "", story=final)
@@ -130,7 +137,7 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
     inputs = {item.id: stored_inputs[item.id] for item in variants if item.id in stored_inputs}
     inputs[variant.id] = VariantInput(dispatchedScene=before.pending, lastPlayerInput=ledger.lastPlayerInput).model_dump()
     ledger = ledger.model_copy(update={"variants": variants, "activeIndex": len(variants) - 1, "dispatchedScene": before.pending})
-    return {LEDGER: ledger.model_dump(), VARIANT_INPUTS: inputs, RUN: None, BASELINE: None}
+    return {LEDGER: ledger.model_dump(), VARIANT_INPUTS: inputs, RUN: None, BASELINE: None, 'memoryBeforeScene':None}
 
 
 def variant_id(binding) -> str | None:
@@ -138,12 +145,32 @@ def variant_id(binding) -> str | None:
     return ledger.variants[ledger.activeIndex].id if ledger and ledger.variants else None
 
 
-def sync_story_to_cast(host, target_story: Story, reset_scene_markers_above: int | None = None,
-                       *, metadata: dict[str, object] | None = None) -> None:
+def sync_story_to_cast(
+    host,
+    target_story: Story,
+    reset_scene_markers_above: int | None = None,
+    *,
+    metadata: dict[str, object] | None = None,
+) -> None:
     binding = host.binding
     store = binding.session_store
     group = resolve_group_context(binding.host_agent.executor._build_tool_context())
-    rows = [(binding._state_key(key), value) for key, value in {"novel": target_story.model_dump(), **(metadata or {})}.items()]
+    # A stale editor from the old variant must not match the restored snapshot's revision.
+    revision = max(host.story().memory_tables.revision, target_story.memory_tables.revision) + 1
+    target_story = target_story.model_copy(
+        update={"memory_tables": target_story.memory_tables.model_copy(update={"revision": revision})}
+    )
+    values = dict(metadata or {})
+    if LEDGER in values and values.get(RUN) is None:
+        # The selected variant and the live story must expose the same optimistic revision.
+        ledger = RevisionLedger.model_validate(values[LEDGER])
+        versions = list(ledger.variants)
+        versions[ledger.activeIndex] = versions[ledger.activeIndex].model_copy(update={"story": target_story})
+        values[LEDGER] = ledger.model_copy(update={"variants": versions}).model_dump()
+    rows = [
+        (binding._state_key(key), value)
+        for key, value in {"novel": target_story.model_dump(), "memoryBeforeScene": None, **values}.items()
+    ]
     children = []
     for actor in target_story.cast:
         node = resolve_group_target(group, actor).agent.plugins.get_plugin("roleplay")
@@ -288,8 +315,19 @@ def _restore_unfinished(host, ledger: RevisionLedger) -> bool:
     run = active_revision(host.binding)
     if run is None or (run.mode == "full_rerun" and host.story().pending is not None):
         return False
-    sync_story_to_cast(host, ledger.variants[ledger.activeIndex].story,
-                       metadata={LEDGER: ledger.model_dump(), RUN: None, BASELINE: None})
+    variants = list(ledger.variants)
+    selected = variants[ledger.activeIndex]
+    overrides = {}
+    if run.owner_note is not None:
+        overrides['author_note'] = run.owner_note
+    if run.owner_objectives is not None:
+        overrides['objectives'] = run.owner_objectives
+    if run.owner_memory is not None:
+        overrides['memory_tables'] = run.owner_memory
+    restored = selected.story.model_copy(update=overrides)
+    variants[ledger.activeIndex] = selected.model_copy(update={'story': restored})
+    ledger = ledger.model_copy(update={'variants':variants})
+    sync_story_to_cast(host, restored, metadata={LEDGER: ledger.model_dump(), RUN: None, BASELINE: None})
     host.can_open_scene = False
     _emit(host)
     return True

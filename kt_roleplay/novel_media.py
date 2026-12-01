@@ -27,12 +27,12 @@ def media_pool(binding, members: list[CastMember]) -> list[dict[str, str]]:
     if any(member.media for member in members):
         group = resolve_group_context(binding.host_agent.executor._build_tool_context())
         session = quote(group.caller.graph_id, safe="")
-    for member in members:
-        for asset in member.media:
-            actor = quote(member.actor, safe="")
-            url = f"/api/ext/kohaku-roleplay/novel-media/{session}/{actor}?key={quote(asset.key, safe='')}"
-            rows.append({"key": f"{member.actor}:{asset.key}", "actor": member.actor, "cardId": member.cardId,
-                         "name": asset.name, "url": url})
+        for member in members:
+            for asset in member.media:
+                actor = quote(member.actor, safe="")
+                url = f"/api/ext/kohaku-roleplay/novel-media/{session}/{actor}?key={quote(asset.key, safe='')}"
+                rows.append({"key": f"{member.actor}:{asset.key}", "actor": member.actor, "cardId": member.cardId,
+                             "name": asset.name, "url": url})
     store = binding.session_store
     directory = store.artifacts_dir / "novel-media"
     names = binding.get_state("novelMediaNames") or {}

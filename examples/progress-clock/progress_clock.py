@@ -26,10 +26,21 @@ class Advance(BaseModel):
     expectedFilled: int = Field(ge=0, le=20)
 
 
+CLOCK_TOOL = 'rp_pack_progress_clock_tick'
+
+
 class ClockTool(BaseTool):
-    tool_name = 'rp_pack_progress_clock_tick'
-    description = 'Read the current progress clock or advance it one segment after a completed milestone.'
-    execution_mode = ExecutionMode.DIRECT
+    @property
+    def tool_name(self) -> str:
+        return CLOCK_TOOL
+
+    @property
+    def description(self) -> str:
+        return 'Read the current progress clock or advance it one segment after a completed milestone.'
+
+    @property
+    def execution_mode(self) -> ExecutionMode:
+        return ExecutionMode.DIRECT
 
     def __init__(self, plugin):
         super().__init__()
@@ -38,7 +49,7 @@ class ClockTool(BaseTool):
     def get_parameters_schema(self):
         return Move.model_json_schema()
 
-    async def _execute(self, args: dict) -> ToolResult:
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         move = Move.model_validate(args)
         view = self.plugin.ui_state()
         if not view['active']:
@@ -50,20 +61,23 @@ class ClockTool(BaseTool):
 
 class ProgressClock(BasePlugin):
     name = 'progress-clock'
-    roleplay_tool_names = frozenset({ClockTool.tool_name})
+    roleplay_tool_names = frozenset({CLOCK_TOOL})
 
     async def on_load(self, context: PluginContext) -> None:
         self.context = context
         self._clock_scope = uuid4().hex
 
-    def contribute_tools(self):
+    def contribute_tools(self) -> list[BaseTool]:
         return [ClockTool(self)]
 
     def validate_roleplay_settings(self, settings: dict) -> None:
         Clock.model_validate(settings)
 
     def ui_state(self) -> dict:
-        plugins = self.context.host_agent.plugins
+        agent = self.context.host_agent
+        if agent is None:
+            return {'active': False}
+        plugins = agent.plugins
         roleplay = plugins.get_plugin('roleplay') if plugins.is_enabled('roleplay') else None
         settings = roleplay.gameplay_settings(self.name) if roleplay else None
         if settings is None:

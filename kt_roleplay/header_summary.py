@@ -6,14 +6,19 @@ MAX_HEADER_PINS = 8
 def header_summary(view: dict[str, object], pinned: list[str]) -> dict[str, object]:
     candidates = {}
     panels = view.get("nativePanels", [])
+    assert isinstance(panels,list)
     for panel in panels:
         if panel["type"] in ("meter", "inventory", "quest"):
             key = "panel:" + panel["id"]
             candidates[key] = {**panel, "id": key}
-    for field in view.get("stateFields", []):
+    fields = view.get("stateFields", [])
+    assert isinstance(fields,list)
+    for field in fields:
         key = "field:" + field["key"]
         candidates[key] = {**field, "id": key}
-    for variable in (view.get("mvu") or {}).get("values", []):
+    mvu = view.get("mvu") or {}
+    assert isinstance(mvu,dict)
+    for variable in mvu.get("values", []):
         key = "mvu:" + variable["id"]
         candidates[key] = {**variable, "id": key, "type": "mvu"}
     return {"options": [{"id": item["id"], "label": item["label"], "type": item["type"]}

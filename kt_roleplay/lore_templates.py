@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .script_dependencies import scan_modules
 
-_TAG = re.compile(r'<%([_#=-]?)(.*?)([_-]?)%>', re.S)
+_TAG = re.compile(r'<%([_#=-]?)(.*?)([_-]?)%>', re.DOTALL)
 _IF = re.compile(r'@@if[ \t]+([^\r\n]+)(?:\r?\n|\Z)')
 _TOKEN = re.compile(r'''//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|(?P<player>\??\.<user>)''')
 
@@ -90,7 +90,7 @@ def render_templates(texts: list[str], values: dict, player: str) -> tuple[dict[
         worker = Path(__file__).with_name('script_vm.py')
         env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ}
         try:
-            result = subprocess.run([sys.executable, '-I', '-B', str(worker), 'lore'], cwd=worker.parent, env=env,
+            result = subprocess.run([sys.executable, '-I', '-B', str(worker), 'lore'], cwd=worker.parent, env=env, check=False,
                                     input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
             wire = result.stdout
         except subprocess.TimeoutExpired as exc:

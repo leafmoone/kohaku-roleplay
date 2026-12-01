@@ -22,12 +22,15 @@ import {
 import { CardMediaGallery } from "./CardMediaGallery.js";
 import { CardWebPanel } from "./CardWebPanel.js";
 import { CharacterSheetView } from "./CharacterSheetView.js";
+import { DirectorControls } from "./DirectorControls.js";
+import { MemoryTablesPanel, compareIsoTimestamps } from "./MemoryTablesPanel.js";
 import { MvuPanel } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PortraitFrame } from "./PortraitFrame.js";
 import { RoleplayHeaderSummary } from "./RoleplayHeaderSummary.js";
 import { StateFieldsView } from "./StateFieldsView.js";
+import { TelemetryPanel } from "./TelemetryPanel.js";
 import { allocateOverlayHostId, openNovelReaderModal } from "./readerState.js";
 import { useRoleplayText } from "./strings.js";
 
@@ -63,12 +66,15 @@ export const RoleplayDockPanel = {
     CardMediaGallery,
     CardWebPanel,
     CharacterSheetView,
+    DirectorControls,
+    MemoryTablesPanel,
     MvuPanel,
     NativePanels,
     NovelReaderModalHost,
     PortraitFrame,
     RoleplayHeaderSummary,
     StateFieldsView,
+    TelemetryPanel,
   },
   setup() {
     const owner = useOwner();
@@ -181,10 +187,32 @@ export const RoleplayDockPanel = {
       if (typeof bookId !== "string" || !bookId) return null;
       return catalogWorldbooks.value.find((wb) => wb.id === bookId) || null;
     });
+    const novelView = computed(() => projectNovelView(state.value));
     const tavernStateFields = computed(() => normalizeStateFields(state.value.stateFields));
     const tavernScopeKey = computed(() =>
       JSON.stringify([session.value?.id, creature.value?.name, state.value.cardId]),
     );
+    const memoryScopeKey = computed(() => {
+      const rev = novelView.value?.revision;
+      const activeVariant =
+        rev && Array.isArray(rev.variants)
+          ? rev.variants[rev.activeIndex]?.id || String(rev.activeIndex ?? "")
+          : "";
+      return JSON.stringify([
+        session.value?.id || "",
+        creature.value?.name || "",
+        mode.value,
+        state.value.cardId || "",
+        rev?.sceneNumber ?? "",
+        activeVariant,
+      ]);
+    });
+    // Monotonic generation counter prevents stale RPC replies from passing
+    // across an A -> B -> A session/variant round-trip.
+    let memoryScopeGen = 0;
+    watch(memoryScopeKey, () => {
+      memoryScopeGen += 1;
+    });
     const mvuPublicSignature = computed(() => {
       const selected = state.value.mvu?.selected;
       if (!Array.isArray(selected)) return "[]";
@@ -195,9 +223,115 @@ export const RoleplayDockPanel = {
       return JSON.stringify(ids);
     });
     const saveMvuSelection = (ids) => owner.call("set_mvu_public", { ids });
+    const fetchMvuTree = () => owner.call("get_mvu_tree", {});
+    const editMvuValue = async (payload) => {
+      const res = await owner.call("edit_mvu_value", payload);
+      if (res && res.state && typeof res.state === "object") {
+        owner.state.value = res.state;
+      }
+      return res;
+    };
+    const rollbackMvu = async (payload) => {
+      const res = await owner.call("rollback_mvu", payload);
+      if (res && res.state && typeof res.state === "object") {
+        owner.state.value = res.state;
+      }
+      return res;
+    };
+    const setMvuSettings = async (payload) => {
+      const nextView = await owner.call("set_mvu_settings", payload);
+      if (nextView && typeof nextView === "object") {
+        owner.state.value = nextView;
+      }
+      return nextView;
+    };
+    const retryMvuFork = async (payload) => {
+      const res = await owner.call("retry_mvu_fork", payload);
+      if (res && res.state && typeof res.state === "object") {
+        owner.state.value = res.state;
+      } else if (res && typeof res === "object" && typeof res.mode === "string") {
+        owner.state.value = res;
+      }
+      return res;
+    };
+    const fetchPromptTelemetry = () => owner.call("get_prompt_telemetry", {});
+    const applyStateReply = (res) => {
+      if (res && res.state && typeof res.state === "object") {
+        owner.state.value = res.state;
+      } else if (res && typeof res === "object" && typeof res.mode === "string") {
+        owner.state.value = res;
+      }
+      return res;
+    };
+    const mergeMemoryStateReply = (res) => {
+      const nextState =
+        res && res.state && typeof res.state === "object"
+          ? res.state
+          : null;
+      const curState = owner.state.value;
+      if (!nextState) return res;
+      if (!curState || typeof curState !== "object") {
+        owner.state.value = nextState;
+        return res;
+      }
+      const curSummary = curState.memoryTablesSummary || null;
+      const nextSummary = nextState.memoryTablesSummary || null;
+      if (!nextSummary || typeof nextSummary !== "object") {
+        return res;
+      }
+      const curRev = Number.isInteger(curSummary?.revision) ? curSummary.revision : -1;
+      const nextRev = Number.isInteger(nextSummary?.revision) ? nextSummary.revision : -1;
+      // Only merge a strictly non-regressing memoryTablesSummary slice.
+      // All other slices (authorNote, objectives, worldbook bindings, etc.) remain
+      // authoritative via host pushes / on-demand refreshes so concurrent edits never roll back.
+      if (curRev >= 0 && nextRev >= 0 && nextRev < curRev) {
+        return res;
+      }
+      const shouldMergeSummary =
+        nextRev > curRev ||
+        (nextRev === curRev &&
+          (!curSummary?.lastAttempt ||
+            (nextSummary.lastAttempt &&
+              compareIsoTimestamps(nextSummary.lastAttempt.at, curSummary.lastAttempt.at) >= 0)));
+      if (shouldMergeSummary) {
+        owner.state.value = { ...curState, memoryTablesSummary: nextSummary };
+      }
+      return res;
+    };
+    const saveAuthorNote = async (payload) =>
+      applyStateReply(await owner.call("set_author_note", payload));
+    const upsertObjective = async (payload) =>
+      applyStateReply(await owner.call("upsert_objective", payload));
+    const deleteObjective = async (payload) =>
+      applyStateReply(await owner.call("delete_objective", payload));
+    const callMemoryScoped = async (action, payload) => {
+      const genSnap = memoryScopeGen;
+      const scopeSnap = memoryScopeKey.value;
+      const res = await owner.call(action, payload);
+      if (memoryScopeGen !== genSnap || memoryScopeKey.value !== scopeSnap) return null;
+      return mergeMemoryStateReply(res);
+    };
+    const fetchMemoryTables = async () => {
+      const genSnap = memoryScopeGen;
+      const scopeSnap = memoryScopeKey.value;
+      const res = await owner.call("get_memory_tables", {});
+      if (memoryScopeGen !== genSnap || memoryScopeKey.value !== scopeSnap) return null;
+      return res;
+    };
+    const initDefaultMemoryTables = (payload) =>
+      callMemoryScoped("init_default_memory_tables", payload);
+    const saveMemoryTableSchema = (payload) =>
+      callMemoryScoped("save_memory_table_schema", payload);
+    const mutateMemoryRows = (payload) =>
+      callMemoryScoped("mutate_memory_rows", payload);
+    const setMemoryTableSettings = (payload) =>
+      callMemoryScoped("set_memory_table_settings", payload);
+    const retryMemoryFork = (payload) =>
+      callMemoryScoped("retry_memory_fork", payload);
+    const archiveMemoryRow = (payload) =>
+      callMemoryScoped("archive_memory_row", payload);
     const chooseNativeOption = (panelId, index) =>
       owner.call("choose_panel_option", { panelId, index });
-    const novelView = computed(() => projectNovelView(state.value));
     const novelActorNameMap = computed(() => {
       const map = new Map();
       if (novelView.value.player) {
@@ -1150,8 +1284,25 @@ export const RoleplayDockPanel = {
       selectedSlotEntryIndex,
       tavernStateFields,
       tavernScopeKey,
+      memoryScopeKey,
       mvuPublicSignature,
       saveMvuSelection,
+      fetchMvuTree,
+      editMvuValue,
+      rollbackMvu,
+      setMvuSettings,
+      retryMvuFork,
+      fetchPromptTelemetry,
+      saveAuthorNote,
+      upsertObjective,
+      deleteObjective,
+      fetchMemoryTables,
+      initDefaultMemoryTables,
+      saveMemoryTableSchema,
+      mutateMemoryRows,
+      setMemoryTableSettings,
+      retryMemoryFork,
+      archiveMemoryRow,
       chooseNativeOption,
       sessionWorldbookDiag,
       cardLoreDiag,
@@ -1421,6 +1572,39 @@ export const RoleplayDockPanel = {
               </div>
             </div>
 
+            <DirectorControls
+              :key="'novel-dir:' + tavernScopeKey"
+              :author-note="state.authorNote || null"
+              :objectives="state.objectives || []"
+              :save-author-note="saveAuthorNote"
+              :upsert-objective="upsertObjective"
+              :delete-objective="deleteObjective"
+              :disabled="busy"
+            />
+
+            <MemoryTablesPanel
+              :key="'novel-mem:' + memoryScopeKey"
+              :scope-key="memoryScopeKey"
+              :summary="state.memoryTablesSummary || null"
+              :catalog-worldbooks="catalogWorldbooks"
+              :fetch-tables="fetchMemoryTables"
+              :init-default-tables="initDefaultMemoryTables"
+              :save-table-schema="saveMemoryTableSchema"
+              :mutate-rows="mutateMemoryRows"
+              :set-settings="setMemoryTableSettings"
+              :retry-fork="retryMemoryFork"
+              :archive-row="archiveMemoryRow"
+              :on-library-mutated="loadCatalogWorldbooks"
+              :disabled="busy"
+            />
+
+            <TelemetryPanel
+              :key="'novel-tel:' + tavernScopeKey"
+              :summary="state.telemetrySummary || null"
+              :fetch-telemetry="fetchPromptTelemetry"
+              :disabled="busy"
+            />
+
             <div v-if="novelLatestDisplayProse" class="ktrp-field-block" data-testid="kt-rp-novel-latest-prose">
               <h4>{{ t('novelLatestChapterTitle') }}</h4>
               <p class="ktrp-quote-box ktrp-pre">{{ novelLatestDisplayProse }}</p>
@@ -1554,15 +1738,6 @@ export const RoleplayDockPanel = {
           />
 
           <div
-            v-if="state.openingGameplayIssue"
-            class="ktrp-banner ktrp-banner--info"
-            role="status"
-            data-testid="kt-rp-opening-gameplay-issue"
-          >
-            <span>{{ state.openingGameplayIssue }}</span>
-          </div>
-
-          <div
             v-if="tavernStateFields.length"
             class="ktrp-card-box"
             data-testid="kt-rp-tavern-state-card"
@@ -1585,6 +1760,44 @@ export const RoleplayDockPanel = {
             :key="tavernScopeKey"
             :mvu="state.mvu"
             :save-selection="saveMvuSelection"
+            :fetch-tree="fetchMvuTree"
+            :edit-value="editMvuValue"
+            :rollback-mvu="rollbackMvu"
+            :set-mvu-settings="setMvuSettings"
+            :retry-mvu-fork="retryMvuFork"
+            :disabled="busy"
+          />
+
+          <DirectorControls
+            :key="'tavern-dir:' + tavernScopeKey"
+            :author-note="state.authorNote || null"
+            :objectives="state.objectives || []"
+            :save-author-note="saveAuthorNote"
+            :upsert-objective="upsertObjective"
+            :delete-objective="deleteObjective"
+            :disabled="busy"
+          />
+
+          <MemoryTablesPanel
+            :key="'tavern-mem:' + memoryScopeKey"
+            :scope-key="memoryScopeKey"
+            :summary="state.memoryTablesSummary || null"
+            :catalog-worldbooks="catalogWorldbooks"
+            :fetch-tables="fetchMemoryTables"
+            :init-default-tables="initDefaultMemoryTables"
+            :save-table-schema="saveMemoryTableSchema"
+            :mutate-rows="mutateMemoryRows"
+            :set-settings="setMemoryTableSettings"
+            :retry-fork="retryMemoryFork"
+            :archive-row="archiveMemoryRow"
+            :on-library-mutated="loadCatalogWorldbooks"
+            :disabled="busy"
+          />
+
+          <TelemetryPanel
+            :key="'tavern-tel:' + tavernScopeKey"
+            :summary="state.telemetrySummary || null"
+            :fetch-telemetry="fetchPromptTelemetry"
             :disabled="busy"
           />
 

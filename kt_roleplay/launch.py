@@ -127,7 +127,7 @@ async def novel_media(session_id: str, actor: str, key: str, host: StudioDep) ->
     except KeyError as exc:
         raise HTTPException(404, "Novel media not found") from exc
     plugin = root.agent.plugins.get_plugin("roleplay")
-    if isinstance(plugin, RoleplayPlugin) and plugin.mode == "novel":
+    if isinstance(plugin, RoleplayPlugin) and plugin.mode == "novel" and plugin.novel is not None:
         for member in plugin.novel.members(plugin.binding):
             if member.actor != actor:
                 continue

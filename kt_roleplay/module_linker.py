@@ -1,11 +1,11 @@
 """Link saved modules to an ESM snapshot without giving the bundler a source filesystem."""
 
-from collections.abc import Callable
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from .card_scripts import CardScript
@@ -57,11 +57,11 @@ def _virtual_graph(entry: str, remote: dict[str, bytes], original: bytes, *,
             raise ModuleLinkError('dependency_dynamic_import')
         scope = {}
         targets = {}
+        parent = names[i]
         for ref in refs:
             spec = ref["specifier"]
             if spec is None:
                 raise ModuleLinkError("dependency_unsupported")
-            parent = names[i]
             if ref['kind'] == 'unsupported':
                 name = _root_module_url(parent, spec)
             elif ref['kind'] == 'relative' and parent.lower().startswith('https://'):
@@ -102,7 +102,7 @@ def _bundle(source: list[str], edges: list[dict[str, int]], *, max_output_bytes:
         raise ModuleLinkError("module_linker_unavailable")
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
     try:
-        process = subprocess.run([node, str(runner)], cwd=runner.parent, env=env,
+        process = subprocess.run([node, str(runner)], cwd=runner.parent, env=env, check=False,
                                  input=json.dumps({"sources": source, "edges": edges}, ensure_ascii=True).encode("ascii"),
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
     except OSError as exc:

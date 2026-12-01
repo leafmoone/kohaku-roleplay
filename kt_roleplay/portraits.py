@@ -6,6 +6,7 @@ from io import BytesIO
 from typing import TypeAlias
 
 from PIL import Image, UnidentifiedImageError
+from PIL.PngImagePlugin import PngImageFile
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from .card_state import FieldKey, StateField, Value
@@ -31,6 +32,7 @@ def _display_png(encoded: str) -> str:
         if not raw.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
             raise CardError("Portrait PNG does not end with a complete IEND chunk")
         with Image.open(BytesIO(raw), formats=("PNG",)) as image:
+            assert isinstance(image, PngImageFile)
             if image.width * image.height > 16_000_000 or image.is_animated:
                 raise CardError("Use a still portrait PNG of at most 16 megapixels")
             image.verify()

@@ -5,7 +5,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from .card_scripts import CardScript, ScriptButton, script_fingerprint, visible_script_buttons
+from .card_scripts import (
+    CardScript,
+    ScriptButton,
+    script_fingerprint,
+    visible_script_buttons,
+)
+from .mvu_history import journal
+from .mvu_patch import json_equal
 from .script_tool import CardScriptError, effective_buttons, run_card_script
 
 
@@ -66,7 +73,7 @@ class ScriptSession:
                    args: JsonValue = None) -> None:
         async with self.lock:
             record, play = self.host.script_record()
-            scripts = approved(play.scripts, play.script_state) if play.mvu and play.mvu.values else []
+            scripts = approved(play.scripts, play.script_state) if play.mvu is not None else []
             if not scripts:
                 if script_id is not None:
                     raise CardScriptError("This tavern has no approved script with initialized variables")
@@ -79,7 +86,7 @@ class ScriptSession:
                 old = upgraded
                 play = play.model_copy(update={"script_state": upgraded})
                 record = self.host._record()
-            if sequence is not None and old.seen.get(event, -1) >= sequence:
+            if sequence is not None and event in ('opening', 'user', 'assistant') and old.seen.get(event, -1) >= sequence:
                 return
             published = dict(old.appended_buttons)
             if script_id is not None:
@@ -87,6 +94,7 @@ class ScriptSession:
                     not event.startswith('button:') or event[7:] in visible_script_buttons(s, published.get(s.id, [])))]
                 if not scripts:
                     raise CardScriptError("Unknown script or button in the current tavern")
+            assert play.mvu is not None
             values = play.mvu.values
             errors = dict(old.issues)
             listeners = dict(old.mvu_listeners)
@@ -117,8 +125,14 @@ class ScriptSession:
                     raise CardScriptError("The tavern changed while the script ran; try again")
                 return
             seen = {**old.seen, event: sequence} if sequence is not None else old.seen
+            mvu = play.mvu
+            if not json_equal(values, mvu.values):
+                source = 'opening' if event == 'opening' else 'tool' if event == 'tool' else 'manual'
+                mvu = journal(mvu, values, source)
+                if event == 'tool':
+                    mvu = mvu.model_copy(update={'settled_turn': self.host._script_turn_index()})
             self.host._save(play.model_copy(update={
-                "mvu": play.mvu.model_copy(update={"values": values}),
+                "mvu": mvu,
                 "script_state": old.model_copy(update={"seen": seen, "issues": errors, "mvu_listeners": listeners,
                                                        'inactive_events': inactive, 'appended_buttons': published}),
             }).model_dump())

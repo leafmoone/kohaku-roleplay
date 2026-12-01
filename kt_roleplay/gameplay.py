@@ -2,12 +2,13 @@
 
 from typing import Annotated, Literal, Protocol, TypeGuard
 
-from kohakuterrarium.modules.tool.base import BaseTool, ExecutionMode, ToolResult
+from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .card_state import FieldKey, FieldUpdate, StateField, Value, update_values
 from .errors import SettlementRejected
 from .panels import InventoryPanel, NativePanel, QuestPanel
+from .tool_base import DirectTool
 
 
 class PanelAction(BaseModel):
@@ -93,12 +94,11 @@ def apply_actions(panels: list[NativePanel], fields: list[StateField], stored: d
             read(panel.status)
             key, value = panel.status, panel.completed
         else:
-            raise ValueError('This action is not declared by the current tavern card')
+            raise SettlementRejected('This action is not declared by the current tavern card')
         # A status can also be another panel's status or objective field.
         for quest in panels:
-            if _completes(quest, key, value):
-                if any(read(obj.field) != obj.equals for obj in quest.objectives):
-                    raise ValueError(f'Complete all declared objectives before completing the quest: {quest.id}')
+            if _completes(quest, key, value) and any(read(obj.field) != obj.equals for obj in quest.objectives):
+                raise ValueError(f'Complete all declared objectives before completing the quest: {quest.id}')
         state = update_values(fields, state, [FieldUpdate(key=key, value=value)])
     return state
 
@@ -107,12 +107,11 @@ class GameplayHost(Protocol):
     def apply_gameplay_actions(self, actions: list[Action]) -> None: ...
 
 
-class PlayActions(BaseTool):
-    tool_name = 'rp_apply_gameplay'
-    description = ('Settle one in-world action on declared inventory or quest panels. Group only inseparable steps; '
+class PlayActions(DirectTool):
+    tool_id = 'rp_apply_gameplay'
+    tool_description = ('Settle one in-world action on declared inventory or quest panels. Group only inseparable steps; '
                    'use separate calls for independent actions in the same turn. A rejected call changes nothing '
                    'and does not undo other calls. Use panel IDs and zero-based objective indices.')
-    execution_mode = ExecutionMode.DIRECT
 
     def __init__(self, host: GameplayHost):
         super().__init__()
@@ -121,7 +120,7 @@ class PlayActions(BaseTool):
     def get_parameters_schema(self) -> dict:
         return Actions.model_json_schema()
 
-    async def _execute(self, args: dict) -> ToolResult:
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         try:
             actions = Actions.model_validate(args).actions
         except ValidationError as exc:

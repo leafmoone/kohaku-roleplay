@@ -2,18 +2,27 @@
 
 import base64
 import binascii
-from collections.abc import Callable
-from io import BytesIO
 import json
-from pathlib import Path
 import struct
 import zlib
+from collections.abc import Callable
+from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
+from PIL.PngImagePlugin import PngImageFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .card_state import StateField
-from .cards import CardError, CardFields, PNG_HEADER, card_document, card_format, parse_card, require_editable
+from .cards import (
+    PNG_HEADER,
+    CardError,
+    CardFields,
+    card_document,
+    card_format,
+    parse_card,
+    require_editable,
+)
 from .library import CardSummary, get_card, import_card, original_card
 
 
@@ -43,6 +52,7 @@ def _rewrite_png(raw: bytes, edit: Callable[[bytes], bytes]) -> bytes:
     # Inputs are verified library originals. Preserve IDAT, animation, other metadata
     # and embedded assets exactly; only replace the character-card text chunks.
     with Image.open(BytesIO(raw), formats=("PNG",)) as image:
+        assert isinstance(image, PngImageFile)
         metadata = image.text
     out = BytesIO()
     out.write(PNG_HEADER)

@@ -1,126 +1,253 @@
-"""Translate a data-only subset of MagVarUpdate commands, without executing JS."""
+"""Parse literal MVU commands as data. Never evaluate a card or model expression."""
 
 import json
 import re
 from ast import literal_eval
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 
 from pydantic import JsonValue
 
-from .mvu import MvuChange, MvuObserver, apply_changes
-from .mvu_patch import apply_json_patch, json_equal
+from .mvu import (
+    MvuDataError,
+    MvuObserver,
+    _json_mapping,
+    add_numbers,
+    check_path,
+    check_value,
+    scalar_target,
+    validate_updated_values,
+)
+from .mvu_patch import apply_json_patch, change_node, json_equal, node_at
 
-_BLOCK = re.compile(r"<UpdateVariable>\s*(.*?)\s*</UpdateVariable>\s*\Z", re.S)
-_ANALYSIS = re.compile(r"\s*<Analysis>.*?</Analysis>\s*", re.S)
-_PATCH = re.compile(r"<JSONPatch>\s*(.*?)\s*</JSONPatch>\s*\Z", re.S)
+_BLOCK = re.compile(r"<UpdateVariable>\s*(.*?)\s*</UpdateVariable>\s*\Z", re.DOTALL)
+_ANALYSIS = re.compile(r"\A\s*<Analysis>.*?</Analysis>\s*", re.DOTALL)
+_PATCH = re.compile(r"<JSONPatch>\s*(.*?)\s*</JSONPatch>\s*\Z", re.DOTALL)
 _PATH_SEGMENT = re.compile(r"([^.[\]]+)((?:\[(?:0|[1-9][0-9]*)\])*)")
-_COMMAND = re.compile(r"\s*_\.(set|add)\s*\(")
-_SINGLE_STRING = re.compile(r"'(?:[^'\\\r\n]|\\['\\nrt])*'")
-_TERMINATOR = re.compile(r"\s*\)\s*;?\s*(?://[^\r\n]*)?\Z")
-_MAX_BYTES = 16 * 1024
-_MAX_COMMANDS = 32
-_JSON = json.JSONDecoder()
-_UNCHECKED = object()
+_COMMAND = re.compile(r"_\.(set|add|assign|insert|remove|unset)\s*\(")
+_SINGLE = re.compile(r"'(?:[^'\\\r\n]|\\['\\nrt])*'")
+_JSON = json.JSONDecoder(object_pairs_hook=_json_mapping)
+_LIMIT = 32
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 
 
-@dataclass(frozen=True)
-class LiteralUpdate:
-    change: MvuChange
-    expected: object
-    command: dict[str, JsonValue]
+def response_span(text: str) -> tuple[int, int] | None:
+    """Locate a top-level block, not a quote, indented example or Markdown fence."""
+    fence = ""
+    start = None
+    found = None
+    end = 0
+    for raw in text.splitlines(keepends=True):
+        offset, end = end, end + len(raw)
+        line = raw.rstrip("\r\n")
+        if start is None:
+            match = _FENCE.fullmatch(line)
+            if fence:
+                if (
+                    match
+                    and match[1][0] == fence[0]
+                    and len(match[1]) >= len(fence)
+                    and not match[2].strip()
+                ):
+                    fence = ""
+                continue
+            if match:
+                fence = match[1]
+                continue
+            if not re.match(r" {0,3}</?UpdateVariable\b", line):
+                continue
+            if found is not None or not line.lstrip().startswith("<UpdateVariable>"):
+                raise MvuDataError("Expected one complete top-level MVU update")
+            start = offset
+        if line.rstrip().endswith("</UpdateVariable>"):
+            found = (start, end)
+            start = None
+    if start is not None:
+        raise MvuDataError("Unclosed MVU update block")
+    return found
+
+
+def response_block(text: str) -> str | None:
+    span = response_span(text)
+    return text[span[0] : span[1]].strip() if span else None
 
 
 def split_opening(text: str) -> tuple[str, str | None]:
+    # Legacy greetings may put the marker directly after prose on the same line.
     start = text.find("<UpdateVariable>")
-    if start < 0 or _BLOCK.fullmatch(text[start:]) is None:
+    if start < 0 or not _BLOCK.fullmatch(text[start:]):
         return text, None
     return text[:start].rstrip(), text[start:]
 
 
-def _literal(line: str, pos: int) -> tuple[JsonValue, int]:
-    while pos < len(line) and line[pos].isspace():
-        pos += 1
-    if match := _SINGLE_STRING.match(line, pos):
+@dataclass(frozen=True)
+class LiteralUpdate:
+    op: str
+    path: list[str]
+    args: list[JsonValue]
+    command: dict
+
+
+def _literal(text, pos):
+    if match := _SINGLE.match(text, pos):
         return literal_eval(match[0]), match.end()
     try:
-        return _JSON.raw_decode(line, pos)
+        return _JSON.raw_decode(text, pos)
     except (ValueError, RecursionError) as exc:
-        raise ValueError("MVU commands require literal arguments") from exc
+        raise MvuDataError("MVU arguments must be literals") from exc
 
 
-def _body(text: str) -> str:
-    if len(text.encode("utf-8")) > _MAX_BYTES:
-        raise ValueError("MVU update block is too large")
-    block = _BLOCK.fullmatch(text.strip())
-    if not block:
-        raise ValueError("Expected exactly one <UpdateVariable> block")
-    return _ANALYSIS.sub("", block[1], count=1) if _ANALYSIS.match(block[1]) else block[1]
-
-
-def _legacy_path(path: str) -> list[str]:
-    tokens = []
+def _path(path: str) -> list[str]:
+    if path == "":
+        return []
+    parts = []
     for part in path.split("."):
         match = _PATH_SEGMENT.fullmatch(part)
         if not match:
-            raise ValueError("MVU requires a dot-separated path with optional numeric indices")
-        tokens.append(match[1])
-        tokens.extend(re.findall(r"\[([0-9]+)\]", match[2]))
-    return tokens
+            raise MvuDataError("Invalid MVU literal path")
+        parts.append(match[1])
+        parts.extend(re.findall(r"\[([0-9]+)\]", match[2]))
+    check_path(parts)
+    return parts
 
 
 def read_update(body: str) -> list[LiteralUpdate]:
     result = []
-    for line in body.splitlines():
-        if not line.strip() or line.lstrip().startswith("//"):
-            continue
-        match = _COMMAND.match(line)
-        if match is None or len(result) >= _MAX_COMMANDS:
-            raise ValueError("Only literal _.set and _.add commands are supported")
-        start = match.end()
-        path, pos = _literal(line, start)
-        tokens = [line[start:pos].strip()]
-        if not isinstance(path, str):
-            raise ValueError("MVU requires a literal path")
-        args = []
-        while comma := re.match(r"\s*,", line[pos:]):
-            start = pos + comma.end()
-            value, pos = _literal(line, start)
-            tokens.append(line[start:pos].strip())
+    pos = 0
+    while pos < len(body):
+        skip = re.compile(r"(?:\s|//[^\n]*(?:\n|$))*").match(body, pos)
+        assert skip is not None
+        pos = skip.end()
+        if pos == len(body):
+            break
+        match = _COMMAND.match(body, pos)
+        if not match or len(result) >= _LIMIT:
+            raise MvuDataError("Expected a bounded list of literal MVU commands")
+        start, pos, op = pos, match.end(), match[1]
+        args, tokens = [], []
+        while True:
+            pos += len(body[pos:]) - len(body[pos:].lstrip())
+            value, end = _literal(body, pos)
             args.append(value)
-            if len(args) > 2:
-                raise ValueError("Too many MVU command arguments")
-        op = match[1]
-        if not _TERMINATOR.fullmatch(line, pos) or len(args) not in ((1, 2) if op == "set" else (1,)):
-            raise ValueError("Invalid MVU command arguments or trailing code")
-        tail, _, reason = line[pos:].partition('//')
-        command = {'type': op, 'full_match': (line[:pos] + tail).strip(), 'args': tokens, 'reason': reason.strip()}
-        result.append(LiteralUpdate(MvuChange(path=_legacy_path(path), op=op, value=args[-1]),
-                                    args[0] if len(args) == 2 else _UNCHECKED, command))
+            tokens.append(body[pos:end])
+            pos = end + len(body[end:]) - len(body[end:].lstrip())
+            if len(args) > 3:
+                raise MvuDataError("Too many MVU command arguments")
+            if body[pos : pos + 1] != ",":
+                break
+            pos += 1
+        if body[pos : pos + 1] != ")" or not isinstance(args[0], str):
+            raise MvuDataError("Invalid MVU literal command")
+        path = _path(args.pop(0))
+        counts = {
+            "set": (1, 2),
+            "add": (1,),
+            "assign": (1, 2),
+            "insert": (1, 2),
+            "remove": (0, 1),
+            "unset": (0, 1),
+        }
+        if len(args) not in counts[op]:
+            raise MvuDataError("Invalid MVU command argument count")
+        for value in args:
+            check_value(value)
+        pos += 1
+        if body[pos : pos + 1] == ";":
+            pos += 1
+        comment = re.compile(r"[ \t]*//([^\n]*)").match(body, pos)
+        command = {
+            "type": op,
+            "full_match": body[start:pos].strip(),
+            "args": tokens,
+            "reason": comment[1].strip() if comment else "",
+        }
+        result.append(LiteralUpdate(op, path, args, command))
+        if comment:
+            pos = comment.end()
     if not result:
-        raise ValueError("MVU update block is empty")
+        raise MvuDataError("MVU update block is empty")
     return result
 
 
-CommandFilter = Callable[[dict[str, JsonValue], list[dict[str, JsonValue]], str], tuple[dict[str, JsonValue], list[int]]]
+def _apply(tree, item, observe):
+    op, path, args = item.op, item.path, item.args
+    if op in ("unset", "remove") and not args:
+        return change_node(tree, "remove", path, None, observe)
+    if op == "set":
+        check_path(path)
+        parent = node_at(tree, path[:-1])
+        if isinstance(parent, dict) and path[-1] not in parent:
+            if len(args) == 2:
+                raise MvuDataError("Expected MVU value is absent")
+            return change_node(tree, "add", path, args[-1], observe)
+    current = node_at(tree, path)
+    if op in ("set", "add"):
+        path, current = scalar_target(tree, path, current, args[-1])
+    if op == "set":
+        if len(args) == 2 and not json_equal(current, args[0]):
+            raise MvuDataError("MVU update has a stale expected value")
+        return change_node(tree, "replace", path, args[-1], observe)
+    if op == "add":
+        if type(current) not in (int, float) or type(args[0]) not in (int, float):
+            raise MvuDataError("MVU add requires numbers")
+        return change_node(
+            tree, "replace", path, add_numbers(current, args[0]), observe
+        )
+    if not isinstance(current, (list, dict)):
+        raise MvuDataError("Expected an MVU array or object")
+    if op in ("assign", "insert") and len(args) == 1:
+        if isinstance(current, list):
+            return change_node(tree, "add", [*path, "-"], args[0], observe)
+        if not isinstance(args[0], dict):
+            raise MvuDataError("Object merge requires an object")
+        for key, value in args[0].items():
+            tree = change_node(tree, "add", [*path, key], value, observe)
+        return tree
+    key = args[0]
+    if isinstance(current, dict):
+        if not isinstance(key, str):
+            raise MvuDataError("An object key must be a string")
+    elif type(key) is int:
+        if key < 0:
+            raise MvuDataError("An array index cannot be negative")
+        key = str(key)
+    elif op in ("unset", "remove"):
+        index = next((i for i, v in enumerate(current) if json_equal(v, key)), None)
+        if index is None:
+            raise MvuDataError("Array element not found")
+        key = str(index)
+    else:
+        raise MvuDataError("Array position must be an integer")
+    if op in ("unset", "remove"):
+        return change_node(tree, "remove", [*path, key], None, observe)
+    return change_node(tree, "add", [*path, key], args[-1], observe)
 
 
-def apply_literal_update(values: dict[str, JsonValue], text: str, *, observe: MvuObserver | None = None,
-                         command_filter: CommandFilter | None = None) -> dict[str, JsonValue]:
-    body = _body(text)
+CommandFilter = Callable[[dict, list[dict], str], tuple[dict, list[int]]]
+
+
+def apply_literal_update(
+    values: dict[str, JsonValue],
+    text: str,
+    *,
+    observe: MvuObserver | None = None,
+    command_filter: CommandFilter | None = None,
+) -> dict[str, JsonValue]:
+    if len(text.encode()) > 16384 or not (block := _BLOCK.fullmatch(text.strip())):
+        raise MvuDataError("Expected one bounded <UpdateVariable> block")
+    body = _ANALYSIS.sub("", block[1], count=1).strip()
     if patch := _PATCH.fullmatch(body):
         if command_filter is not None:
-            raise ValueError('A command-parsed listener requires literal _.set/_.add commands, not JSON Patch')
-        return apply_json_patch(values, patch[1], _MAX_COMMANDS, observe=observe)
-    updates = read_update(body)
+            raise MvuDataError(
+                "A command-parsed listener requires literal commands, not JSON Patch"
+            )
+        return apply_json_patch(values, patch[1], _LIMIT, observe=observe)
+    commands = read_update(body)
+    tree = deepcopy(values)
     if command_filter is not None:
-        values, keep = command_filter(values, [item.command for item in updates], text)
-        updates = [updates[i] for i in keep]
-    expected = {tuple(item.change.path): item.expected for item in updates if item.expected is not _UNCHECKED}
-    def guard(path, current):
-        if path in expected and not json_equal(current, expected[path]):
-            raise ValueError('MVU update has a stale expected value')
-    meta = values.get('$meta')
-    strict_set = isinstance(meta, dict) and meta.get('strictSet') is True
-    return apply_changes(values, [item.change for item in updates], observe=observe, guard=guard,
-                         legacy_descriptions=not strict_set)
+        tree, keep = command_filter(tree, [item.command for item in commands], text)
+        commands = [commands[i] for i in keep]
+    for item in commands:
+        tree = _apply(tree, item, observe)
+    return validate_updated_values(tree)

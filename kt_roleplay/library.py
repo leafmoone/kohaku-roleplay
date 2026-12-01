@@ -1,14 +1,13 @@
 """Store immutable imported cards and portraits separately from session history."""
 
-from contextlib import closing, contextmanager
-from pathlib import Path
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
 from .cards import ParsedCard, card_format, parse_card, read_card_scripts
-from .pinned_mvu_setup import SETUP_MARKER
 
 _DATABASE = 'cards.sqlite3'
 
@@ -36,7 +35,6 @@ def _open(directory: Path) -> Iterator[sqlite3.Connection]:
         database.execute("CREATE TABLE IF NOT EXISTS card_modules (card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL, PRIMARY KEY (card_id, url))")
         database.execute("CREATE TABLE IF NOT EXISTS card_opening_pages (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS card_opening_modules (card_id TEXT NOT NULL REFERENCES card_opening_pages(card_id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL, PRIMARY KEY (card_id, url))")
-        database.execute("CREATE TABLE IF NOT EXISTS card_status_portraits (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, url TEXT NOT NULL, png BLOB NOT NULL)")
         yield database
 
 
@@ -89,14 +87,8 @@ def get_card(directory: Path, key: str, *, with_scripts: bool = False) -> Parsed
     missing = set()
     if with_scripts:
         missing = {'scripts', 'web_panel', 'legacy_web_rules'} - card.model_fields_set
-        if any(SETUP_MARKER in line for line in [card.fields.first_mes, *card.fields.alternate_greetings]):
-            missing.update({'legacy_mvu_setups', 'legacy_mvu_status'} - card.model_fields_set)
         if any('buttons_enabled' not in script.model_fields_set for script in card.scripts):
             missing.add('scripts')
-        if card.script_projection_complete is None:
-            from .pinned_mvu import pinned_author
-            if 'scripts' in missing or pinned_author(card.scripts):
-                missing.update({'scripts', 'script_projection_complete'})
     if 'legacy_remote_opening' not in card.model_fields_set:
         missing.add('legacy_remote_opening')
     if missing == {'scripts'}:

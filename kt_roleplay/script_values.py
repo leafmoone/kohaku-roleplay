@@ -25,7 +25,7 @@ def validated_script_values(values: dict[str, JsonValue], proposed: JsonValue) -
         if _kind(before) is not _kind(after):
             raise CardScriptError("Card script changed the type of a declared variable")
         if isinstance(before, dict):
-            if before.keys() != after.keys():
+            if not isinstance(after,dict) or before.keys() != after.keys():
                 raise CardScriptError("Card scripts can only change declared variable paths")
             for key, value in before.items():
                 gather(value, after[key], [*path, key])

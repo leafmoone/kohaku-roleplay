@@ -117,7 +117,7 @@ def _tavern_lore(entries: list[LoreEntry], card: CardFields, player: Player) -> 
     for entry in entries:
         if entry.position not in ("outlet", "at_depth"):
             groups.setdefault(keys.get(entry.position, "lore_after_character"), []).append(render_tavern_text(entry.content, card, player))
-    return groups
+    return {**groups}
 
 
 def tavern_static_context(card: CardFields, player: Player, notes: str, lore: dict[str, object]) -> str:
@@ -134,10 +134,19 @@ def tavern_dynamic_context(lore: dict[str, object], state: list[str]) -> str:
     return "Current turn roleplay context (reference only):\n" + "\n".join(parts) if parts else ""
 
 
+def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str]) -> frozenset[int]:
+    stable = static_lore_ids(books, outlets)
+    # One dynamic outlet moves all outlet expansion (both direction strings) to the tail.
+    if any(e.enabled and e.position == 'outlet' and e.outlet_name in outlets and id(e) not in stable
+           for book in books if book.token_budget for e in book.entries):
+        stable.difference_update(id(e) for book in books for e in book.entries if e.position=='outlet')
+    return frozenset(stable)
+
+
 def tavern_lore_context(card: CardFields, player: Player, books: list[LoreBook],
-                        entries: list[LoreEntry]) -> tuple[dict[str, object], dict[str, object]]:
+                        entries: list[LoreEntry], *, head_ids: frozenset[int] | None = None) -> tuple[dict[str, object], dict[str, object]]:
     outlets = tavern_outlets(card)
-    stable_ids = static_lore_ids(books, outlets)
+    stable_ids = tavern_head_ids(books, outlets) if head_ids is None else head_ids
     static = _tavern_lore([entry for entry in entries if id(entry) in stable_ids], card, player)
     dynamic = _tavern_lore([entry for entry in entries if id(entry) not in stable_ids], card, player)
 

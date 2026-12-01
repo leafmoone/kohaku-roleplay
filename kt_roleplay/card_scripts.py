@@ -44,21 +44,6 @@ def _card_script_rows(extensions: dict | None) -> list:
     return rows if isinstance(rows, list) else []
 
 
-def script_projection_complete(extensions: dict | None) -> bool:
-    # A strict engine profile must account for all enabled author scripts,
-    # including entries the bounded legacy execution/list view did not project.
-    for index, item in enumerate(_card_script_rows(extensions)):
-        if not isinstance(item, dict):
-            continue
-        data = item.get('value', item)
-        if not isinstance(data, dict) or data.get('enabled') is not True:
-            continue
-        if (index >= _MAX_SCRIPTS or item.get('type', data.get('type', 'script')) != 'script'
-                or not isinstance(data.get('content'), str)):
-            return False
-    return True
-
-
 def inspect_card_scripts(extensions: dict | None) -> list[CardScript]:
     raw = _card_script_rows(extensions)
     result = []

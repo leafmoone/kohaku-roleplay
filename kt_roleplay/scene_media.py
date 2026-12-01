@@ -34,7 +34,7 @@ def read_scene_media(value: object, media: list[CardMedia], fields: list[StateFi
                 raise ValueError("Scene image rule must reference a unique local asset and have a distinct valid condition")
             if spec.field is not None:
                 field = public.get(spec.field)
-                if field is None:
+                if field is None or spec.equals is None:
                     raise ValueError("Scene image rules may only use a public scalar field")
                 field.check(spec.equals)
         except (ValidationError, ValueError):

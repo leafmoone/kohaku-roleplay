@@ -52,55 +52,12 @@ function normalizeCounterGrant(rawGrant, selectedMessage) {
   };
 }
 
-function normalizePinnedMvuSetup(rawSetup) {
-  if (!rawSetup || typeof rawSetup !== "object" || Array.isArray(rawSetup)) return null;
-  if (rawSetup.mode !== "mvu-setup-v1") return null;
-  const statData = rawSetup.data?.stat_data;
-  if (!isNonEmptyPlainObject(statData)) return null;
-  if (!isNonEmptyPlainObject(statData.Mainchar) || typeof statData.GameStarted !== "boolean") {
-    return null;
-  }
-  return {
-    mode: "mvu-setup-v1",
-    writable: Boolean(rawSetup.writable),
-    data: { stat_data: statData },
-  };
-}
-
-const PINNED_STATUS_PORTRAIT_DATA_URI_RE =
-  /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/;
-
-function normalizePinnedMvuStatus(rawStatus) {
-  if (!rawStatus || typeof rawStatus !== "object" || Array.isArray(rawStatus)) return null;
-  const statData = rawStatus.data?.stat_data;
-  if (!isNonEmptyPlainObject(statData)) return null;
-  const portrait =
-    typeof rawStatus.portrait === "string" &&
-    PINNED_STATUS_PORTRAIT_DATA_URI_RE.test(rawStatus.portrait)
-      ? rawStatus.portrait
-      : null;
-  return {
-    data: { stat_data: statData },
-    ...(portrait ? { portrait } : {}),
-  };
-}
-
 function buildAuthorPreheatScript(bootData) {
   // Never serialize both legacyOpening and legacyLatest into the author frame:
   // only serialize the single selected message snapshot (or null for CHARX native web panels).
-  const pinnedMvuStatusCap = normalizePinnedMvuStatus(bootData.pinnedMvuStatus);
-  const singleMessage =
-    !pinnedMvuStatusCap && bootData.isLegacyOpening
-      ? bootData.selectedLegacyMessage || null
-      : null;
-  const pinnedMvuSetupCap =
-    !pinnedMvuStatusCap && bootData.isLegacyOpening
-      ? normalizePinnedMvuSetup(bootData.pinnedMvuSetup)
-      : null;
+  const singleMessage = bootData.isLegacyOpening ? bootData.selectedLegacyMessage || null : null;
   const hasSelectedStatData = isNonEmptyPlainObject(singleMessage?.data?.stat_data);
   const mvuReadCap =
-    !pinnedMvuStatusCap &&
-    !pinnedMvuSetupCap &&
     bootData.isLegacyOpening &&
     hasSelectedStatData &&
     bootData.legacyMvuRead &&
@@ -116,8 +73,6 @@ function buildAuthorPreheatScript(bootData) {
     playerName: typeof bootData.playerName === "string" ? bootData.playerName : "Player",
     characterName: typeof bootData.characterName === "string" ? bootData.characterName : "",
     selectedLegacyMessage: singleMessage,
-    ...(pinnedMvuStatusCap ? { pinnedMvuStatus: pinnedMvuStatusCap } : {}),
-    ...(pinnedMvuSetupCap ? { pinnedMvuSetup: pinnedMvuSetupCap } : {}),
     ...(mvuReadCap ? { legacyMvuRead: mvuReadCap } : {}),
     ...(mvuCounterCap ? { legacyMvuCounter: mvuCounterCap } : {}),
   };
@@ -484,246 +439,6 @@ if (BOOT.isLegacyOpening && BOOT.selectedLegacyMessage) {
   }
 }
 
-if (
-  BOOT.isLegacyOpening &&
-  BOOT.pinnedMvuSetup &&
-  BOOT.pinnedMvuSetup.mode === "mvu-setup-v1" &&
-  BOOT.pinnedMvuSetup.data &&
-  BOOT.pinnedMvuSetup.data.stat_data
-) {
-  const _ReflectOwnKeys = Reflect.ownKeys;
-  const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
-  const _getProtoOf = Object.getPrototypeOf;
-  const _ObjectProto = Object.prototype;
-  const _ArrayIsArray = Array.isArray;
-  const _hasOwn =
-    typeof Object.hasOwn === "function"
-      ? Object.hasOwn
-      : Function.prototype.call.bind(_ObjectProto.hasOwnProperty);
-  const _jsonParse = JSON.parse;
-  const _jsonStringify = JSON.stringify;
-
-  let _setupWritable = Boolean(BOOT.pinnedMvuSetup.writable);
-  let _setupWriteInFlight = false;
-  let _setupStatDataJson = _jsonStringify(BOOT.pinnedMvuSetup.data.stat_data);
-
-  const cloneSetupStatData = function() {
-    return _jsonParse(_setupStatDataJson);
-  };
-
-  const validateChatOption = function(option, fnName) {
-    if (!option || typeof option !== "object" || _ArrayIsArray(option)) {
-      throw new Error(fnName + " requires an explicit { type: 'chat' } option");
-    }
-    const proto = _getProtoOf(option);
-    if (proto !== _ObjectProto && proto !== null) {
-      throw new Error(fnName + " option must be a plain object");
-    }
-    const ownKeys = _ReflectOwnKeys(option);
-    if (ownKeys.length !== 1 || ownKeys[0] !== "type") {
-      throw new Error("Only chat-scoped " + fnName + "({ type: 'chat' }) is supported");
-    }
-    const desc = _getOwnPropDesc(option, "type");
-    if (!desc || !desc.enumerable || !_hasOwn(desc, "value") || desc.value !== "chat") {
-      throw new Error("Only chat-scoped " + fnName + "({ type: 'chat' }) is supported");
-    }
-  };
-
-  const getVariablesSetupFacade = function getVariables(option) {
-    validateChatOption(option, "getVariables");
-    return { stat_data: cloneSetupStatData() };
-  };
-
-  const updateVariablesWithSetupFacade = async function updateVariablesWith(updater, option) {
-    if (_setupWriteInFlight) {
-      throw new Error("Character setup update is already in flight");
-    }
-    if (!_setupWritable) {
-      throw new Error("Character setup is only writable once, before the first turn");
-    }
-    _setupWriteInFlight = true;
-    try {
-      if (typeof updater !== "function") {
-        throw new Error("updateVariablesWith requires a synchronous updater function");
-      }
-      validateChatOption(option, "updateVariablesWith");
-      const draftContainer = { stat_data: cloneSetupStatData() };
-      const returned = updater(draftContainer);
-      if (
-        returned &&
-        (typeof returned === "object" || typeof returned === "function") &&
-        typeof returned.then === "function"
-      ) {
-        throw new Error("Async updater callbacks are not supported");
-      }
-      const candidateContainer =
-        returned && typeof returned === "object" && !_ArrayIsArray(returned)
-          ? returned
-          : draftContainer;
-      const candidateDesc = _getOwnPropDesc(candidateContainer, "stat_data");
-      if (!candidateDesc || !candidateDesc.enumerable || !_hasOwn(candidateDesc, "value")) {
-        throw new Error("Updated variables must contain an own enumerable stat_data object");
-      }
-      const candidateStatData = candidateDesc.value;
-      if (!candidateStatData || typeof candidateStatData !== "object" || _ArrayIsArray(candidateStatData)) {
-        throw new Error("Updated stat_data must be a plain object");
-      }
-      const receipt = await callBridge("card_web_mvu_setup", {
-        statData: _jsonParse(_jsonStringify(candidateStatData))
-      });
-      const settled = receipt && receipt.data && receipt.data.stat_data;
-      if (!settled || typeof settled !== "object" || _ArrayIsArray(settled)) {
-        throw new Error("Invalid character setup settlement receipt");
-      }
-      _setupStatDataJson = _jsonStringify(settled);
-      _setupWritable = false;
-      return { stat_data: cloneSetupStatData() };
-    } finally {
-      _setupWriteInFlight = false;
-    }
-  };
-
-  const insertOrAssignVariablesSetupFacade = function insertOrAssignVariables(payload, option) {
-    validateChatOption(option, "insertOrAssignVariables");
-    const desc =
-      payload && typeof payload === "object" && !_ArrayIsArray(payload)
-        ? _getOwnPropDesc(payload, "stat_data")
-        : null;
-    if (!desc || !desc.enumerable || !_hasOwn(desc, "value")) {
-      return Promise.reject(new Error("insertOrAssignVariables requires a { stat_data } object"));
-    }
-    const statSnapshot = desc.value;
-    return updateVariablesWithSetupFacade(function() {
-      return { stat_data: statSnapshot };
-    }, option);
-  };
-
-  const lockGlobal = function(name, value) {
-    try {
-      Object.defineProperty(window, name, {
-        value: value,
-        configurable: false,
-        enumerable: true,
-        writable: false
-      });
-    } catch (_e) {
-      window[name] = value;
-    }
-  };
-  lockGlobal("getCurrentMessageId", function getCurrentMessageId() { return -1; });
-  lockGlobal("getVariables", getVariablesSetupFacade);
-  lockGlobal("updateVariablesWith", updateVariablesWithSetupFacade);
-  lockGlobal("insertOrAssignVariables", insertOrAssignVariablesSetupFacade);
-}
-
-let updatePinnedStatusStatData = null;
-
-if (
-  BOOT.pinnedMvuStatus &&
-  BOOT.pinnedMvuStatus.data &&
-  BOOT.pinnedMvuStatus.data.stat_data
-) {
-  const _ReflectOwnKeys = Reflect.ownKeys;
-  const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
-  const _getProtoOf = Object.getPrototypeOf;
-  const _ObjectProto = Object.prototype;
-  const _ArrayIsArray = Array.isArray;
-  const _hasOwn =
-    typeof Object.hasOwn === "function"
-      ? Object.hasOwn
-      : Function.prototype.call.bind(_ObjectProto.hasOwnProperty);
-  const _jsonParse = JSON.parse;
-  const _jsonStringify = JSON.stringify;
-
-  const _statusPortrait =
-    typeof BOOT.pinnedMvuStatus.portrait === "string" && BOOT.pinnedMvuStatus.portrait
-      ? BOOT.pinnedMvuStatus.portrait
-      : null;
-  let _statusStatDataJson = _jsonStringify(BOOT.pinnedMvuStatus.data.stat_data);
-
-  updatePinnedStatusStatData = function(nextStatData) {
-    if (!nextStatData || typeof nextStatData !== "object" || _ArrayIsArray(nextStatData)) {
-      return;
-    }
-    const nextJson = _jsonStringify(nextStatData);
-    if (typeof nextJson === "string") {
-      _statusStatDataJson = nextJson;
-    }
-  };
-
-  const validateStatusReadOption = function(option) {
-    if (option === undefined) return;
-    if (!option || typeof option !== "object" || _ArrayIsArray(option)) {
-      throw new Error("getVariables option must be undefined or { type: 'chat' }");
-    }
-    const proto = _getProtoOf(option);
-    if (proto !== _ObjectProto && proto !== null) {
-      throw new Error("getVariables option must be a plain object");
-    }
-    const ownKeys = _ReflectOwnKeys(option);
-    if (ownKeys.length !== 1 || ownKeys[0] !== "type") {
-      throw new Error("Only chat-scoped getVariables({ type: 'chat' }) is supported");
-    }
-    const desc = _getOwnPropDesc(option, "type");
-    if (!desc || !desc.enumerable || !_hasOwn(desc, "value") || desc.value !== "chat") {
-      throw new Error("Only chat-scoped getVariables({ type: 'chat' }) is supported");
-    }
-  };
-
-  const getVariablesStatusFacade = function getVariables(option) {
-    validateStatusReadOption(option);
-    const statData = _jsonParse(_statusStatDataJson);
-    if (
-      _statusPortrait &&
-      statData &&
-      typeof statData === "object" &&
-      !_ArrayIsArray(statData)
-    ) {
-      if (
-        !statData.Mainchar ||
-        typeof statData.Mainchar !== "object" ||
-        _ArrayIsArray(statData.Mainchar)
-      ) {
-        statData.Mainchar = {};
-      }
-      statData.Mainchar.Image = [_statusPortrait, "Portrait"];
-    }
-    return { stat_data: statData };
-  };
-
-  const mvuStatusSubset = Object.freeze({
-    mode: "mvu-status-v1",
-    readOnly: true,
-    getMvuData: getVariablesStatusFacade
-  });
-
-  const waitGlobalInitializedStatusFacade = function waitGlobalInitialized(name) {
-    if (name === "Mvu") {
-      return Promise.resolve(mvuStatusSubset);
-    }
-    return Promise.reject(
-      new Error("Global is not available in KT read-only status sandbox: " + String(name))
-    );
-  };
-
-  const lockStatusGlobal = function(name, value) {
-    try {
-      Object.defineProperty(window, name, {
-        value: value,
-        configurable: false,
-        enumerable: true,
-        writable: false
-      });
-    } catch (_e) {
-      window[name] = value;
-    }
-  };
-  lockStatusGlobal("getCurrentMessageId", function getCurrentMessageId() { return -1; });
-  lockStatusGlobal("getVariables", getVariablesStatusFacade);
-  lockStatusGlobal("Mvu", mvuStatusSubset);
-  lockStatusGlobal("waitGlobalInitialized", waitGlobalInitializedStatusFacade);
-}
-
 window.substitudeMacros = function substitudeMacros(text) {
   if (typeof text !== "string") return String(text ?? "");
   const user = typeof BOOT.playerName === "string" && BOOT.playerName ? BOOT.playerName : "Player";
@@ -743,10 +458,6 @@ window.addEventListener("message", function(ev) {
   if (ev.source !== window.parent) return;
   const d = ev.data;
   if (!d || typeof d !== "object" || d.__ktrpBridge !== "outer-to-inner") return;
-  if (d.type === "status-data-push" && typeof updatePinnedStatusStatData === "function") {
-    updatePinnedStatusStatData(d.statData);
-    return;
-  }
   if (d.type === "rpc-reply" && typeof d.reqId === "number") {
     const entry = pending.get(d.reqId);
     if (!entry) return;
@@ -818,8 +529,6 @@ function prependPreheatBeforeAuthorMarkup(rawHtml, preheatTag) {
 }
 
 export function buildOuterSandboxSrcdoc(authorHtml, bootData) {
-  const isPinnedStatus = Boolean(normalizePinnedMvuStatus(bootData?.pinnedMvuStatus));
-  const imgSrcDirective = isPinnedStatus ? "img-src data:" : "img-src 'none'";
   const preheat = buildAuthorPreheatScript(bootData);
   const fullInnerHtml = prependPreheatBeforeAuthorMarkup(authorHtml, preheat);
   const innerHtmlJson = encodeJsonForInlineScript(fullInnerHtml);
@@ -828,7 +537,7 @@ export function buildOuterSandboxSrcdoc(authorHtml, bootData) {
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; connect-src 'none'; ${imgSrcDirective}; media-src 'none'; font-src 'none'; object-src 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; object-src 'none'; form-action 'none'">
 <style>
 html, body {
   margin: 0;
@@ -856,8 +565,7 @@ const ALLOWED_ACTIONS = new Set([
   "card_web_state",
   "card_web_gameplay",
   "card_web_plugin_request",
-  "card_web_mvu_counter",
-  "card_web_mvu_setup"
+  "card_web_mvu_counter"
 ]);
 const innerFrame = document.getElementById("ktrp-inner-sandbox");
 innerFrame.srcdoc = INNER_HTML;
@@ -892,14 +600,6 @@ window.addEventListener("message", function(ev) {
   if (ev.source === window.parent && d.__ktrpHostBridge === "host-to-outer") {
     if (d.mountToken !== MOUNT_TOKEN) return;
     if (innerFrame.contentWindow) {
-      if (d.type === "status-data-push") {
-        innerFrame.contentWindow.postMessage({
-          __ktrpBridge: "outer-to-inner",
-          type: "status-data-push",
-          statData: d.statData
-        }, "*");
-        return;
-      }
       innerFrame.contentWindow.postMessage({
         __ktrpBridge: "outer-to-inner",
         type: "rpc-reply",
@@ -925,7 +625,6 @@ window.addEventListener("message", function(ev) {
  * - Inner iframe: `sandbox="allow-scripts"` (opaque origin, never `allow-same-origin`)
  */
 const activeCounterTxByScope = new Map();
-const activeSetupTxByScope = new Map();
 
 export const CardWebPanel = {
   name: "RoleplayCardWebPanel",
@@ -954,12 +653,9 @@ export const CardWebPanel = {
     const userPinnedOpening = ref(false);
     const activeSelectedMessageId = ref(null);
     const activeCounterGrant = ref(null);
-    const activePinnedMvuSetup = ref(null);
-    const activePinnedMvuStatus = ref(null);
     const hasLegacyLatest = ref(false);
     const latestTurnNumber = ref(null);
     const cachedPanelPayload = ref(null);
-    const cachedStatusPayload = ref(null);
     const outerSrcdoc = ref("");
     const outerFrameRef = ref(null);
 
@@ -971,20 +667,11 @@ export const CardWebPanel = {
         props.webPanelMeta?.source === "legacyOpening",
     );
 
-    const hasPinnedStatusMeta = computed(() =>
-      Boolean(normalizePinnedMvuStatus(props.webPanelMeta?.pinnedMvuStatus)),
-    );
-
-    const pinnedStatusTitle = computed(() => {
-      const title = props.webPanelMeta?.pinnedMvuStatus?.title;
-      return typeof title === "string" && title.trim() ? title.trim() : "StatusMenu";
-    });
-
     const canSwitchLegacySnapshot = computed(
       () =>
         isOpen.value &&
         !loading.value &&
-        Boolean(cachedPanelPayload.value || cachedStatusPayload.value) &&
+        Boolean(cachedPanelPayload.value) &&
         isLegacyOpening.value &&
         Boolean(
           hasLegacyLatest.value ||
@@ -992,23 +679,10 @@ export const CardWebPanel = {
         ),
     );
 
-    const canSwitchPinnedStatus = computed(
-      () =>
-        isOpen.value &&
-        !loading.value &&
-        Boolean(cachedPanelPayload.value || cachedStatusPayload.value) &&
-        hasPinnedStatusMeta.value,
-    );
-
     const ISSUE_MESSAGE_KEYS = new Map([
       ["entry_unconfirmed", "cardWebIssueEntryUnconfirmed"],
       ["entry_needs_resources", "cardWebIssueEntryNeedsResources"],
       ["entry_unsupported", "cardWebIssueEntryUnsupported"],
-      ["setup_resources_missing", "cardWebIssueSetupResourcesMissing"],
-      ["setup_disabled", "cardWebIssueSetupDisabled"],
-      ["setup_unsupported", "cardWebIssueSetupUnsupported"],
-      ["setup_runtime_unavailable", "cardWebIssueSetupRuntimeUnavailable"],
-      ["setup_not_in_save", "cardWebIssueSetupNotInSave"],
     ]);
 
     function issueMessage(code) {
@@ -1016,17 +690,15 @@ export const CardWebPanel = {
       return key ? t(key) : code;
     }
 
-    function clearLoadedPayloadAndSnapshotState({ keepPayloadCache = false } = {}) {
+    function clearLoadedPayloadAndSnapshotState(options) {
+      const keepPayloadCache = Boolean(options && options.keepPayloadCache);
       activeMountToken.value = "";
       activePanelScope.value = "";
       if (!keepPayloadCache) {
         cachedPanelPayload.value = null;
-        cachedStatusPayload.value = null;
       }
       activeSelectedMessageId.value = null;
       activeCounterGrant.value = null;
-      activePinnedMvuSetup.value = null;
-      activePinnedMvuStatus.value = null;
       if (!keepPayloadCache) {
         hasLegacyLatest.value = false;
         latestTurnNumber.value = null;
@@ -1036,7 +708,7 @@ export const CardWebPanel = {
 
     function destroyActiveFrame() {
       mountSeq += 1;
-      clearLoadedPayloadAndSnapshotState();
+      clearLoadedPayloadAndSnapshotState(null);
       loading.value = false;
     }
 
@@ -1051,46 +723,23 @@ export const CardWebPanel = {
     function mountFromPayload(payload, preferredTarget) {
       const seq = ++mountSeq;
       const token = `${props.scopeKey}::${props.mvuPublicSignature}::mount::${seq}::${Date.now()}`;
-      const isStatusTarget = preferredTarget === "status";
-      const liveMetaStatus = normalizePinnedMvuStatus(props.webPanelMeta?.pinnedMvuStatus);
-      const payloadStatus = normalizePinnedMvuStatus(payload.pinnedMvuStatus);
-      const basePinnedStatus = liveMetaStatus || payloadStatus;
-      const pinnedMvuStatus =
-        isStatusTarget && basePinnedStatus
-          ? {
-              data: basePinnedStatus.data,
-              ...(payloadStatus?.portrait ? { portrait: payloadStatus.portrait } : {}),
-            }
-          : null;
       const isLegacy =
-        !isStatusTarget &&
-        (Boolean(payload.legacyOpening) || props.webPanelMeta?.source === "legacyOpening");
+        Boolean(payload.legacyOpening) || props.webPanelMeta?.source === "legacyOpening";
       const latestMsg =
-        !isStatusTarget &&
-        payload.legacyLatest &&
-        typeof payload.legacyLatest === "object"
+        payload.legacyLatest && typeof payload.legacyLatest === "object"
           ? payload.legacyLatest
           : null;
       const openingMsg =
-        !isStatusTarget &&
-        payload.legacyOpening &&
-        typeof payload.legacyOpening === "object"
+        payload.legacyOpening && typeof payload.legacyOpening === "object"
           ? payload.legacyOpening
           : null;
 
-      if (!isStatusTarget) {
-        hasLegacyLatest.value = Boolean(latestMsg);
-        latestTurnNumber.value =
-          latestMsg && Number.isInteger(latestMsg.message_id)
-            ? latestMsg.message_id
-            : null;
-      }
+      hasLegacyLatest.value = Boolean(latestMsg);
+      latestTurnNumber.value =
+        latestMsg && Number.isInteger(latestMsg.message_id) ? latestMsg.message_id : null;
 
-      const resolvedTarget = isStatusTarget
-        ? "status"
-        : preferredTarget === "opening" || !latestMsg
-          ? "opening"
-          : "latest";
+      const resolvedTarget =
+        preferredTarget === "opening" || !latestMsg ? "opening" : "latest";
       activeSnapshotTarget.value = resolvedTarget;
 
       // Strictly choose a single snapshot for the author frame: never pass both!
@@ -1099,16 +748,10 @@ export const CardWebPanel = {
           ? latestMsg
           : openingMsg
         : null;
-      const pinnedMvuSetup =
-        isLegacy && resolvedTarget === "opening"
-          ? normalizePinnedMvuSetup(payload.pinnedMvuSetup)
-          : null;
       const selectedHasStatData = isNonEmptyPlainObject(
         singleSelectedMessage?.data?.stat_data,
       );
       const legacyMvuRead =
-        !pinnedMvuStatus &&
-        !pinnedMvuSetup &&
         isLegacy &&
         selectedHasStatData &&
         payload.legacyMvuRead &&
@@ -1126,20 +769,10 @@ export const CardWebPanel = {
           ? singleSelectedMessage.message_id
           : null;
       activeCounterGrant.value = legacyMvuCounter;
-      activePinnedMvuSetup.value = pinnedMvuSetup;
-      activePinnedMvuStatus.value = pinnedMvuStatus;
       activePanelScope.value = String(payload.panelScope);
       activeMountToken.value = token;
-      activeTitle.value = String(
-        payload.title ||
-          (isStatusTarget ? pinnedStatusTitle.value : props.webPanelMeta?.title) ||
-          "",
-      );
-      activeSource.value = isStatusTarget
-        ? "pinnedStatus"
-        : isLegacy
-          ? "legacyOpening"
-          : "charx";
+      activeTitle.value = String(payload.title || props.webPanelMeta?.title || "");
+      activeSource.value = isLegacy ? "legacyOpening" : "charx";
 
       outerSrcdoc.value = buildOuterSandboxSrcdoc(payload.html, {
         mountToken: token,
@@ -1147,25 +780,14 @@ export const CardWebPanel = {
         playerName: props.playerName || "Player",
         characterName: props.characterName || "",
         selectedLegacyMessage: singleSelectedMessage,
-        pinnedMvuStatus,
-        pinnedMvuSetup,
         legacyMvuRead,
         legacyMvuCounter,
       });
     }
 
     function selectLegacySnapshot(target) {
-      if (target !== "opening" && target !== "latest" && target !== "status") return;
+      if (target !== "opening" && target !== "latest") return;
       if (!isOpen.value || loading.value) return;
-      if (target === "status") {
-        if (!hasPinnedStatusMeta.value) return;
-        if (cachedStatusPayload.value) {
-          mountFromPayload(cachedStatusPayload.value, "status");
-        } else {
-          openOrReloadPanel("status");
-        }
-        return;
-      }
       userPinnedOpening.value = target === "opening";
       const metaLatestId = props.webPanelMeta?.latestMessageId;
       const needsFetchForLatest =
@@ -1180,10 +802,12 @@ export const CardWebPanel = {
       }
     }
 
-    async function openOrReloadPanel(preferredTarget = "latest") {
+    async function openOrReloadPanel(preferredTarget) {
       if (!props.webPanelMeta || !props.owner) return;
-      const isStatusRequest =
-        preferredTarget === "status" && hasPinnedStatusMeta.value;
+      const targetChoice =
+        preferredTarget === "opening" || preferredTarget === "latest"
+          ? preferredTarget
+          : "latest";
       const scopeSnap = props.scopeKey;
       const mvuSigSnap = props.mvuPublicSignature;
       const seq = ++mountSeq;
@@ -1195,10 +819,7 @@ export const CardWebPanel = {
       error.value = "";
 
       try {
-        const res = await props.owner.call(
-          "card_web_panel",
-          isStatusRequest ? { target: "status" } : {},
-        );
+        const res = await props.owner.call("card_web_panel", {});
         if (
           seq !== mountSeq ||
           props.scopeKey !== scopeSnap ||
@@ -1210,28 +831,19 @@ export const CardWebPanel = {
         if (!res || typeof res !== "object" || typeof res.html !== "string" || !res.panelScope) {
           throw new Error("Invalid card web panel payload");
         }
-        if (isStatusRequest) {
-          cachedStatusPayload.value = res;
-          mountFromPayload(res, "status");
-        } else {
-          cachedPanelPayload.value = res;
-          const target =
-            preferredTarget === "opening" || preferredTarget === "latest"
-              ? preferredTarget
-              : "latest";
-          mountFromPayload(res, target);
-        }
+        cachedPanelPayload.value = res;
+        mountFromPayload(res, targetChoice);
       } catch (err) {
         if (
           seq === mountSeq &&
           props.scopeKey === scopeSnap &&
           props.mvuPublicSignature === mvuSigSnap
         ) {
-          clearLoadedPayloadAndSnapshotState();
+          clearLoadedPayloadAndSnapshotState(null);
           error.value = err?.message || String(err);
         }
       } finally {
-        if (seq === mountSeq || cachedPanelPayload.value || cachedStatusPayload.value) {
+        if (seq === mountSeq || cachedPanelPayload.value) {
           loading.value = false;
         }
       }
@@ -1285,98 +897,9 @@ export const CardWebPanel = {
         action !== "card_web_state" &&
         action !== "card_web_gameplay" &&
         action !== "card_web_plugin_request" &&
-        action !== "card_web_mvu_counter" &&
-        action !== "card_web_mvu_setup"
+        action !== "card_web_mvu_counter"
       ) {
         replyToOuter(false, null, "Unsupported card web action");
-        return;
-      }
-
-      if (activeSnapshotTarget.value === "status" || activePinnedMvuStatus.value) {
-        replyToOuter(false, null, "The author status panel is read-only");
-        return;
-      }
-
-      if (action === "card_web_mvu_setup") {
-        const setupSnap = activePinnedMvuSetup.value;
-        if (
-          !setupSnap ||
-          !setupSnap.writable ||
-          activeSnapshotTarget.value !== "opening" ||
-          activeSelectedMessageId.value !== 0
-        ) {
-          replyToOuter(
-            false,
-            null,
-            "Character setup is only writable once, before the first turn",
-          );
-          return;
-        }
-        if (activeSetupTxByScope.has(scopeSnap)) {
-          replyToOuter(false, null, "Character setup update is already in flight");
-          return;
-        }
-        const reqStatData = payload.statData;
-        if (!isNonEmptyPlainObject(reqStatData)) {
-          replyToOuter(false, null, "Invalid character setup payload");
-          return;
-        }
-        const txToken = Symbol("setupTx");
-        activeSetupTxByScope.set(scopeSnap, txToken);
-        try {
-          const result = await props.owner.call("card_web_mvu_setup", {
-            panelScope: panelScopeSnap,
-            statData: reqStatData,
-          });
-          if (
-            !isOpen.value ||
-            activeMountToken.value !== tokenSnap ||
-            activePanelScope.value !== panelScopeSnap ||
-            props.scopeKey !== scopeSnap ||
-            props.mvuPublicSignature !== mvuSigSnap ||
-            activeSnapshotTarget.value !== "opening" ||
-            activeSelectedMessageId.value !== 0
-          ) {
-            return;
-          }
-          if (
-            result &&
-            typeof result === "object" &&
-            result.data &&
-            typeof result.data === "object" &&
-            isNonEmptyPlainObject(result.data.stat_data)
-          ) {
-            const nextSetup = {
-              mode: "mvu-setup-v1",
-              writable: false,
-              data: { stat_data: result.data.stat_data },
-            };
-            activePinnedMvuSetup.value = nextSetup;
-            if (cachedPanelPayload.value && typeof cachedPanelPayload.value === "object") {
-              cachedPanelPayload.value = {
-                ...cachedPanelPayload.value,
-                pinnedMvuSetup: nextSetup,
-              };
-            }
-          }
-          error.value = "";
-          replyToOuter(true, result, "");
-        } catch (err) {
-          const msg = err?.message || String(err);
-          if (
-            isOpen.value &&
-            activeMountToken.value === tokenSnap &&
-            props.scopeKey === scopeSnap &&
-            props.mvuPublicSignature === mvuSigSnap
-          ) {
-            error.value = msg;
-          }
-          replyToOuter(false, null, msg);
-        } finally {
-          if (activeSetupTxByScope.get(scopeSnap) === txToken) {
-            activeSetupTxByScope.delete(scopeSnap);
-          }
-        }
         return;
       }
 
@@ -1559,7 +1082,7 @@ export const CardWebPanel = {
     );
 
     // When legacyLatest updates while the panel is open:
-    // - If the user explicitly pinned Opening (#0) or Status, keep the active view;
+    // - If the user explicitly pinned Opening (#0), keep the active view;
     // - Otherwise, follow the new Latest turn snapshot automatically.
     watch(
       () => props.webPanelMeta?.latestMessageId,
@@ -1569,71 +1092,12 @@ export const CardWebPanel = {
           isOpen.value &&
           !loading.value &&
           isLegacyOpening.value &&
-          activeSnapshotTarget.value !== "status" &&
           !userPinnedOpening.value &&
           nextId !== latestTurnNumber.value
         ) {
           openOrReloadPanel("latest");
         }
       },
-    );
-
-    // When trusted pinnedMvuStatus.data updates while the status panel is mounted,
-    // push plain JSON over the isolated relay without reloading the iframe.
-    watch(
-      () => props.webPanelMeta?.pinnedMvuStatus?.data?.stat_data,
-      (nextStatData) => {
-        if (!isNonEmptyPlainObject(nextStatData)) return;
-        let plainStatData = null;
-        try {
-          plainStatData = JSON.parse(JSON.stringify(nextStatData));
-        } catch (_e) {
-          return;
-        }
-        if (!isNonEmptyPlainObject(plainStatData)) return;
-        if (cachedStatusPayload.value && typeof cachedStatusPayload.value === "object") {
-          const prevStatus = cachedStatusPayload.value.pinnedMvuStatus;
-          cachedStatusPayload.value = {
-            ...cachedStatusPayload.value,
-            pinnedMvuStatus: {
-              ...(prevStatus && typeof prevStatus === "object" && typeof prevStatus.portrait === "string"
-                ? { portrait: prevStatus.portrait }
-                : {}),
-              data: { stat_data: plainStatData },
-            },
-          };
-        }
-        const tokenSnap = activeMountToken.value;
-        const panelScopeSnap = activePanelScope.value;
-        const frameWin = outerFrameRef.value?.contentWindow;
-        if (
-          !isOpen.value ||
-          loading.value ||
-          activeSnapshotTarget.value !== "status" ||
-          !activePinnedMvuStatus.value ||
-          !tokenSnap ||
-          !panelScopeSnap ||
-          !frameWin
-        ) {
-          return;
-        }
-        activePinnedMvuStatus.value = {
-          ...(typeof activePinnedMvuStatus.value.portrait === "string"
-            ? { portrait: activePinnedMvuStatus.value.portrait }
-            : {}),
-          data: { stat_data: plainStatData },
-        };
-        frameWin.postMessage(
-          {
-            __ktrpHostBridge: "host-to-outer",
-            mountToken: tokenSnap,
-            type: "status-data-push",
-            statData: plainStatData,
-          },
-          "*",
-        );
-      },
-      { deep: true },
     );
 
     return {
@@ -1646,8 +1110,6 @@ export const CardWebPanel = {
       activeTitle,
       activeSnapshotTarget,
       canSwitchLegacySnapshot,
-      canSwitchPinnedStatus,
-      pinnedStatusTitle,
       outerSrcdoc,
       outerFrameRef,
       issueMessage,
@@ -1680,18 +1142,9 @@ export const CardWebPanel = {
             >
               {{ t('cardWebPanelOpenBtn') }}
             </ActionButton>
-            <ActionButton
-              v-if="webPanelMeta.pinnedMvuStatus"
-              size="sm"
-              :disabled="loading"
-              data-testid="kt-rp-web-panel-open-status-btn"
-              @click="openOrReloadPanel('status')"
-            >
-              {{ pinnedStatusTitle }}
-            </ActionButton>
           </template>
           <template v-else>
-            <template v-if="canSwitchLegacySnapshot || canSwitchPinnedStatus">
+            <template v-if="canSwitchLegacySnapshot">
               <ActionButton
                 size="sm"
                 :variant="activeSnapshotTarget === 'opening' ? 'primary' : 'default'"
@@ -1702,7 +1155,6 @@ export const CardWebPanel = {
                 {{ t('cardWebPanelSnapshotOpeningBtn') }}
               </ActionButton>
               <ActionButton
-                v-if="canSwitchLegacySnapshot"
                 size="sm"
                 :variant="activeSnapshotTarget === 'latest' ? 'primary' : 'default'"
                 :disabled="loading || !canSwitchLegacySnapshot"
@@ -1710,16 +1162,6 @@ export const CardWebPanel = {
                 @click="selectLegacySnapshot('latest')"
               >
                 {{ t('cardWebPanelSnapshotLatestBtn') }}
-              </ActionButton>
-              <ActionButton
-                v-if="canSwitchPinnedStatus"
-                size="sm"
-                :variant="activeSnapshotTarget === 'status' ? 'primary' : 'default'"
-                :disabled="loading || !canSwitchPinnedStatus"
-                data-testid="kt-rp-web-panel-snapshot-status-btn"
-                @click="selectLegacySnapshot('status')"
-              >
-                {{ pinnedStatusTitle }}
               </ActionButton>
             </template>
             <ActionButton

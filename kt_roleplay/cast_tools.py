@@ -133,11 +133,11 @@ class CastTool(SceneTool):
 
 
 class ListLibraryCards(CastTool):
-    tool_name = "rp_list_library_cards"
-    description = "Find reusable character cards by name or description. This does not change the cast."
+    tool_id = "rp_list_library_cards"
+    tool_description = "Find reusable character cards by name or description. This does not change the cast."
     arguments = Lookup
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         query = Lookup.model_validate(args).query.strip().casefold()
         used = {m.cardId for m in self.host.novel.members(self.host.binding)}
@@ -145,11 +145,11 @@ class ListLibraryCards(CastTool):
 
 
 class SpawnCast(CastTool):
-    tool_name = "rp_spawn_cast_from_card"
-    description = "Add an independent NPC from a library card between scenes. Initial note is private to that NPC."
+    tool_id = "rp_spawn_cast_from_card"
+    tool_description = "Add an independent NPC from a library card between scenes. Initial note is private to that NPC."
     arguments = Spawn
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         request = Spawn.model_validate(args)
         card = await to_thread(get_card, library_dir(), request.card_id)
@@ -162,11 +162,11 @@ class SpawnCast(CastTool):
 
 
 class CreateCast(CastTool):
-    tool_name = "rp_create_cast_character"
-    description = "Create a new independent NPC between scenes. Save to the reusable card library only when requested."
+    tool_id = "rp_create_cast_character"
+    tool_description = "Create a new independent NPC between scenes. Save to the reusable card library only when requested."
     arguments = Create
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         request = Create.model_validate(args)
         card = CardFields(name=request.name, description=request.description, personality=request.personality,

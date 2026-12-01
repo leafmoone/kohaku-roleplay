@@ -8,6 +8,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from .card_state import FieldUpdate, StateField, Value
+from .director_state import AuthorNote, ObjectiveItem
+from .memory_tables import MemoryTableStore
 
 Key = Annotated[str, Field(min_length=1)]
 Visibility = Literal["public", "private"]
@@ -158,6 +160,10 @@ class Outcome(StoryModel):
 
 class Story(StoryModel):
     cast: list[Key]
+    lore_activation: dict[str,dict[str,int]] = Field(default_factory=dict)
+    memory_tables: MemoryTableStore = Field(default_factory=MemoryTableStore)
+    objectives: list[ObjectiveItem] = Field(default_factory=list, max_length=30)
+    author_note: AuthorNote = Field(default_factory=AuthorNote)
     completed: int = 0
     latest_prose: str = ""
     facts: list[str] = Field(default_factory=list)
@@ -232,11 +238,11 @@ def sheet_from_fields(fields: list[StateField], values: dict[str, Value]) -> Cha
         common = {"key": field.key, "label": field.label, "visibility": field.visibility}
         value = values.get(field.key, field.initial)
         if field.type == "number":
-            meters.append(SheetMeter(**common, current=value, max=field.max))
+            meters.append(SheetMeter.model_validate({**common, "current":value,"max":field.max}))
         elif field.type == "list":
-            lists.append(SheetList(**common, items=value))
+            lists.append(SheetList.model_validate({**common,"items":value}))
         else:
-            entries.append(SheetEntry(**common, value=value))
+            entries.append(SheetEntry.model_validate({**common,"value":value}))
     return CharacterSheet(meters=meters, entries=entries, lists=lists)
 
 

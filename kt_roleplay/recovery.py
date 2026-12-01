@@ -31,6 +31,8 @@ async def resume_scene(plugin, number: int) -> None:
     story = collect_reports(context, current)
     if story is not current:
         plugin.save_story(story)
+    if story.pending is None:
+        raise SceneError("The scene has already completed")
     missing = [actor for actor in story.pending.cues if actor not in story.pending.reports]
     if not missing:
         await root.inject_event(TriggerEvent(type="roleplay_resume", content=f"Resume pending scene {number}. Use the existing reports to adjudicate; do not start a new scene."))

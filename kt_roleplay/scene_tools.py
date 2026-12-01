@@ -6,8 +6,6 @@ from typing import Protocol
 
 from kohakuterrarium.core.channel import AgentChannel
 from kohakuterrarium.modules.tool.base import (
-    BaseTool,
-    ExecutionMode,
     ToolContext,
     ToolResult,
 )
@@ -35,6 +33,7 @@ from .novel import (
     npc_input,
     receive_report,
 )
+from .tool_base import DirectTool
 
 log = get_logger(__name__)
 
@@ -70,11 +69,18 @@ class Check(StoryModel):
     pass
 
 
-class SceneTool(BaseTool):
+class SceneTool(DirectTool):
     needs_context = True
     is_concurrency_safe = False
-    execution_mode = ExecutionMode.DIRECT
     arguments: type[BaseModel]
+
+    async def _execute(self, args: dict, context: ToolContext | None = None, **kwargs: object) -> ToolResult:
+        if context is None:
+            raise SceneError('This scene tool requires a KT tool context')
+        return await self.run_scene(args, context)
+
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
+        raise NotImplementedError
 
     def get_parameters_schema(self) -> dict:
         return self.arguments.model_json_schema()
@@ -137,8 +143,8 @@ def prepare_cue(context: ToolContext, group, story: Story, actor: str) -> dict[s
 
 
 class DispatchScene(SceneTool):
-    tool_name = "rp_dispatch_scene"
-    description = ('Start one scene. Pass cues as an object keyed by actual cast IDs; each value is '
+    tool_id = "rp_dispatch_scene"
+    tool_description = ('Start one scene. Pass cues as an object keyed by actual cast IDs; each value is '
                    'an object {"observation": "..."}, not a string. Include only actors who can perceive '
                    'the event. End the turn without prose while waiting for their reports.')
     arguments = Dispatch
@@ -147,7 +153,7 @@ class DispatchScene(SceneTool):
         super().__init__()
         self.host = host
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         cues = Dispatch.model_validate(args).cues
         group = resolve_group_context(context)
@@ -157,6 +163,7 @@ class DispatchScene(SceneTool):
         for actor in cues:
             await ensure_actor_running(group, actor)
         deliveries = {actor: prepare_cue(context, group, story, actor) for actor in cues}
+        assert story.pending is not None
         output = json.dumps({"scene": story.pending.number, "waiting": list(cues)})
         self.host.open_dispatched_scene(before, story, output)
         await gather(*(send_story_message(context, actor, cue) for actor, cue in deliveries.items()))
@@ -164,14 +171,14 @@ class DispatchScene(SceneTool):
 
 
 class ReportScene(SceneTool):
-    tool_name = "rp_report_scene"
-    description = ('Report your own proposal for the integer scene you received. Pass proposal as '
+    tool_id = "rp_report_scene"
+    tool_description = ('Report your own proposal for the integer scene you received. Pass proposal as '
                    'an object, not a JSON-encoded string: {"speech": "...", "attempted_action": "...", '
                    '"private_reaction": "..."}. All three values are strings; use "" when absent. '
                    'Do not claim the outcome.')
     arguments = Report
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         report = Report.model_validate(args)
         group = resolve_group_context(context, require_privileged=False)
         root = resolve_story_director(group)
@@ -227,24 +234,24 @@ def ingest_report(group, story: Story, message) -> Story:
 
 
 class CheckScene(SceneTool):
-    tool_name = "rp_scene_reports"
-    description = "Read actual, sender-checked NPC reports for the current scene. Never invent missing reports."
+    tool_id = "rp_scene_reports"
+    tool_description = "Read actual, sender-checked NPC reports for the current scene. Never invent missing reports."
     arguments = Check
 
     def __init__(self, host: SceneHost):
         super().__init__()
         self.host = host
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         Check.model_validate(args)
         story = collect_reports(context, self.host.story())
         self.host.save_story(story)
-        return ToolResult(output=story.model_dump_json())
+        return ToolResult(output=story.model_dump_json(exclude={'author_note','objectives','lore_activation','memory_tables'}))
 
 
 class CommitScene(SceneTool):
-    tool_name = "rp_commit_scene"
-    description = ('Commit directly when no proposals are needed, or adjudicate once all reports are in. Pass scene as an integer and outcome as an '
+    tool_id = "rp_commit_scene"
+    tool_description = ('Commit directly when no proposals are needed, or adjudicate once all reports are in. Pass scene as an integer and outcome as an '
                    'object containing {"prose": "..."}, not the prose string itself. Include changed '
                    'facts, memory_updates, sheet_updates, visible_status or card_updates in outcome when applicable. '
                    'When story choices are enabled, provide optional outcome.choices as ' + CHOICE_SHAPE + '. '
@@ -255,7 +262,7 @@ class CommitScene(SceneTool):
         super().__init__()
         self.host = host
 
-    async def _execute(self, args: dict, context: ToolContext) -> ToolResult:
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         request = Commit.model_validate(args)
         story = collect_reports(context, self.host.story())
         if story.pending is None:

@@ -9,6 +9,8 @@ import {
 
 import { CardWebPanel } from "./CardWebPanel.js";
 import { CharacterSheetView } from "./CharacterSheetView.js";
+import { normalizeObjectivesList } from "./DirectorControls.js";
+import { MvuStatusBar, isPlainObject } from "./MvuStatusBar.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import {
   findPrivilegedRootCreature,
@@ -191,10 +193,11 @@ function isFiniteNumericValue(val) {
   return typeof val === "number" && Number.isFinite(val);
 }
 
-function buildPublicFallbackItems(view, maxCount) {
+function buildPublicFallbackItems(view, maxCount, includeMvu) {
   const rawPanels = Array.isArray(view?.nativePanels) ? view.nativePanels : [];
   const rawFields = normalizeStateFields(view?.stateFields);
-  const rawMvuValues = Array.isArray(view?.mvu?.values) ? view.mvu.values : [];
+  const rawMvuValues =
+    includeMvu && Array.isArray(view?.mvu?.values) ? view.mvu.values : [];
 
   const buckets = [[], [], [], []];
 
@@ -264,6 +267,7 @@ export const RoleplayMiniPanel = {
     ActionButton,
     CardWebPanel,
     CharacterSheetView,
+    MvuStatusBar,
     NovelReaderModalHost,
   },
   setup() {
@@ -304,6 +308,21 @@ export const RoleplayMiniPanel = {
     const storyChoicesBusy = ref(false);
     let novelActionSeq = 0;
     let storyChoicesSeq = 0;
+
+    // Quick Dice Roller & Active Objectives preview state (Tavern + Novel director)
+    const diceExpanded = ref(false);
+    const diceExpression = ref("1d20");
+    const diceMode = ref("normal");
+    const diceDcInput = ref("");
+    const diceReason = ref("");
+    const diceBusy = ref(false);
+    const diceError = ref("");
+    const diceNotice = ref("");
+    let diceReqSeq = 0;
+    let diceMutationSeq = 0;
+
+    const miniObjectiveBusy = ref(false);
+    let miniObjectiveSeq = 0;
 
     let unmounted = false;
     let focusEpoch = 0;
@@ -409,6 +428,34 @@ export const RoleplayMiniPanel = {
       return JSON.stringify(ids);
     });
 
+    const hasPublicMvuStatus = computed(() => {
+      if (!isActiveTavern.value || !state.value.mvu) return false;
+      const pubTree = state.value.mvu.publicTree;
+      if (isPlainObject(pubTree) && Object.keys(pubTree).length > 0) return true;
+      return Array.isArray(state.value.mvu.values) && state.value.mvu.values.length > 0;
+    });
+
+    const activeObjectivesPreview = computed(() => {
+      if (!isActiveTavern.value && !isActiveNovel.value) return [];
+      return normalizeObjectivesList(state.value.objectives)
+        .filter((obj) => obj.status === "active")
+        .slice(0, 3);
+    });
+
+    const hasPendingAuthorNote = computed(() => {
+      if (!isActiveTavern.value && !isActiveNovel.value) return false;
+      const note = state.value.authorNote;
+      return Boolean(note && typeof note.text === "string" && note.text.trim());
+    });
+
+    const authorNoteIsOnce = computed(() => Boolean(state.value.authorNote?.once));
+
+    const recentDiceList = computed(() => {
+      if (!isActiveTavern.value && !isActiveNovel.value) return [];
+      const list = Array.isArray(state.value.recentDice) ? state.value.recentDice : [];
+      return list.slice(0, 8);
+    });
+
     const summaryMode = computed(() => {
       if (!isActiveTavern.value) return "none";
       const pinnedItems = state.value.headerSummary?.items;
@@ -434,7 +481,7 @@ export const RoleplayMiniPanel = {
               typeof item.label === "string" &&
               item.label,
           )
-        : buildPublicFallbackItems(state.value, maxPins);
+        : buildPublicFallbackItems(state.value, maxPins, !hasPublicMvuStatus.value);
     });
 
     const summaryItems = computed(() =>
@@ -495,6 +542,8 @@ export const RoleplayMiniPanel = {
       resumeMutationSeq += 1;
       novelActionSeq += 1;
       storyChoicesSeq += 1;
+      diceMutationSeq += 1;
+      miniObjectiveSeq += 1;
       scriptBusy.value = false;
       scriptError.value = "";
       scriptSuccessNotice.value = "";
@@ -505,6 +554,10 @@ export const RoleplayMiniPanel = {
       novelActionBusy.value = false;
       novelActionError.value = "";
       storyChoicesBusy.value = false;
+      diceBusy.value = false;
+      diceError.value = "";
+      diceNotice.value = "";
+      miniObjectiveBusy.value = false;
     }
 
     watch(
@@ -787,6 +840,136 @@ export const RoleplayMiniPanel = {
       }
     }
 
+    function setDicePreset(expr) {
+      diceExpression.value = expr;
+      diceError.value = "";
+    }
+
+    function deliveryNoticeText(delivery, receipt) {
+      const total = receipt && Number.isFinite(Number(receipt.total)) ? receipt.total : "--";
+      const expr = receipt && typeof receipt.expression === "string" ? receipt.expression : diceExpression.value;
+      if (delivery === "sent") return t("diceDeliverySent", { expr, total });
+      if (delivery === "queued" || delivery === "submitting") {
+        return t("diceDeliveryQueued", { expr, total });
+      }
+      if (delivery === "busy") return t("diceDeliveryBusy", { expr, total });
+      if (delivery === "unknown") return t("diceDeliveryUnknown", { expr, total });
+      return t("diceDeliveryRecorded", { expr, total });
+    }
+
+    async function performDiceRoll(sendToChat) {
+      if (unmounted || diceBusy.value || (!isActiveTavern.value && !isActiveNovel.value)) return;
+      const expr = String(diceExpression.value || "").trim();
+      if (!expr) {
+        diceError.value = t("diceExprRequired");
+        return;
+      }
+      const rawDc = String(diceDcInput.value ?? "").trim();
+      let dcVal;
+      if (rawDc !== "") {
+        const parsedDc = Number(rawDc);
+        if (!Number.isInteger(parsedDc)) {
+          diceError.value = t("diceDcInvalid");
+          return;
+        }
+        dcVal = parsedDc;
+      }
+
+      const epochSnap = focusEpoch;
+      const focusSnap = focusScopeKey.value;
+      const seq = ++diceMutationSeq;
+      const reqId = `play-${Date.now()}-${++diceReqSeq}`;
+      diceBusy.value = true;
+      diceError.value = "";
+      diceNotice.value = "";
+
+      const payload = {
+        expression: expr,
+        mode: diceMode.value === "advantage" || diceMode.value === "disadvantage" ? diceMode.value : "normal",
+        reason: String(diceReason.value || "").trim(),
+        requestId: reqId,
+        sendToChat: Boolean(sendToChat),
+      };
+      if (dcVal !== undefined) {
+        payload.dc = dcVal;
+      }
+
+      try {
+        // Single owner RPC handles both host roll receipt and optional chat injection;
+        // frontend must never perform a second roll or duplicate chat send.
+        const reply = await owner.call("roll_dice", payload);
+        if (
+          unmounted ||
+          epochSnap !== focusEpoch ||
+          focusScopeKey.value !== focusSnap ||
+          seq !== diceMutationSeq
+        ) {
+          return;
+        }
+        const receipt = reply && typeof reply === "object" ? reply.receipt || null : null;
+        const delivery = reply && typeof reply === "object" ? String(reply.delivery || "recorded") : "recorded";
+        diceNotice.value = deliveryNoticeText(delivery, receipt);
+        if (delivery === "sent" || delivery === "queued") {
+          diceReason.value = "";
+        }
+      } catch (err) {
+        if (
+          !unmounted &&
+          epochSnap === focusEpoch &&
+          focusScopeKey.value === focusSnap &&
+          seq === diceMutationSeq
+        ) {
+          diceError.value = err?.message || String(err);
+        }
+      } finally {
+        if (!unmounted && seq === diceMutationSeq) {
+          diceBusy.value = false;
+        }
+      }
+    }
+
+    async function completeMiniObjective(obj) {
+      if (unmounted || miniObjectiveBusy.value || !obj || !obj.id) return;
+      const epochSnap = focusEpoch;
+      const focusSnap = focusScopeKey.value;
+      const seq = ++miniObjectiveSeq;
+      miniObjectiveBusy.value = true;
+      try {
+        const res = await owner.call("upsert_objective", {
+          id: obj.id,
+          title: obj.title,
+          status: "completed",
+          note: obj.note || "",
+        });
+        if (
+          unmounted ||
+          epochSnap !== focusEpoch ||
+          focusScopeKey.value !== focusSnap ||
+          seq !== miniObjectiveSeq
+        ) {
+          return;
+        }
+        if (res && res.state && typeof res.state === "object") {
+          owner.state.value = res.state;
+        } else if (res && typeof res === "object" && typeof res.mode === "string") {
+          owner.state.value = res;
+        }
+      } catch (err) {
+        if (
+          !unmounted &&
+          epochSnap === focusEpoch &&
+          focusScopeKey.value === focusSnap &&
+          seq === miniObjectiveSeq
+        ) {
+          notify(err?.message || String(err), "error");
+        }
+      } finally {
+        if (!unmounted && seq === miniObjectiveSeq) {
+          miniObjectiveBusy.value = false;
+        }
+      }
+    }
+
     function openNovelReader() {
       const sid = session.value?.id || "";
       const rawCreatures =
@@ -828,6 +1011,23 @@ export const RoleplayMiniPanel = {
       headerTitle,
       tavernScopeKey,
       mvuPublicSignature,
+      hasPublicMvuStatus,
+      activeObjectivesPreview,
+      hasPendingAuthorNote,
+      authorNoteIsOnce,
+      recentDiceList,
+      diceExpanded,
+      diceExpression,
+      diceMode,
+      diceDcInput,
+      diceReason,
+      diceBusy,
+      diceError,
+      diceNotice,
+      miniObjectiveBusy,
+      setDicePreset,
+      performDiceRoll,
+      completeMiniObjective,
       novelView,
       novelActorTabs,
       selectedNovelActorId,
@@ -945,6 +1145,49 @@ export const RoleplayMiniPanel = {
       </p>
 
       <template v-else-if="isActiveTavern">
+        <MvuStatusBar
+          v-if="hasPublicMvuStatus"
+          class="ktrp-mini-section"
+          :public-tree="state.mvu?.publicTree || null"
+          :fallback-values="state.mvu?.values || []"
+          :last-diff="state.mvu?.lastDiff || null"
+          :max-items="8"
+          :compact="true"
+        />
+
+        <div
+          v-if="activeObjectivesPreview.length || hasPendingAuthorNote"
+          class="ktrp-mini-section ktrp-mini-director-preview"
+          data-testid="kt-rp-mini-director-preview"
+        >
+          <div class="ktrp-row-between">
+            <span class="ktrp-label">{{ t('objectivesTitle') }}</span>
+            <span
+              v-if="hasPendingAuthorNote"
+              class="ktrp-chip ktrp-chip--accent"
+              data-testid="kt-rp-mini-author-note-pill"
+            >
+              {{ authorNoteIsOnce ? t('authorNotePendingOnceBadge') : t('authorNoteActiveBadge') }}
+            </span>
+          </div>
+          <div v-if="activeObjectivesPreview.length" class="ktrp-mini-objectives-list">
+            <label
+              v-for="obj in activeObjectivesPreview"
+              :key="obj.id"
+              class="ktrp-mvu-option ktrp-mini-objective-item"
+              :data-testid="'kt-rp-mini-objective-' + obj.id"
+            >
+              <input
+                type="checkbox"
+                :checked="false"
+                :disabled="miniObjectiveBusy"
+                @change="completeMiniObjective(obj)"
+              />
+              <span>{{ obj.title }}</span>
+            </label>
+          </div>
+        </div>
+
         <div
           v-if="summaryItems.length"
           class="ktrp-mini-section"
@@ -1032,7 +1275,7 @@ export const RoleplayMiniPanel = {
           </div>
         </div>
         <p
-          v-else
+          v-else-if="!hasPublicMvuStatus"
           class="ktrp-muted"
           data-testid="kt-rp-mini-summary-empty"
         >
@@ -1127,6 +1370,39 @@ export const RoleplayMiniPanel = {
       </template>
 
       <template v-else-if="isActiveNovel">
+        <div
+          v-if="activeObjectivesPreview.length || hasPendingAuthorNote"
+          class="ktrp-mini-section ktrp-mini-director-preview"
+          data-testid="kt-rp-mini-director-preview"
+        >
+          <div class="ktrp-row-between">
+            <span class="ktrp-label">{{ t('objectivesTitle') }}</span>
+            <span
+              v-if="hasPendingAuthorNote"
+              class="ktrp-chip ktrp-chip--accent"
+              data-testid="kt-rp-mini-author-note-pill"
+            >
+              {{ authorNoteIsOnce ? t('authorNotePendingOnceBadge') : t('authorNoteActiveBadge') }}
+            </span>
+          </div>
+          <div v-if="activeObjectivesPreview.length" class="ktrp-mini-objectives-list">
+            <label
+              v-for="obj in activeObjectivesPreview"
+              :key="obj.id"
+              class="ktrp-mvu-option ktrp-mini-objective-item"
+              :data-testid="'kt-rp-mini-objective-' + obj.id"
+            >
+              <input
+                type="checkbox"
+                :checked="false"
+                :disabled="miniObjectiveBusy"
+                @change="completeMiniObjective(obj)"
+              />
+              <span>{{ obj.title }}</span>
+            </label>
+          </div>
+        </div>
+
         <div class="ktrp-mini-section" data-testid="kt-rp-mini-novel">
           <div class="ktrp-row-between">
             <div class="ktrp-inline-actions">
@@ -1235,6 +1511,149 @@ export const RoleplayMiniPanel = {
           <p class="ktrp-muted">{{ t('miniPanelInactiveHint') }}</p>
         </div>
       </template>
+
+      <!-- Quick Host-Verified Dice Roller (Tavern + Novel Director) -->
+      <div
+        v-if="isActiveTavern || isActiveNovel"
+        class="ktrp-mini-section ktrp-mini-dice"
+        data-testid="kt-rp-mini-dice-section"
+      >
+        <div class="ktrp-row-between">
+          <span class="ktrp-label">{{ t('diceQuickTitle') }}</span>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            :aria-expanded="String(diceExpanded)"
+            data-testid="kt-rp-mini-dice-toggle"
+            @click="diceExpanded = !diceExpanded"
+          >
+            {{ diceExpanded ? t('collapseFieldBtn') : t('expandFieldBtn') }}
+          </ActionButton>
+        </div>
+
+        <div v-if="diceExpanded" class="ktrp-mini-dice-body" data-testid="kt-rp-mini-dice-body">
+          <div class="ktrp-inline-actions ktrp-dice-presets">
+            <button
+              v-for="preset in ['1d20', '2d6', '1d100']"
+              :key="preset"
+              type="button"
+              class="ktrp-mvu-icon-btn"
+              :disabled="diceBusy"
+              :data-testid="'kt-rp-dice-preset-' + preset"
+              @click="setDicePreset(preset)"
+            >
+              {{ preset }}
+            </button>
+            <div class="ktrp-mvu-segmented" role="group" :aria-label="t('diceModeLabel')">
+              <button
+                type="button"
+                class="ktrp-mvu-seg-btn"
+                :class="{ 'is-active': diceMode === 'normal' }"
+                :disabled="diceBusy"
+                data-testid="kt-rp-dice-mode-normal"
+                @click="diceMode = 'normal'"
+              >
+                {{ t('diceModeNormal') }}
+              </button>
+              <button
+                type="button"
+                class="ktrp-mvu-seg-btn"
+                :class="{ 'is-active': diceMode === 'advantage' }"
+                :disabled="diceBusy"
+                data-testid="kt-rp-dice-mode-advantage"
+                @click="diceMode = 'advantage'"
+              >
+                {{ t('diceModeAdvantage') }}
+              </button>
+              <button
+                type="button"
+                class="ktrp-mvu-seg-btn"
+                :class="{ 'is-active': diceMode === 'disadvantage' }"
+                :disabled="diceBusy"
+                data-testid="kt-rp-dice-mode-disadvantage"
+                @click="diceMode = 'disadvantage'"
+              >
+                {{ t('diceModeDisadvantage') }}
+              </button>
+            </div>
+          </div>
+
+          <div class="ktrp-dice-input-row">
+            <input
+              v-model="diceExpression"
+              type="text"
+              class="ktrp-input ktrp-mvu-input-sm"
+              :placeholder="t('diceExprPlaceholder')"
+              :disabled="diceBusy"
+              data-testid="kt-rp-dice-expr-input"
+            />
+            <input
+              v-model="diceDcInput"
+              type="text"
+              class="ktrp-input ktrp-dice-dc-input"
+              :placeholder="t('diceDcPlaceholder')"
+              :disabled="diceBusy"
+              data-testid="kt-rp-dice-dc-input"
+            />
+            <input
+              v-model="diceReason"
+              type="text"
+              class="ktrp-input ktrp-mvu-input-grow"
+              :placeholder="t('diceReasonPlaceholder')"
+              :disabled="diceBusy"
+              data-testid="kt-rp-dice-reason-input"
+              @keyup.enter="performDiceRoll(false)"
+            />
+          </div>
+
+          <div class="ktrp-row-end ktrp-dice-actions">
+            <ActionButton
+              size="sm"
+              :disabled="diceBusy"
+              data-testid="kt-rp-dice-roll-only-btn"
+              @click="performDiceRoll(false)"
+            >
+              {{ t('diceRollOnlyBtn') }}
+            </ActionButton>
+            <ActionButton
+              size="sm"
+              variant="primary"
+              :disabled="diceBusy"
+              data-testid="kt-rp-dice-roll-send-btn"
+              @click="performDiceRoll(true)"
+            >
+              {{ t('diceRollSendBtn') }}
+            </ActionButton>
+          </div>
+
+          <p v-if="diceError" class="ktrp-error-inline" role="alert" data-testid="kt-rp-dice-error">
+            {{ diceError }}
+          </p>
+          <p v-else-if="diceNotice" class="ktrp-muted" role="status" data-testid="kt-rp-dice-notice">
+            {{ diceNotice }}
+          </p>
+
+          <div v-if="recentDiceList.length" class="ktrp-dice-history" data-testid="kt-rp-dice-history">
+            <div
+              v-for="item in recentDiceList"
+              :key="item.rollId || (item.expression + '-' + item.total)"
+              class="ktrp-dice-history-row"
+              data-testid="kt-rp-dice-history-row"
+            >
+              <span class="ktrp-dice-history-reason">{{ item.reason || t('diceDefaultReason') }}</span>
+              <span class="ktrp-mono-text ktrp-muted">{{ item.expression }}</span>
+              <strong class="ktrp-mono-text">{{ item.total }}</strong>
+              <span
+                v-if="item.dc !== undefined && item.dc !== null"
+                class="ktrp-chip ktrp-dice-dc-pill"
+                :class="item.passed ? 'is-pass' : 'is-fail'"
+              >
+                {{ t(item.passed ? 'diceDcPassed' : 'diceDcFailed', { dc: item.dc }) }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <button
         v-if="!playWindowIsPhone"

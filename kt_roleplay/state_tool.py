@@ -2,12 +2,13 @@
 
 from typing import Protocol
 
+from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import Field, ValidationError
-from kohakuterrarium.modules.tool.base import BaseTool, ExecutionMode, ToolResult
 
 from .card_state import FieldUpdate
 from .errors import SettlementRejected
 from .novel import StoryModel
+from .tool_base import DirectTool
 
 
 class TavernChanges(StoryModel):
@@ -18,11 +19,10 @@ class StateHost(Protocol):
     def apply_card_changes(self, changes: list[FieldUpdate]) -> None: ...
 
 
-class SetCardState(BaseTool):
-    tool_name = "rp_set_card_state"
-    description = ("Record the declared field changes that must succeed together for one in-world action. "
+class SetCardState(DirectTool):
+    tool_id = "rp_set_card_state"
+    tool_description = ("Record the declared field changes that must succeed together for one in-world action. "
                    "Use a separate call for each independent action; do not publish private fields.")
-    execution_mode = ExecutionMode.DIRECT
 
     def __init__(self, host: StateHost):
         super().__init__()
@@ -31,7 +31,7 @@ class SetCardState(BaseTool):
     def get_parameters_schema(self) -> dict:
         return TavernChanges.model_json_schema()
 
-    async def _execute(self, args: dict) -> ToolResult:
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         try:
             changes = TavernChanges.model_validate(args).changes
         except ValidationError as exc:

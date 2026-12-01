@@ -4,12 +4,6 @@ import json
 import sys
 from time import perf_counter
 
-_MAX_SCHEMA_INPUT = 768 * 1024
-# Bound the specialized opening-schema result separately from ordinary state snapshots.
-OPENING_SCHEMA_RESULT_BYTES = 68 * 1024
-# QuickJS may spell each number less compactly than the Python wire encoder.
-_MAX_SCHEMA_INTERMEDIATE_BYTES = 128 * 1024
-
 _BRIDGE = r"""
 (raw) => {
   const {values, event, args, buttons} = JSON.parse(raw);
@@ -216,18 +210,6 @@ def execute(payload: dict) -> dict:
         return {'status': 'script_limit' if 'interrupted' in error.lower() else 'script_error'}
 
 
-def _execute_opening_schema(payload: dict) -> dict:
-    context = _sandbox_context()
-    deadline = perf_counter() + 0.75
-    _evaluate_module(context, payload['code'], deadline)
-    result = context.get('__kt_parse_schema')(json.dumps(payload['values'], allow_nan=False))
-    if not isinstance(result, str):
-        return {'status': 'script_error'}
-    if len(result.encode('utf-8')) > _MAX_SCHEMA_INTERMEDIATE_BYTES:
-        return {'status': 'script_limit'}
-    return {'status': 'ok', 'values': json.loads(result)}
-
-
 _LORE_RENDER = r"""
 async (program, wire, player) => {
     const parse = JSON.parse, own = Object.hasOwn;
@@ -280,21 +262,15 @@ def _render_lore(payload: dict):
 
 
 def main() -> None:
+    mvu = sys.argv[1:] == ['mvu']
     try:
-        mvu = sys.argv[1:] == ['mvu']
-        schema = sys.argv[1:] == ['schema']
-        # This pipe is written by the trusted host, after it resolves the card's approved code.
-        raw = sys.stdin.buffer.read(_MAX_SCHEMA_INPUT + 1) if schema else sys.stdin.buffer.read()
-        if schema and len(raw) > _MAX_SCHEMA_INPUT:
-            result = {'status': 'script_limit'}
-        elif mvu:
+        raw = sys.stdin.buffer.read()
+        if mvu:
             # -I excludes the script's directory. Import the trusted package, not card or session paths.
             from pathlib import Path
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             from kt_roleplay.script_mvu import execute_update
             result = execute_update(json.loads(raw))
-        elif schema:
-            result = _execute_opening_schema(json.loads(raw))
         elif sys.argv[1:] == ['lore']:
             for text in _render_lore(json.loads(raw)):
                 print(json.dumps(text, ensure_ascii=True), flush=True)
@@ -307,14 +283,7 @@ def main() -> None:
         result = {'status': 'invalid_update', 'reason': str(exc)} if mvu else {'status': 'script_error'}
     except (KeyError, TypeError, RecursionError):
         result = {"status": "script_error"}
-    if schema:
-        try:
-            wire = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
-        except (ValueError, RecursionError):
-            wire = b'{"status":"script_error"}'
-        sys.stdout.buffer.write(wire if len(wire) <= OPENING_SCHEMA_RESULT_BYTES else b'{"status":"script_limit"}')
-    else:
-        sys.stdout.buffer.write(json.dumps(result, ensure_ascii=True, allow_nan=False).encode("ascii"))
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=True, allow_nan=False).encode("ascii"))
 
 
 if __name__ == "__main__":

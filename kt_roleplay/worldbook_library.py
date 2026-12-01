@@ -81,6 +81,146 @@ def import_worldbook(directory: Path, original: bytes, name: str) -> WorldbookSu
     return WorldbookSummary(id=key, name=name, totalEntries=stats["totalEntries"], supportedEntries=stats["supportedEntries"])
 
 
+def archive_entry(name: str, keys: list[str], content: str, constant: bool = False) -> dict:
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(content, str)
+        or not content.strip()
+        or type(constant) is not bool
+        or not isinstance(keys, list)
+        or not all(isinstance(k, str) and k.strip() for k in keys)
+        or not constant
+        and not keys
+    ):
+        raise CardError("A memory entry needs a name, text and keywords (unless constant)")
+    entry = {
+        "name": name,
+        "keys": keys,
+        "content": content,
+        "constant": constant,
+        "enabled": True,
+        "position": "after_char",
+        "insertion_order": 100,
+    }
+    if not read_worldbook({"entries": [entry]}).entries:
+        raise CardError("Unsupported memory entry content or keywords")
+    return entry
+
+
+def write_archive_entry(
+    directory: Path,
+    book_id: str | None,
+    book_name: str,
+    entry: dict,
+    *,
+    token: str | None = None,
+    allow_insert: bool = True,
+):
+    """Commit original JSON, counts and an optional archive operation ID together."""
+    with _open(directory) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if token:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS memory_archive_writes (token TEXT PRIMARY KEY, book TEXT NOT NULL, name TEXT NOT NULL, idx INTEGER NOT NULL)"
+            )
+            prior = db.execute(
+                "SELECT book,name,idx FROM memory_archive_writes WHERE token=?", (token,)
+            ).fetchone()
+            if prior:
+                key, name, idx = prior
+                row = db.execute("SELECT original FROM worldbooks WHERE id=?", (key,)).fetchone()
+                return (
+                    WorldbookReference(id=key, name=name),
+                    read_worldbook(_document(row[0])) if row else None,
+                    idx,
+                )
+        if not allow_insert:
+            raise CardError("Archive revision changed before any library write; reload before retrying")
+        if book_id is None:
+            key = uuid4().hex
+            name = _name(book_name)
+            doc = {"entries": []}
+        else:
+            key = book_id
+            row = db.execute("SELECT name,original FROM worldbooks WHERE id=?", (key,)).fetchone()
+            if row is None:
+                raise WorldbookNotFound(key)
+            name, original = row
+            doc = _document(original)
+        entries = doc["entries"]
+        idx = len(entries)
+        if isinstance(entries, dict):
+            uid = idx
+            used = {str(v["uid"]) for v in entries.values() if isinstance(v, dict) and "uid" in v}
+            while str(uid) in entries or str(uid) in used:
+                uid += 1
+            entries[str(uid)] = {
+                "uid": uid,
+                "key": entry["keys"],
+                "comment": entry["name"],
+                "disable": False,
+                "content": entry["content"],
+                "constant": entry["constant"],
+                "position": 1,
+                "order": 100,
+            }
+        else:
+            entries.append(entry)
+        raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        book = read_worldbook(_document(raw))
+        stats = book.diagnostics()
+        if book_id is None:
+            db.execute(
+                "INSERT INTO worldbooks VALUES (?,?,?,?,?)",
+                (key, name, raw, stats["totalEntries"], stats["supportedEntries"]),
+            )
+        else:
+            db.execute(
+                "UPDATE worldbooks SET original=?, entry_count=?, supported_count=? WHERE id=?",
+                (raw, stats["totalEntries"], stats["supportedEntries"], key),
+            )
+        if token:
+            db.execute("INSERT INTO memory_archive_writes VALUES (?,?,?,?)", (token, key, name, idx))
+        return WorldbookReference(id=key, name=name), book, idx
+
+
+def append_worldbook_entry(
+    directory: Path, worldbook_id: str, *, name: str, keys: list[str], content: str, constant: bool = False
+) -> tuple[WorldbookReference, LoreBook, int]:
+    ref, book, idx = write_archive_entry(
+        directory, worldbook_id, "", archive_entry(name, keys, content, constant)
+    )
+    assert book is not None
+    return ref, book, idx
+
+
+def create_worldbook_with_entry(
+    directory: Path,
+    worldbook_name: str,
+    *,
+    entry_name: str,
+    keys: list[str],
+    content: str,
+    constant: bool = False,
+) -> tuple[WorldbookSummary, LoreBook, int]:
+    ref, book, idx = write_archive_entry(
+        directory, None, worldbook_name, archive_entry(entry_name, keys, content, constant)
+    )
+    assert book is not None
+    stats = book.diagnostics()
+    return (
+        WorldbookSummary(
+            id=ref["id"],
+            name=ref["name"],
+            totalEntries=stats["totalEntries"],
+            supportedEntries=stats["supportedEntries"],
+        ),
+        book,
+        idx,
+    )
+
+
 def list_worldbooks(directory: Path) -> tuple[list[WorldbookSummary], dict[str, str]]:
     with _open(directory) as db:
         rows = db.execute("SELECT id,name,entry_count,supported_count FROM worldbooks ORDER BY name COLLATE NOCASE,id")

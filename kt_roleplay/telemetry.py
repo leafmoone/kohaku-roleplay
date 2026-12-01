@@ -1,0 +1,100 @@
+"""Last-request diagnostics; never persist prompt text or add it to model context."""
+
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from kohakuterrarium.core.conversation.elide import estimate_message_tokens
+from kohakuterrarium.llm.message import UserMessage
+
+
+@dataclass
+class LoreTrace:
+    entries: list[dict] = field(default_factory=list)
+    total: int = 0
+    budget: int = 0
+    failures: int = 0
+
+    def view(self):
+        return {
+            "totalEntries": self.total,
+            "activeCount": len(self.entries),
+            "usedTokens": sum(e["tokens"] for e in self.entries),
+            "budgetTokens": self.budget,
+            "templateFailures": self.failures,
+            "entries": self.entries,
+        }
+
+
+def summary(detail):
+    if detail is None:
+        return None
+    return {
+        "at": detail["at"],
+        "totalTokens": detail["totalTokens"],
+        "kvStatus": detail["kvCache"]["status"],
+        "activeLoreCount": detail["lore"]["activeCount"],
+    }
+
+
+def legacy_lore_view(detail):
+    if not detail or not detail["lore"]["totalEntries"]:
+        return None
+    lore = detail["lore"]
+    return {
+        **{
+            k: lore[k]
+            for k in ("totalEntries", "usedTokens", "budgetTokens", "templateFailures")
+        },
+        "activeTitles": [e["title"] for e in lore["entries"]],
+    }
+
+
+def mvu_summary(play):
+    if play is None or play.mvu is None:
+        return None
+    mvu = play.mvu
+    diff = mvu.last_diff or {}
+    return {
+        "revision": mvu.revision,
+        "settleMode": play.mvu_settle_mode,
+        "lastDiffCount": len(diff.get("changes", [])),
+        "lastSource": (mvu.last_attempt or diff).get("source"),
+        "lastAttempt": mvu.last_attempt,
+    }
+
+
+def snapshot(mode, head, previous, messages, lore, mvu, segments, text):
+    def cost(s):
+        return estimate_message_tokens(UserMessage(s)) if s else 0
+
+    history = sum(
+        cost(text(m))
+        + (
+            cost(json.dumps(m["tool_calls"], ensure_ascii=False))
+            if m.get("tool_calls")
+            else 0
+        )
+        for m in messages
+    )
+    breakdown = {
+        "staticHead": cost(head),
+        "history": history,
+        **{key: cost(value) for key, value in segments.items()},
+    }
+    return {
+        "at": datetime.now(UTC).isoformat(),
+        "mode": mode,
+        "totalTokens": sum(breakdown.values()),
+        "breakdown": breakdown,
+        "kvCache": {
+            "status": "first"
+            if previous is None
+            else "stable"
+            if previous == head
+            else "changed",
+            "headLength": len(head),
+        },
+        "lore": lore.view(),
+        "mvu": mvu,
+    }

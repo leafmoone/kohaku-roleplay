@@ -1,13 +1,13 @@
 """Cache a confirmed legacy opening entry and prepare it for an isolated session."""
+import re
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
-import re
 from sqlite3 import Connection
 from typing import Literal, TypedDict
 from urllib.parse import urljoin, urlsplit
 
-from .card_web import WebPanel, _MAX_HTML
+from .card_web import _MAX_HTML, WebPanel
 from .cards import ParsedCard, parse_card
 from .errors import CardError
 from .legacy_web import LegacyRemoteOpening
@@ -55,8 +55,8 @@ _VUE_RUNTIME_URLS = (
     'https://cdn.jsdelivr.net/npm/vue@3.5.22/+esm',
 )
 _RESOURCES = {'src', 'srcset', 'imagesrcset', 'href', 'xlink:href', 'poster', 'action', 'formaction', 'data'}
-_CSS_REFERENCE = re.compile(r'@import\b|\b(?:url|image-set)\s*\(', re.I)
-_UNSAFE_SCRIPT_DATA = re.compile(r'</script|<!--|\x00', re.I)
+_CSS_REFERENCE = re.compile(r'@import\b|\b(?:url|image-set)\s*\(', re.IGNORECASE)
+_UNSAFE_SCRIPT_DATA = re.compile(r'</script|<!--|\x00', re.IGNORECASE)
 # The HTML script types include legacy JavaScript MIME type essences.
 _JS_TYPES = {
     '', 'module', 'application/ecmascript', 'application/javascript',
@@ -91,9 +91,9 @@ class _EntryResources(HTMLParser):
         if tag in {'base', 'frame', 'iframe', 'embed', 'object'} or (tag == 'meta' and attr('http-equiv') == 'refresh'):
             self.unsupported = True
         for name, value in attrs:
-            if name in _RESOURCES and value and value.strip():
-                if name not in {'href', 'xlink:href'} or not value.lstrip().startswith('#'):
-                    self.other_resources = self.needs_resources = True
+            if name in _RESOURCES and value and value.strip() and (
+                    name not in {'href', 'xlink:href'} or not value.lstrip().startswith('#')):
+                self.other_resources = self.needs_resources = True
             if name == 'style' and value and _CSS_REFERENCE.search(value):
                 self.other_resources = self.needs_resources = True
         if tag == 'script' and attr('type') in _JS_TYPES and not any(name == 'src' for name, _ in attrs):
@@ -133,11 +133,10 @@ class _EntryResources(HTMLParser):
 class _OpeningModuleDeclarations(HTMLParser):
     """A narrow authorization grammar, separate from resource diagnostics."""
 
-    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, 'title', 'textarea', 'xmp',
-                              'noscript', 'noembed', 'noframes', 'iframe')
-    _void = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
-             'param', 'source', 'track', 'wbr'}
-    _script_parents = {(), ('html',), ('head',), ('body',), ('html', 'head'), ('html', 'body')}
+    _raw_text = frozenset({'title','textarea','xmp','noscript','noembed','noframes','iframe'})
+    _void = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+             'param', 'source', 'track', 'wbr'})
+    _script_parents = frozenset({(), ('html',), ('head',), ('body',), ('html', 'head'), ('html', 'body')})
 
     def __init__(self, *, capture_body: bool = False) -> None:
         super().__init__()
@@ -175,6 +174,8 @@ class _OpeningModuleDeclarations(HTMLParser):
                 self.script = []
                 if self.capture_body:
                     self._body_start = self.getpos(), len(self.get_starttag_text() or '')
+        if tag in self._raw_text:
+            self.set_cdata_mode(tag)
         if tag not in self._void:
             self.tags.append(tag)
 

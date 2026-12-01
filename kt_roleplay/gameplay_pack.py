@@ -1,7 +1,7 @@
 """Resolve an authored card's optional gameplay requirement against installed KT packages."""
 
-from copy import deepcopy
 import re
+from copy import deepcopy
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 

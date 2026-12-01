@@ -6,6 +6,7 @@ from unicodedata import category
 from uuid import uuid4
 
 import yaml
+from kohakuterrarium.modules.tool.base import BaseTool
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from kohakuterrarium.terrarium.tools.context import compute_group
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -314,7 +315,7 @@ class NovelBinding:
                 "isProcessing": bool(binding.host_agent and binding.host_agent.is_processing), "cast": cast,
                 "chapters": [chapter_view(chapter) for chapter in story_chapters(story)], "latestProse": split_choices(story.latest_prose)[0]}
 
-    def tools(self, host):
+    def tools(self, host) -> list[BaseTool]:
         if self.actor:
             return [ReportScene()]
         from .cast_tools import CreateCast, ListLibraryCards, SpawnCast

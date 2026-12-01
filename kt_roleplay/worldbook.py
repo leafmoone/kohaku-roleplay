@@ -10,7 +10,6 @@ from .lore import LoreBook, LoreEntry, LorePosition, SecondaryLogic
 from .lore_regex import is_regex_key, valid_regex_key
 from .lore_templates import compile_template, is_template
 
-
 _POSITIONS: dict[int, LorePosition] = {
     0: "before_char", 1: "after_char", 2: "before_notes", 3: "after_notes", 4: "at_depth", 7: "outlet",
 }

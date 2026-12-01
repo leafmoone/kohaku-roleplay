@@ -98,6 +98,7 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         card_id = save_new_card(library_dir(), member.card)
         update_member(host, member.model_copy(update={"cardId": card_id}))
     else:
+        version = None
         upload = MediaUpload.model_validate(args)
         if upload.target == "actor":
             cast_member(host, upload.actor or "")
@@ -112,6 +113,7 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         else:
             if active_revision(binding) or variant_id(binding) != version:
                 raise SceneError("The active variant changed during upload; select the chapter again")
+            assert upload.number is not None
             save_chapter(host, host.story(), upload.number, {"imageUrl": url})
         binding.set_state("novelMediaNames", {**(binding.get_state("novelMediaNames") or {}), key: name})
     view = host.ui_state()

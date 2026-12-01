@@ -36,3 +36,4 @@ ui:
     - {kind: panel, id: roleplay, label: role, owner: 'plugin:roleplay', icon: i-carbon-user-avatar, dock: true}
     - {kind: panel, id: gameplay, label: Play, owner: 'plugin:roleplay', icon: i-carbon-play, dock: true}
     - {kind: message-renderer, id: choices, label: Roleplay Choices, owner: 'plugin:roleplay', renderer: kt_roleplay.choices}
+    - {kind: message-renderer, id: dice, label: Roleplay Dice, owner: 'plugin:roleplay', renderer: kt_roleplay.dice}

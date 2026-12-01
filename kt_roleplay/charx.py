@@ -2,10 +2,10 @@
 
 import binascii
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import PurePosixPath
-from typing import Iterator
 from urllib.parse import unquote
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 from zlib import error as DeflateError
@@ -14,7 +14,6 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict
 
 from .errors import CardError
-
 
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 _MAX_MEMBERS = 512

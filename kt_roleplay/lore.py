@@ -3,13 +3,12 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from random import random
-from typing import Literal
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .lore_regex import MatchBudget, is_regex_key
 from .lore_timing import LoreTiming
-
 
 SecondaryLogic = Literal["and_any", "not_all", "not_any", "and_all"]
 LorePosition = Literal["before_char", "after_char", "before_notes", "after_notes", "at_depth", "outlet"]
@@ -53,7 +52,8 @@ class LoreEntry(BaseModel):
         except TimeoutError:
             return False
 
-    def match_score(self, text: str, regex_budget: MatchBudget | None = None) -> int | None:
+    def match_score(self, text: str, regex_budget: MatchBudget | None = None, *,
+                    matched_keys: list[str] | None = None) -> int | None:
         if not self.enabled:
             return None
         if self.constant:
@@ -70,10 +70,16 @@ class LoreEntry(BaseModel):
                 return re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", haystack) is not None
             return key in haystack
 
-        primary = sum(found(key) for key in self.keys)
+        def match_key(key: str) -> bool:
+            hit = found(key)
+            if hit and matched_keys is not None and len(matched_keys) < 5 and key not in matched_keys:
+                matched_keys.append(key)
+            return hit
+
+        primary = sum(match_key(key) for key in self.keys)
         if not primary:
             return None
-        secondary = [found(key) for key in self.secondary_keys if key] if self.selective else []
+        secondary = [match_key(key) for key in self.secondary_keys if key] if self.selective else []
         if not secondary:
             return primary
         match self.secondary_logic:
@@ -87,6 +93,12 @@ class LoreEntry(BaseModel):
                 return primary + 1 if any(secondary) else None
 
 
+class LoreDiagnostics(TypedDict):
+    totalEntries: int
+    supportedEntries: int
+    issues: list[dict[str, str | int]]
+
+
 class LoreBook(BaseModel):
     model_config = ConfigDict(strict=True)
     entries: list[LoreEntry]
@@ -96,7 +108,7 @@ class LoreBook(BaseModel):
     group_scoring: bool = False
     issues: dict[str, int] = Field(default_factory=dict)
 
-    def diagnostics(self) -> dict[str, object]:
+    def diagnostics(self) -> LoreDiagnostics:
         supported = len(self.entries)
         return {
             "totalEntries": supported + sum(self.issues.values()),
@@ -116,10 +128,16 @@ def _weighted_winner(group: list[tuple[int, LoreEntry]]) -> int:
     return group[-1][0]
 
 
+# Base scans staged for template rendering are reused by the selector, including misses.
+BaseMatches = dict[int, tuple[int | None, list[str]]]
+
+
 def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str], int], allowance: int,
                    *, chat_messages: int | None = None, regex_budget: MatchBudget | None = None,
                    outlets: frozenset[str] = frozenset(), timing: LoreTiming | None = None,
-                   rendered_templates: Mapping[str, str] | None = None) -> list[LoreEntry]:
+                   rendered_templates: Mapping[str, str] | None = None, trace: list[dict] | None = None,
+                   source: str = 'lore', head_ids: frozenset[int] = frozenset(),
+                   base_matches: BaseMatches | None = None) -> list[LoreEntry]:
     if regex_budget is None:
         regex_budget = MatchBudget()
     budget = min(book.token_budget, allowance)
@@ -146,6 +164,7 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
         candidates = []
         groups = {}
         scores = {}
+        matched: dict[int,list[str]] = {}
         for index, entry in ordered:
             if (index in selected or index in blocked or memberships[index] & accepted_groups
                     or entry.delay_messages > message_count
@@ -169,7 +188,14 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
             if context:
                 visible += "\n" + context
             try:
-                score = entry.match_score(visible, regex_budget)
+                keys: list[str] | None
+                if level == 0 and base_matches is not None and index in base_matches:
+                    score, keys = base_matches[index]
+                else:
+                    keys = [] if trace is not None else None
+                    score = entry.match_score(visible, regex_budget, matched_keys=keys)
+                if keys:
+                    matched[index] = keys
             except TimeoutError:
                 blocked.add(index)
                 continue
@@ -211,7 +237,11 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 blocked.add(index)
                 continue
             # Match ST's group selection before trigger chance; never re-roll a failed entry in recursion.
-            if effects.get(index) != "active" and entry.probability < 100 and (entry.probability == 0 or random() * 100 >= entry.probability):
+            if (
+                effects.get(index) != "active"
+                and entry.probability < 100
+                and (entry.probability == 0 or random() * 100 >= entry.probability)
+            ):
                 blocked.add(index)
                 continue
             size = cost(entry.content)
@@ -222,6 +252,24 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 budget -= size
                 if timing is not None:
                     timing.activate(index, entry.sticky_messages, entry.cooldown_messages)
+                if trace is not None:
+                    age = timing.count - timing.next.get(str(index), timing.count) if timing else 0
+                    sticky = effects.get(index) == "active"
+                    trigger = (
+                        "sticky" if sticky else "constant" if entry.constant else "recursive" if level else "keyword"
+                    )
+                    trace.append(
+                        {
+                            "title": entry.name or entry.comment or ", ".join(entry.keys),
+                            "source": source,
+                            "trigger": trigger,
+                            "matchedKeys": matched.get(index, []) if trigger in ("keyword", "recursive") else [],
+                            "stickyRemaining": max(0, entry.sticky_messages - age) if timing else 0,
+                            "cooldownRemaining": entry.cooldown_messages if timing else 0,
+                            "tokens": size,
+                            "layer": "head" if id(entry) in head_ids else "tail",
+                        }
+                    )
                 if not entry.prevent_recursion and entry.content:
                     added.append(entry.content)
         if not added or not budget:

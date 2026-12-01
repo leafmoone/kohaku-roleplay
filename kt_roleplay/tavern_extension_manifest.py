@@ -1,7 +1,14 @@
 """Read the public SillyTavern UI extension manifest without loading its code."""
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from .errors import CardError
 from .script_dependencies import scan_modules

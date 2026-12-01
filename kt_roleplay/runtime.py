@@ -2,7 +2,7 @@
 
 import json
 import logging
-from asyncio import current_task, to_thread
+from asyncio import Lock, Task, create_task, current_task, to_thread
 from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
@@ -21,7 +21,7 @@ from kohakuterrarium.modules.plugin.base import (
     PluginContext,
     ToolVisibility,
 )
-from kohakuterrarium.modules.tool.base import ToolContext
+from kohakuterrarium.modules.tool.base import BaseTool, ToolContext
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError, OwnerForbiddenError
 from kohakuterrarium.parsing import is_action_event, parse_full
 from kohakuterrarium.terrarium.tools.context import (
@@ -34,6 +34,7 @@ from .card_scripts import script_fingerprint, visible_script_buttons
 from .card_state import FieldUpdate, model_fields, public_fields
 from .cards import CardError
 from .cast import NovelBinding
+from .director_state import AuthorNote, director_tail
 from .errors import SettlementRejected
 from .gameplay import Action, PlayActions, apply_actions, apply_field_changes
 from .gameplay_pack import (
@@ -56,7 +57,6 @@ from .legacy_web import (
     OpeningCounterWrite,
     legacy_web_message,
     mvu_reply_has_body,
-    selected_message_values,
 )
 from .library import CardNotFound, get_card
 from .library_view import (
@@ -66,13 +66,20 @@ from .library_view import (
     media_view,
     portrait_view,
 )
-from .lore import active_entries
+from .lore import BaseMatches, LoreBook, active_entries
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
+from .memory_fork import due as memory_due
+from .memory_fork import finish_novel, finish_tavern, novel_ticket, reservation
+from .memory_tables import memory_tables_tail
+from .memory_tables_session import ACTIONS as MEMORY_ACTIONS
+from .memory_tables_session import UpdateMemoryTable, call_memory, memory_view
 from .module_linker import RETRYABLE_MODULE_ISSUES, link_card_scripts
-from .mvu import MvuChange, public_options, public_values
+from .mvu import MvuChange, public_options
+from .mvu_legacy import response_span
 from .mvu_patch import json_equal
+from .mvu_session import MVU_ACTIONS, call_mvu, mvu_view
 from .mvu_settlement import settle_mvu_candidate
 from .mvu_tool import ApplyMvuUpdate, UpdateMvu
 from .novel import (
@@ -95,21 +102,19 @@ from .novel_revision import (
     canonical_chapters,
     committed_revision,
     revision_view,
-)
-from .opening_mvu_schema import (
-    OpeningSchemaSnapshot,
-    derive_opening_schema,
-    with_opening_schema_output,
+    variant_id,
 )
 from .panels import ChoicePanel, InventoryPanel, QuestPanel, public_panels
 from .paths import library_dir
-from .pinned_mvu import calculate_pinned_mvu
-from .pinned_mvu_setup import (
-    SETUP_MARKER,
-    MvuSetupWrite,
-    setup_preserved,
-    setup_projection,
-    setup_update,
+from .play_controls import ACTIONS as CONTROL_ACTIONS
+from .play_controls import (
+    RollDice,
+    UpdateObjective,
+    active_cue,
+    call_control,
+    director_for,
+    recent_dice,
+    remember_call,
 )
 from .portraits import chosen_key
 from .projections import (
@@ -119,6 +124,7 @@ from .projections import (
     mount_persona,
     render_tavern_text,
     tavern_dynamic_context,
+    tavern_head_ids,
     tavern_lore_context,
     tavern_outlets,
     tavern_static_context,
@@ -145,8 +151,9 @@ from .tavern_opening import (
     card_scripts_unavailable,
     prepare_tavern_opening,
 )
-from .tavern_state import Arguments, Play, TavernSession
-from .tavern_web import WEB_ACTIONS, call_web_panel, pinned_status_view
+from .tavern_state import Arguments, Play, TavernSession, normalize_saved_tavern_record
+from .tavern_web import WEB_ACTIONS, call_web_panel
+from .telemetry import LoreTrace, legacy_lore_view, mvu_summary, snapshot, summary
 from .worldbook import TEMPLATE_BOOK_BUDGET, read_worldbook
 from .worldbook_library import WorldbookNotFound, snapshot_detail, worldbook_for_play
 
@@ -208,6 +215,29 @@ class RoleplayPlugin(BasePlugin):
         self._committed_image: ImagePart | None = None
         self._restore_feedback: Callable[[], None] | None = None
         self._runtime_active = False
+        self._prompt_telemetry: dict | None = None
+        self._previous_head: str | None = None
+        self._note_ticket: tuple | None = None
+        self._prompt_epoch = object()
+        self._dice_in_flight: set[str] = set()
+        self._memory_inflight = None
+        self._memory_archive_lock = Lock()
+        self._novel_memory_forks: set[tuple] = set()
+        self._memory_tasks: set[Task] = set()
+
+    def _clear_request_state(self):
+        self._prompt_epoch = object()
+        for task in self._memory_tasks:
+            task.cancel()
+        self._memory_inflight = None
+        self._novel_memory_forks.clear()
+        self._dice_in_flight.clear()
+        self._prompt_telemetry = None
+        self._previous_head = None
+        self._note_ticket = None
+
+    async def on_agent_stop(self) -> None:
+        self._clear_request_state()
 
     async def on_load(self, context: PluginContext) -> None:
         self._detach_runtime_hooks()
@@ -320,7 +350,7 @@ class RoleplayPlugin(BasePlugin):
             self._committed_prose = None
             self._committed_choices = None
             self._committed_image = None
-        if self.mode == "npc" and event.type == "channel_message" and self.binding is not None:
+        if self.mode == "npc" and event.type == "channel_message" and self.binding is not None and self.binding.host_agent is not None:
             raw = event.context.get("raw_content")
             if event.context.get("channel") == self.binding.agent_name and isinstance(raw, str):
                 group = resolve_group_context(self.binding.host_agent.executor._build_tool_context(), require_privileged=False)
@@ -371,9 +401,6 @@ class RoleplayPlugin(BasePlugin):
             channel.remove_on_send(callback)
             self.report_watch = None
 
-    async def on_agent_start(self) -> None:
-        self._upgrade_saved_script_clock()
-
     def _upgrade_saved_script_clock(self, *, before_current: bool = False) -> None:
         if self.mode != "tavern" or self.binding is None or self.binding.session_store is None:
             return
@@ -398,7 +425,7 @@ class RoleplayPlugin(BasePlugin):
         if not marked and not opening.get('mvu_status_adapter'):
             return
         play = TavernSession.model_validate(record)
-        if not marked and (not mvu_reply_has_body(text) or not play.mvu or not play.mvu.values
+        if not marked and (not mvu_reply_has_body(text) or play.mvu is None
                            or not approved(play.scripts, play.script_state)):
             return
         reply = LegacyReplyState(turn=turn, text=text, values=play.mvu.values if play.mvu else {})
@@ -407,6 +434,7 @@ class RoleplayPlugin(BasePlugin):
             self.ui_emit('state', self.ui_state())
 
     def _detach_runtime_hooks(self) -> None:
+        self._clear_request_state()
         self._runtime_active = False
         if self._legacy_reply_capture is not None:
             self._legacy_reply_capture.detach()
@@ -414,6 +442,9 @@ class RoleplayPlugin(BasePlugin):
                 self.binding.host_agent.output_router.remove_secondary(self._legacy_reply_capture)
             self._legacy_reply_capture = None
         self._web_panel_scope = ''
+        self._next_mvu_sibling = None
+        self._checked_mvu_provider = None
+        self._mvu_inflight = None
         self._unwatch_reports()
         if self._restore_feedback is not None:
             self._restore_feedback()
@@ -445,16 +476,15 @@ class RoleplayPlugin(BasePlugin):
         if self.mode == "tavern":
             record = self._record()
             allowed = {"rp_set_card_state"} if record and record.get("state_fields") else set()
+            if record:
+                allowed.update({'rp_roll_dice','rp_update_objective','rp_update_memory_table'})
             if record and record.get('gameplay_pack'):
                 allowed.update(pack_tools(record, context.host_agent))
-            if record and (record.get("mvu") or {}).get("values"):
-                if not record.get('pinned_mvu'):
-                    allowed.add("rp_update_mvu")
-                if record.get("mvu_legacy"):
-                    allowed.add("rp_apply_mvu_update")
+            if record and record.get("mvu") is not None:
+                allowed.update({"rp_update_mvu", "rp_apply_mvu_update"})
             if record and any(p.get("type") in ("inventory", "quest") for p in record.get("native_panels", [])):
                 allowed.add("rp_apply_gameplay")
-            if record and (record.get("script_state") or {}).get("approved") and (record.get("mvu") or {}).get("values"):
+            if record and (record.get("script_state") or {}).get("approved") and record.get("mvu") is not None:
                 play = TavernSession.model_validate(record)
                 if self._script_turn_index() is not None and approved(play.scripts, play.script_state):
                     allowed.add("rp_run_card_script")
@@ -462,10 +492,19 @@ class RoleplayPlugin(BasePlugin):
         if self.novel is None:
             return None
         if self.mode == "npc":
-            return ToolVisibility(allowed_tools=frozenset({"rp_report_scene"}), allowed_subagents=frozenset())
+            return ToolVisibility(allowed_tools=frozenset({'rp_report_scene'}) | (self._novel_phase_tools() & {'rp_roll_dice'}), allowed_subagents=frozenset())
         return ToolVisibility(
-            allowed_tools=frozenset({"rp_commit_scene", "rp_dispatch_scene", "rp_list_library_cards",
-                                     "rp_spawn_cast_from_card", "rp_create_cast_character"}),
+            allowed_tools=frozenset(
+                {
+                    "rp_commit_scene",
+                    "rp_dispatch_scene",
+                    "rp_list_library_cards",
+                    "rp_spawn_cast_from_card",
+                    "rp_create_cast_character",
+                    "rp_roll_dice",
+                    "rp_update_objective", "rp_update_memory_table",
+                }
+            ),
             allowed_subagents=frozenset(),
         )
 
@@ -474,23 +513,38 @@ class RoleplayPlugin(BasePlugin):
             return frozenset()
         if self.mode == "npc":
             cue = self.binding.get_state("cueScene")
-            if cue is not None and cue != self.binding.get_state("reportedScene"):
-                return frozenset({"rp_report_scene"})
+            if (
+                self.binding.get_state("character") is not None
+                and cue is not None
+                and cue != self.binding.get_state("reportedScene")
+            ):
+                available = {"rp_report_scene"}
+                if active_cue(self, director_for(self)):
+                    available.add("rp_roll_dice")
+                return frozenset(available)
             return frozenset()
         scene = self.story().pending
         if scene is None and self.can_open_scene:
             rewrite = active_revision(self.binding)
-            allowed = frozenset({"rp_commit_scene"})
+            allowed = frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
             if rewrite is None:
-                allowed |= {"rp_dispatch_scene", "rp_list_library_cards", "rp_spawn_cast_from_card", "rp_create_cast_character"}
+                allowed |= {
+                    "rp_dispatch_scene",
+                    "rp_list_library_cards",
+                    "rp_spawn_cast_from_card",
+                    "rp_create_cast_character",
+                }
             elif rewrite.mode == "full_rerun":
                 allowed |= {"rp_dispatch_scene"}
             return allowed
         if scene is not None and scene.cues.keys() == scene.reports.keys():
-            return frozenset({"rp_commit_scene"})
+            return frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
         return frozenset()
 
     async def pre_tool_dispatch(self, call, context: PluginContext):
+        remember_call(self, call, context)
+        if self.mode == "persona" and call.name in {"rp_roll_dice", "rp_update_objective", "rp_update_memory_table"}:
+            raise PluginBlockError("Story tools require an active game")
         if self.novel is not None:
             allowed = self._novel_phase_tools()
             if call.name in allowed:
@@ -514,10 +568,14 @@ class RoleplayPlugin(BasePlugin):
         if self.mode != "persona":
             raise PluginBlockError("Story creatures may not delegate outside their own perspective")
 
-    def contribute_tools(self):
+    def contribute_tools(self) -> list[BaseTool]:
         if self.mode == "tavern":
-            return [SetCardState(self), UpdateMvu(self), ApplyMvuUpdate(self), PlayActions(self), RunCardScript(self)]
-        return self.novel.tools(self) if self.novel else []
+            return [SetCardState(self), UpdateMvu(self), ApplyMvuUpdate(self), PlayActions(self), RunCardScript(self), RollDice(self), UpdateObjective(self), UpdateMemoryTable(self)]
+        if self.novel:
+            tools = [*self.novel.tools(self), RollDice(self)]
+            if self.mode=='novel':tools.extend([UpdateObjective(self), UpdateMemoryTable(self)])
+            return tools
+        return []
 
     def gameplay_settings(self, package: str) -> dict[str, JsonValue] | None:
         return pack_settings(self._record(), package) if self.mode == 'tavern' else None
@@ -562,19 +620,22 @@ class RoleplayPlugin(BasePlugin):
 
     async def _update_mvu(self, update: str | list[MvuChange]) -> bool:
         async with self._scripts.lock:
-            return await self._settle_mvu(update)
+            return await self._settle_mvu(update, 'tool')
 
-    async def _settle_mvu(self, update: str | list[MvuChange]) -> bool:
+    async def _settle_mvu(self, update: str | list[MvuChange], source: str, *, still_current: Callable[[], bool] | None = None) -> bool:
         """Settle a batch and report whether the saved MVU values changed."""
         if self.mode != "tavern" or (record := self._record()) is None:
             raise SceneError("Bind a card in a tavern session before changing variables")
         play = TavernSession.model_validate(record)
-        settled = await self._prepare_mvu_update(play, record, update)
+        turn = self._script_turn_index()
+        settled = await self._prepare_mvu_update(play, record, update, source)
+        if self._script_turn_index() != turn or (still_current is not None and not still_current()):
+            raise SceneError('The reply changed before its update could be committed')
         before = play.mvu.values if play.mvu is not None else None
         after = settled.mvu.values if settled.mvu is not None else None
         changed = not json_equal(before, after)
-        if play.pinned_mvu is not None and not changed:
-            return False
+        assert settled.mvu is not None
+        settled = settled.model_copy(update={'mvu': settled.mvu.model_copy(update={'settled_turn': turn})})
         legacy = play.legacy_opening_web
         if legacy and legacy.counter and play.mvu and settled.mvu and self._script_turn_index() == 0:
             # Integer eligibility is stricter than Python's numeric equality (35 == 35.0).
@@ -582,65 +643,29 @@ class RoleplayPlugin(BasePlugin):
             if old != new or legacy.counter.current(old) != legacy.counter.current(new):
                 opening = legacy.model_copy(update={'values': new, 'counter_revision': legacy.counter_revision + 1})
                 settled = settled.model_copy(update={'legacy_opening_web': opening})
-                if schema := play.opening_schema:
-                    binding = self.binding
-                    store = binding.session_store if binding else None
-                    settled = await self._derive_opening_schema(settled, schema)
-                    if (not binding or self.binding is not binding or binding.session_store is not store
-                            or self._record() != record or self._script_turn_index() != 0):
-                        raise SceneError('The opening changed while applying the schema')
         self._save(settled.model_dump())
         self.ui_emit('state', self.ui_state())
         return changed
 
-    async def _prepare_mvu_update(self, play: TavernSession, record: dict, update: str | list[MvuChange]) -> TavernSession:
-        if play.mvu is None or not play.mvu.values or (isinstance(update, str) and not play.mvu_legacy):
-            raise SceneError("This tavern has no initialized variables for this update format")
+    async def _prepare_mvu_update(self, play: TavernSession, record: dict, update: str | list[MvuChange], source: str) -> TavernSession:
+        if play.mvu is None:
+            raise SceneError('This tavern has no initialized variables')
+        binding = self.binding
+        store = binding.session_store if binding else None
         try:
-            if play.pinned_mvu is not None:
-                if not isinstance(update, str):
-                    raise ValueError('Use rp_apply_mvu_update for this fixed MVU profile')
-                binding = self.binding
-                store = binding.session_store if binding else None
-                values = await to_thread(calculate_pinned_mvu, play.pinned_mvu, [], play.mvu.values, update)
-                if (binding is None or self.binding is not binding or binding.session_store is not store
-                        or self._record() != record):
-                    raise ValueError('The tavern changed during the MVU update; try again')
-                return play.model_copy(update={'mvu': play.mvu.model_copy(update={'values': values})})
             state = upgrade_button_receipts(play.script_state)
             scripts = approved(play.scripts, state) if self._script_turn_index() is not None else []
             # An old diagnostic is not proof of absent listeners: re-probe unknown registrations.
             scripts = [s for s in scripts if state.mvu_listeners.get(s.id, True)]
-            mvu, state = await settle_mvu_candidate(play.mvu, state, update, scripts)
-            if scripts and self._record() != record:
+            mvu, state = await settle_mvu_candidate(play.mvu, state, update, scripts, source)
+            if self.binding is not binding or not binding or binding.session_store is not store or self._record() != record:
                 raise ValueError('The tavern changed during the MVU update; try again')
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise SceneError(str(exc)) from exc
         return play.model_copy(update={'mvu': mvu, 'script_state': state})
 
-    async def _derive_opening_schema(self, play: TavernSession, schema: OpeningSchemaSnapshot) -> TavernSession:
-        if play.mvu is None:
-            raise SceneError('An opening schema needs initialized variables')
-        source = play.mvu.values if schema.input_ids is None else selected_message_values(play.mvu.values, schema.input_ids)
-        value = await to_thread(derive_opening_schema, schema.code, source, schema.grant)
-        return play.model_copy(update={'opening_schema': schema.model_copy(update={'value': value})})
-
-    @staticmethod
-    def _opening_schema_visible(play: TavernSession, values: dict[str, JsonValue]) -> bool:
-        legacy = play.legacy_opening_web
-        if not (legacy and legacy.counter and legacy.counter.public_id() in play.mvu_public):
-            return False
-        if play.opening_schema and (inputs := play.opening_schema.input_ids) is not None:
-            return set(inputs).issubset(play.mvu_public) and len(public_values(values, inputs)) == len(inputs)
-        # The legacy API schema receives the complete variable tree.
-        return json_equal(values, selected_message_values(values, play.mvu_public))
-
     def _opening_web_message(self, play: TavernSession, values: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        selection = play.mvu_public
-        if play.opening_schema and self._opening_schema_visible(play, values):
-            values = with_opening_schema_output(values, play.opening_schema)
-            selection = [*selection, json.dumps(play.opening_schema.grant.outputPath, ensure_ascii=False)]
-        return legacy_web_message(0, play.greeting, values, selection)
+        return legacy_web_message(0, play.greeting, values, play.mvu_public)
 
     def _opening_counter_value(self, play: TavernSession) -> int | None:
         legacy = play.legacy_opening_web
@@ -649,34 +674,7 @@ class RoleplayPlugin(BasePlugin):
                 or not play.web_panel_ready or not play.mvu or not legacy or not legacy.mvu_read_enabled
                 or not legacy.counter or legacy.counter.public_id() not in play.mvu_public):
             return None
-        if play.opening_schema and not self._opening_schema_visible(play, play.mvu.values):
-            return None
         return legacy.counter.current(play.mvu.values)
-
-    def _can_write_mvu_setup(self, play: TavernSession) -> bool:
-        binding = self.binding
-        agent = binding.host_agent if binding else None
-        return bool(agent and binding.session_store is not None and not agent.is_processing
-                    and self._script_turn_index() == 0 and play.openingSent and play.web_panel_ready
-                    and play.pinned_mvu and play.legacy_opening_web and play.legacy_opening_web.pinned_setup
-                    and play.mvu and play.mvu.values.get('GameStarted') is False)
-
-    async def _write_mvu_setup(self, requested: MvuSetupWrite, token: str) -> dict:
-        async with self._scripts.lock:
-            record = self._record()
-            if token != self._web_panel_scope or record is None:
-                raise OwnerArgumentError('The card web panel session changed; open the panel again')
-            play = TavernSession.model_validate(record)
-            if not self._can_write_mvu_setup(play) or not (before := setup_projection(play.mvu.values)):
-                raise OwnerArgumentError('Character setup is only writable once, before the first turn')
-            update = setup_update(before, requested.statData)
-            settled = await self._prepare_mvu_update(play, record, update)
-            if (token != self._web_panel_scope or self._record() != record or not self._can_write_mvu_setup(play)
-                    or not setup_preserved(play.mvu.values, settled.mvu.values)):
-                raise OwnerArgumentError('The opening setup could not be saved in the current session')
-            self._save(settled.model_dump())
-            self.ui_emit('state', self.ui_state())
-            return {'data': {'stat_data': setup_projection(settled.mvu.values)}}
 
     async def _write_opening_counter(self, requested: OpeningCounterWrite, token: str) -> dict:
         binding = self.binding
@@ -701,9 +699,7 @@ class RoleplayPlugin(BasePlugin):
             if abs(requested.value - now) != 1 or not grant.minimum <= requested.value <= grant.maximum:
                 raise OwnerArgumentError('The opening counter can only change by one step within its granted range')
             change = MvuChange(path=grant.path, op='set', value=requested.value)
-            settled = await self._prepare_mvu_update(play, record, [change])
-            if schema := play.opening_schema:
-                settled = await self._derive_opening_schema(settled, schema)
+            settled = await self._prepare_mvu_update(play, record, [change], 'manual')
             if (not same_session() or self._record() != record or self._opening_counter_value(play) != now
                     or settled.mvu is None or grant.current(settled.mvu.values) != requested.value):
                 raise OwnerArgumentError('The opening counter could not be settled in the current game')
@@ -731,13 +727,17 @@ class RoleplayPlugin(BasePlugin):
 
     def open_dispatched_scene(self, before: Story, story: Story, output: str) -> None:
         binding = self.binding
+        if binding is None or (store := binding.session_store) is None:
+            raise SceneError("Dispatch requires a persistent novel session")
         rewrite = active_revision(binding)
         if rewrite and rewrite.mode == "director_rewrite":
             raise SceneError("Director-only rewrites cannot dispatch NPCs")
+        if self.story() != before:
+            raise SceneError('The story changed while preparing the dispatch; refresh before sending cues')
         rows = [(binding._state_key("novel"), story.model_dump())]
         if rewrite is None:
             rows.append((binding._state_key(BASELINE), before.model_dump()))
-        binding.session_store.state.put_many(rows)
+        store.state.put_many(rows)
         self.can_open_scene = False
         self.mark_scene_feedback("rp_dispatch_scene", output)
         self.ui_emit("state", self.ui_state())
@@ -746,7 +746,7 @@ class RoleplayPlugin(BasePlugin):
         """Commit the world and addressed NPC memories without waking a creature."""
         group = resolve_group_context(context)
         director = self.binding
-        if self.mode != "novel" or director is None or director.host_agent is not group.caller.agent:
+        if self.novel is None or self.mode != "novel" or director is None or director.host_agent is not group.caller.agent:
             raise SceneError("Only the bound director can commit an adjudication")
         store = director.session_store
         if store is None:
@@ -771,23 +771,44 @@ class RoleplayPlugin(BasePlugin):
             updated_plugins.append(plugin)
         image = materialize_image(director, self.novel.members(director), story, outcome)
         chapter = story.chapters[-1]
-        patch = {"imageUrl": image.url} if image is not None else {}
+        patch: dict[str, object] = {"imageUrl": image.url} if image is not None else {}
         if not self.novel.settings(director).enableStoryChoices:
             patch["choices"] = None
         if patch:
             story = story.model_copy(update={"chapters": [*story.chapters[:-1], chapter.model_copy(update=patch)]})
+        latest = self.story()
+        if self._used_note(latest.author_note):
+            story = story.model_copy(update={'author_note':AuthorNote(revision=latest.author_note.revision+1)})
+        else:
+            story = story.model_copy(update={"author_note": latest.author_note})
+        memory = latest.memory_tables
+        needs_fork = memory_due(memory, story.completed)
+        if needs_fork:
+            memory = reservation(memory, story.completed, story.latest_prose)
+        story = story.model_copy(update={"objectives": latest.objectives, "memory_tables": memory})
         values = {"novel": story.model_dump(), **committed_revision(director, before, story)}
         store.state.put_many([*((director._state_key(key), value) for key, value in values.items()), *rows])
+        self._note_ticket = None
         for plugin in updated_plugins:
             plugin.ui_emit("state", plugin.ui_state())
+        if needs_fork:
+            task = create_task(finish_novel(self, novel_ticket(self), pre_reserved=True))
+            self._memory_tasks.add(task)
+            task.add_done_callback(self._memory_task_done)
         self._committed_prose = story.latest_prose
         self._committed_choices = story.chapters[-1].choices
         self._committed_image = image
         self.can_open_scene = False
         self.ui_emit("state", self.ui_state())
 
-    def _record(self) -> object:
-        return self.binding.get_state(self.mode) if self.binding is not None else None
+    def _memory_task_done(self, task):
+        self._memory_tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.warning("Memory settlement stopped before commit (%s)", type(exc).__name__)
+
+    def _record(self):
+        raw = self.binding.get_state(self.mode) if self.binding is not None else None
+        return normalize_saved_tavern_record(raw) if self.mode == "tavern" else raw
 
     def _save(self, value: object) -> None:
         if self.binding is None or self.binding.session_store is None:
@@ -800,6 +821,7 @@ class RoleplayPlugin(BasePlugin):
             if self.mode == "novel" and view["active"]:
                 view["mediaPool"] = media_pool(self.binding, self.novel.members(self.binding))
                 view["revision"] = revision_view(self, self.story(), bool(view["isProcessing"]))
+                view.update(self._controls_view(self.story()))
             return view
         record = self._record()
         if record is None:
@@ -814,37 +836,28 @@ class RoleplayPlugin(BasePlugin):
                 "worldbookRef": play.worldbookRef,
                 "worldbookDiagnostics": play.worldbook.diagnostics() if play.worldbook else None,
                 "cardLoreDiagnostics": play.lore.diagnostics() if play.lore else None,
-                "lore": self.binding.get_state("loreView") if self.binding else None,
+                "lore": legacy_lore_view(self._prompt_telemetry),
                 "media": media_summary(play.media), "mediaIssues": play.media_issues,
                 'legacyPlugins': play.legacy_plugins}
         if play.web_panel and play.web_panel_ready:
-            view['webPanel'] = {'title': play.web_panel.title}
+            panel_view: dict[str, object] = {'title': play.web_panel.title}
             if play.legacy_opening_web is not None:
-                view['webPanel']['source'] = 'legacyOpening'
+                panel_view['source'] = 'legacyOpening'
                 if play.legacy_reply_web is not None:
-                    view['webPanel']['latestMessageId'] = play.legacy_reply_web.turn
-            if status := pinned_status_view(play):
-                view['webPanel']['pinnedMvuStatus'] = status
+                    panel_view['latestMessageId'] = play.legacy_reply_web.turn
+            view['webPanel'] = panel_view
         elif play.web_panel_issue is not None:
             view['webPanelIssue'] = play.web_panel_issue
-        elif play.web_panel is None and SETUP_MARKER in play.greeting:
-            greetings = [play.card.first_mes, *play.card.alternate_greetings]
-            if 0 <= play.greetingIndex < len(greetings) and SETUP_MARKER in greetings[play.greetingIndex]:
-                view['webPanelIssue'] = 'setup_not_in_save'
-        if play.opening_gameplay_issue:
-            view['openingGameplayIssue'] = play.opening_gameplay_issue
-        if play.scripts and play.pinned_mvu is None:
+        if play.scripts:
             host_ok = self._script_turn_index() is not None
             issues = play.script_state.issues if host_ok else {**play.script_state.issues, "$host": SCRIPT_CLOCK_UNAVAILABLE}
-            if play.pinned_mvu_issue:
-                issues = {**issues, '$host': play.pinned_mvu_issue}
             runnable = {s.id for s in approved(play.scripts, play.script_state)} if host_ok else set()
             views = [s.view() if s.id not in runnable else {
                 **s.view(), 'buttons': visible_script_buttons(s, play.script_state.appended_buttons.get(s.id, [])),
             } for s in play.scripts]
             view["cardScripts"] = {"entries": views,
-                                   "canEnable": host_ok and play.opening_schema is None and not play.pinned_mvu_issue and bool(play.mvu and play.mvu.values and any(
-                                       s.enabled and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES) for s in play.scripts)),
+                                    "canEnable": host_ok and play.mvu is not None and any(
+                                        s.enabled and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES) for s in play.scripts),
                                    "enabled": bool(runnable),
                                    "issues": issues, 'inactiveEvents': play.script_state.inactive_events}
         selected = chosen_key(play.portrait_rules, play.state_fields, play.values)
@@ -861,14 +874,36 @@ class RoleplayPlugin(BasePlugin):
             view["nativePanels"] = public_panels(play.native_panels, play.state_fields, play.values)
             view["invalidNativePanels"] = play.invalid_native_panels
         if play.mvu is not None:
-            view["mvu"] = {"invalidInitializers": play.mvu.issues.get("invalid_initializer", 0),
-                           "invalidOpeningUpdates": play.mvu.issues.get("invalid_opening_update", 0),
-                           "options": public_options(play.mvu.values), "selected": play.mvu_public,
-                           "values": public_values(play.mvu.values, play.mvu_public)}
-            if play.pinned_mvu is not None:
-                view['mvu']['runtime'] = 'magvarupdate-zod-v1'
+            view["mvu"] = mvu_view(self, play, full=False)
+        view.update(self._controls_view(play))
         view["headerSummary"] = header_summary(view, play.header_pins)
         return view
+
+    def _controls_view(self, state) -> dict:
+        return {
+            "objectives": [item.model_dump() for item in state.objectives],
+            "authorNote": state.author_note.model_dump(),
+            "recentDice": recent_dice(self),
+            "telemetrySummary": summary(self._prompt_telemetry),
+            'memoryTablesSummary': memory_view(self,state.memory_tables),
+        }
+
+    def _lore_clock(self) -> int | None:
+        controller = self.binding.controller if self.binding else None
+        if controller is None:
+            return None
+        return sum(
+            m.role in ("user", "assistant") and bool(m.content) and (m.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND
+            for m in controller.conversation.get_messages()
+        )
+
+    def _note_key(self, note: AuthorNote) -> tuple:
+        scope = variant_id(self.binding) if self.mode == "novel" else self._web_panel_scope
+        store = self.binding.session_store if self.binding else None
+        return (self._prompt_epoch, id(self.binding), id(store), self._script_turn_index(), scope, note.revision)
+
+    def _used_note(self, note: AuthorNote) -> bool:
+        return bool(note.once and note.text and self._note_ticket == self._note_key(note))
 
     async def _request_legacy_plugin(self, call: LegacyRequest, panel_scope: str | None) -> dict[str, JsonValue]:
         record = self._record()
@@ -887,6 +922,16 @@ class RoleplayPlugin(BasePlugin):
         if context is not None and context.multi_user:
             raise OwnerForbiddenError("Roleplay currently supports single-user KT hosts only")
         try:
+            if action in MEMORY_ACTIONS:
+                try:return await call_memory(self,action,args)
+                except ValueError as exc:raise OwnerArgumentError(str(exc)) from exc
+            if action in CONTROL_ACTIONS:
+                try:
+                    return await call_control(self,action,args)
+                except ValueError as exc:
+                    raise OwnerArgumentError(str(exc)) from exc
+            if action in MVU_ACTIONS and self.mode == "tavern":
+                return await call_mvu(self, action, args)
             if self.mode == "novel" and action in READER_ACTIONS:
                 return await call_reader(self, action, args)
             if action == "set_story_choices" and self.mode == "tavern":
@@ -922,7 +967,7 @@ class RoleplayPlugin(BasePlugin):
                     raise OwnerArgumentError('Start a tavern before using legacy plugins')
                 play = TavernSession.model_validate(record)
                 if action == 'legacy_plugin_request':
-                    return await self._request_legacy_plugin(LegacyRequest.model_validate(args), None)
+                    return {**await self._request_legacy_plugin(LegacyRequest.model_validate(args), None)}
                 if action == 'legacy_plugin_options':
                     if args:
                         raise OwnerArgumentError('Plugin options do not take any arguments')
@@ -945,14 +990,10 @@ class RoleplayPlugin(BasePlugin):
                 if set(args) != {"enabled"} or type(args["enabled"]) is not bool:
                     raise OwnerArgumentError("Expected an explicit script enable or disable choice")
                 play = TavernSession.model_validate(record)
-                if play.pinned_mvu is not None or (args['enabled'] and play.pinned_mvu_issue):
-                    raise OwnerArgumentError('The fixed MVU runtime is selected at opening; prepare resources and start a new tavern')
-                if args['enabled'] and play.opening_schema:
-                    raise OwnerArgumentError('This opening schema profile runs separately from ordinary card scripts')
                 if args["enabled"] and self._script_turn_index() is None:
                     raise OwnerArgumentError(SCRIPT_CLOCK_UNAVAILABLE)
                 if args["enabled"]:
-                    if not play.mvu or not play.mvu.values:
+                    if play.mvu is None:
                         raise card_scripts_unavailable(play.scripts, play.mvu)
                     if not approved(play.scripts, play.script_state) and any(
                             s.enabled and not s.module and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES)
@@ -992,7 +1033,8 @@ class RoleplayPlugin(BasePlugin):
                         or any(not isinstance(key, str) for key in pins) or len(set(pins)) != len(pins)):
                     raise OwnerArgumentError("Choose up to eight different public summary items")
                 view = self.ui_state()
-                if not set(pins).issubset(item["id"] for item in view["headerSummary"]["options"]):
+                summary = view["headerSummary"]
+                if not isinstance(summary, dict) or not set(pins).issubset(item["id"] for item in summary["options"]):
                     raise OwnerArgumentError("Only current public summary items can be pinned")
                 play = TavernSession.model_validate(record)
                 self._save(play.model_copy(update={"header_pins": pins}).model_dump())
@@ -1032,12 +1074,12 @@ class RoleplayPlugin(BasePlugin):
                 key = args.get("key")
                 if args.get("id") != play.cardId or not isinstance(key, str) or not any(item.key == key for item in play.media):
                     raise OwnerArgumentError("Only media from the selected tavern card can be viewed here")
-                return await to_thread(media_view, library_dir(), play.cardId, key)
+                return {**await to_thread(media_view, library_dir(), play.cardId, key)}
             if action in ("detail", "portrait") and (self.mode != "npc" or action == "portrait"):
                 key = args.get("id")
                 if not isinstance(key, str) or not key:
                     raise OwnerArgumentError("A card id is required")
-                if self.mode == "novel" and (action != "portrait" or key not in {m.cardId for m in self.novel.members(self.binding)}):
+                if self.mode == "novel" and (self.novel is None or action != "portrait" or key not in {m.cardId for m in self.novel.members(self.binding)}):
                     raise OwnerArgumentError("The reader can only request portraits from this cast")
                 if self.mode == "npc" and key != self.ui_state().get("cardId"):
                     raise OwnerArgumentError("Only this NPC's portrait can be requested")
@@ -1047,7 +1089,7 @@ class RoleplayPlugin(BasePlugin):
                 if selected is not None:
                     view = self.ui_state()
                     entries = view["cast"] if self.mode == "novel" else [view]
-                    if not isinstance(selected, str) or not any(e.get("cardId") == key and e.get("portraitKey") == selected for e in entries):
+                    if not isinstance(selected, str) or not isinstance(entries,list) or not any(isinstance(e,dict) and e.get("cardId") == key and e.get("portraitKey") == selected for e in entries):
                         raise OwnerArgumentError("Portrait is not selected in this session")
                 return portrait_view(library_dir(), key, selected)
             if action == "apply_persona" and self.mode == "persona":
@@ -1059,6 +1101,8 @@ class RoleplayPlugin(BasePlugin):
             elif action == "start_tavern" and self.mode == "tavern":
                 if self._record() is not None:
                     raise OwnerArgumentError("This session already has an opening; start a new session for another game")
+                if self.binding is None:
+                    raise OwnerArgumentError("Start a persistent session before setting an opening")
                 agent = self.binding.host_agent
                 if agent is not None and agent.is_processing:
                     raise OwnerArgumentError("Wait for the session to become idle before setting its opening")
@@ -1085,7 +1129,7 @@ class RoleplayPlugin(BasePlugin):
                 self._save(play.model_dump())
                 if enable_scripts:
                     await self._scripts.fire("opening", sequence=0)
-                changes = {'web_panel_ready': True} if play.web_panel is not None else {}
+                changes: dict[str,object] = {'web_panel_ready': True} if play.web_panel is not None else {}
                 if play.greeting:
                     if legacy_state := play.legacy_opening_web:
                         opening_play = TavernSession.model_validate(self._record())
@@ -1110,7 +1154,8 @@ class RoleplayPlugin(BasePlugin):
                 existing = TavernSession.model_validate(record)
                 timers = {kind: starts for kind, starts in existing.lore_activation.items() if kind != "worldbook"}
                 self._save(existing.model_copy(update={"worldbook": book, "worldbookRef": book_ref, "lore_activation": timers}).model_dump())
-                self.binding.set_state("loreView", None)
+                assert self.binding is not None
+                self._prompt_telemetry = None
             elif action == "set_notes" and self.mode == "tavern" and self._record() is not None:
                 existing = TavernSession.model_validate(self._record())
                 self._save(existing.model_copy(update=Notes.model_validate(args).model_dump()).model_dump())
@@ -1126,7 +1171,7 @@ class RoleplayPlugin(BasePlugin):
         binding = self.binding
         store = binding.session_store if binding is not None else None
         record = self._record() if self.mode == "tavern" and store is not None else None
-        if not record or not record.get("scene_media_rules"):
+        if binding is None or store is None or not record or not record.get("scene_media_rules"):
             return None
         play = TavernSession.model_validate(record)
         if (scene := scene_image(play)) is None:
@@ -1167,18 +1212,21 @@ class RoleplayPlugin(BasePlugin):
             await history.emit(attach_scene_image(message, image))
         await binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
         await history.drain()
-        if not agent.is_processing:
+        if agent is not None and not agent.is_processing:
             for output in agent.output_router._secondary_outputs:
                 if isinstance(output, StreamOutput):
                     output._put({"type": "idle"})
 
     async def _publish_assistant(self, controller, text: str, *, image: ImagePart | None = None) -> None:
-        await self.binding.emit(OutputEvent(type="assistant_round_start"))
+        binding = self.binding
+        if binding is None:
+            raise OwnerArgumentError("Publishing requires a live session")
+        await binding.emit(OutputEvent(type="assistant_round_start"))
         message = controller.conversation.append("assistant", text)
-        await self.binding.emit(OutputEvent(type="text", content=text))
+        await binding.emit(OutputEvent(type="text", content=text))
         if image is not None:
-            await self.binding.emit(attach_scene_image(message, image))
-        await self.binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
+            await binding.emit(attach_scene_image(message, image))
+        await binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
 
     def _script_turn_index(self) -> int | None:
         if self.binding is None or self.binding.controller is None:
@@ -1191,9 +1239,10 @@ class RoleplayPlugin(BasePlugin):
         if not record or not (record.get("script_state") or {}).get("approved") or self.binding is None:
             return None
         turn = self._script_turn_index()
-        return (self.binding.controller, turn) if turn else None
+        controller = self.binding.controller
+        return (controller, turn) if turn and controller is not None else None
 
-    async def post_llm_call(self, messages: list[dict], response: str, usage: dict, **kwargs: object) -> None:
+    async def post_llm_call(self, messages: list[dict], response: str, usage: dict, **kwargs: object) -> str | None:
         binding = self.binding
         if self.mode != "tavern" or binding is None or binding.controller is None or not response.strip():
             return
@@ -1202,11 +1251,7 @@ class RoleplayPlugin(BasePlugin):
         history = controller.conversation.get_messages()
         if message is None or not history or history[-1] is not message or message.tool_calls:
             return
-        if (active := self._script_turn()) is not None:
-            await self._scripts.fire("assistant", sequence=active[1], args={"text": response[:900]})
-
-        record = self._record()
-        if not record or not record.get("scene_media_rules") or controller._interrupted:
+        if controller._interrupted:
             return
         # Native calls are present on the message; text-mode calls are encoded
         # in the prose. Neither an intermediate call nor an aborted reply gets CG.
@@ -1214,12 +1259,57 @@ class RoleplayPlugin(BasePlugin):
             is_action_event(event) for event in parse_full(message.get_text_content(), controller._parser_config)
         ):
             return
-        image = await self._tavern_scene_image()
-        if (image is not None and self.binding is binding and not controller._interrupted
+        if (active := self._script_turn()) is not None:
+            await self._scripts.fire('assistant', sequence=active[1], args={'text':response[:900]})
+        record = self._record()
+        if not record or self.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
+            return None
+        rewritten = None
+        if record.get('mvu') is not None or (record.get('memory_tables') or {}).get('auto_mode') == 'fork':
+            await finish_tavern(self, controller, message, response)
+            if self.binding is not binding or controller._completed_assistant_message is not message or controller._interrupted:
+                return None
+            current = (self._record() or {}).get('mvu') or {}
+            if current.get('settled_turn') is not None and current['settled_turn'] == self._script_turn_index():
+                try:
+                    span = response_span(response)
+                except ValueError:
+                    span = None
+                if span:
+                    rewritten = (response[:span[0]] + response[span[1]:]).rstrip()
+        if record.get('scene_media_rules'):
+            image = await self._tavern_scene_image()
+            if (image is not None and self.binding is binding and not controller._interrupted
+                    and controller._completed_assistant_message is message):
+                await binding.emit(attach_scene_image(message, image))
+        if (self._note_ticket is not None and self.binding is binding and not controller._interrupted
                 and controller._completed_assistant_message is message):
-            await binding.emit(attach_scene_image(message, image))
+            current_play = TavernSession.model_validate(self._record())
+            if self._used_note(current_play.author_note):
+                self._save(
+                    current_play.model_copy(
+                        update={"author_note": AuthorNote(revision=current_play.author_note.revision + 1)}
+                    ).model_dump()
+                )
+                self._note_ticket = None
+                self.ui_emit("state", self.ui_state())
+        # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
+        if (
+            rewritten
+            and isinstance(message.content, str)
+            and self.binding is binding
+            and controller._completed_assistant_message is message
+            and not controller._interrupted
+        ):
+            return rewritten
+        return None
 
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
+        epoch = self._prompt_epoch
+        trace = LoreTrace()
+        play = None
+        note = AuthorNote()
+        segments = {"dynamicLore": "", "stateAndMvu": "", "objectivesAndDirector": "", "chaptersOrOther": "", "memoryTables": ""}
         if (active := self._script_turn()) is not None:
             controller, turn = active
             history = controller.conversation.get_messages()
@@ -1231,16 +1321,48 @@ class RoleplayPlugin(BasePlugin):
         if self.novel:
             head = self.novel.prompt_head(self.binding)
             tail = self.novel.prompt_tail(self.binding)
+            if self.mode == "npc":
+                return insert_roleplay_context(insert_tail_context(messages, tail), head)
             if self.mode == "novel":
-                tail += canonical_chapters(self.story())
+                story = self.story()
+                segments["stateAndMvu"] = tail
+                chapters = canonical_chapters(story)
+                segments["chaptersOrOther"] = chapters
+                tail += chapters
                 messages = without_scene_images(messages)
                 settings = self.novel.settings(self.binding)
-                lore = await novel_lore(messages, self.novel.worldbooks(self.binding), settings, _text, _cost)
+                shelves = self.novel.worldbooks(self.binding)
+                timed = [
+                    row.id for row in shelves if any(e.sticky_messages or e.cooldown_messages for e in row.book.entries)
+                ]
+                count = self._lore_clock() if timed else None
+                clocks = (
+                    {key: LoreTiming(count, story.lore_activation.get(key, {})) for key in timed}
+                    if count is not None
+                    else {}
+                )
+                lore = await novel_lore(messages, shelves, settings, _text, _cost, trace=trace, timing_by_book=clocks)
+                if self._prompt_epoch is not epoch or (shelves and self.story() != story):
+                    raise PluginBlockError("Director session changed during prompt assembly; retry this request")
+                if clocks:
+                    timers_next = {key: clock.next for key, clock in clocks.items() if clock.next}
+                    if timers_next != story.lore_activation:
+                        self._save(story.model_copy(update={"lore_activation": timers_next}).model_dump())
                 if lore:
-                    tail += "\nDirector-only worldbook references: " + json.dumps(lore, ensure_ascii=False)
+                    segments["dynamicLore"] = "\nDirector-only worldbook references: " + json.dumps(
+                        lore, ensure_ascii=False
+                    )
+                    tail += segments["dynamicLore"]
                 media = media_pool(self.binding, self.novel.members(self.binding))
                 if media:
-                    tail += "\nAvailable local scene image keys: " + json.dumps([{k: item[k] for k in ("key", "name")} for item in media], ensure_ascii=False)
+                    media_text = "\nAvailable local scene image keys: " + json.dumps(
+                        [{k: item[k] for k in ("key", "name")} for item in media], ensure_ascii=False
+                    )
+                    tail += media_text
+                    segments["chaptersOrOther"] += media_text
+                segments['memoryTables']=memory_tables_tail(story.memory_tables)
+                note = story.author_note
+                segments["objectivesAndDirector"] = director_tail(story.objectives, note)
         elif record is None:
             return None
         elif self.mode == "persona":
@@ -1249,21 +1371,24 @@ class RoleplayPlugin(BasePlugin):
             play = TavernSession.model_validate(record)
             messages = without_scene_images(messages)
             history = [_text(m) for m in messages if m.get("role") in ("user", "assistant")]
-            sources = {kind: book for kind, book in (("lore", play.lore), ("worldbook", play.worldbook)) if book is not None}
+            sources: dict[Literal["lore", "worldbook"], LoreBook] = {}
+            if play.lore is not None:
+                sources["lore"] = play.lore
+            if play.worldbook is not None:
+                sources["worldbook"] = play.worldbook
             books = list(sources.values())
-            timers = {kind for kind, book in sources.items() if any(e.sticky_messages or e.cooldown_messages for e in book.entries)}
+            timers = {
+                kind
+                for kind, book in sources.items()
+                if any(e.sticky_messages or e.cooldown_messages for e in book.entries)
+            }
             chat_count = None
             if timers or any(entry.delay_messages for book in books for entry in book.entries):
-                host = self.binding.host_agent if self.binding else None
-                if host and host.controller:
-                    chat_count = sum(
-                        message.role in ("user", "assistant") and bool(message.content)
-                        and (message.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND
-                        for message in host.controller.conversation.get_messages()
-                    )
+                chat_count = self._lore_clock()
             # Reserve worker slots for entries that can activate now before speculating about recursive matches.
             authored, recursive = [], []
             scan = {}
+            base_matches: dict[str, BaseMatches] = {}
             template_match_budget = MatchBudget()
             has_templates = False
             for kind, book in sources.items():
@@ -1273,21 +1398,24 @@ class RoleplayPlugin(BasePlugin):
                     has_templates = True
                     depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
                     if depth not in scan:
-                        scan[depth] = '\n'.join(history[-depth:]) if depth else ''
+                        scan[depth] = "\n".join(history[-depth:]) if depth else ""
+                    matched_keys: list[str] = []
                     try:
-                        matches = entry.match_score(scan[depth], template_match_budget) is not None
+                        score = entry.match_score(scan[depth], template_match_budget, matched_keys=matched_keys)
                     except TimeoutError:
-                        matches = False
-                    if matches or str(index) in play.lore_activation.get(kind, {}):
+                        score = None
+                    base_matches.setdefault(kind, {})[index] = score, matched_keys
+                    if score is not None or str(index) in play.lore_activation.get(kind, {}):
                         authored.append(entry.content)
                     elif book.recursive_scanning and not entry.exclude_recursion:
                         recursive.append(entry.content)
             rendered, template_failures = {}, 0
             if authored or recursive:
-                rendered, template_failures = await to_thread(render_templates, authored + recursive,
-                                                               play.mvu.values if play.mvu else {}, play.player.name)
-                if self._record() != record:
-                    raise PluginBlockError('Roleplay session changed while rendering the worldbook; retry this turn')
+                rendered, template_failures = await to_thread(
+                    render_templates, authored + recursive, play.mvu.values if play.mvu else {}, play.player.name
+                )
+                if self._prompt_epoch is not epoch or self._record() != record:
+                    raise PluginBlockError("Roleplay session changed while rendering the worldbook; retry this turn")
             entries = []
             allowance = TEMPLATE_BOOK_BUDGET if has_templates else 2048
             remaining = allowance
@@ -1297,20 +1425,42 @@ class RoleplayPlugin(BasePlugin):
 
             regex_budget = MatchBudget()
             outlets = tavern_outlets(play.card)
+            head_ids = tavern_head_ids(books, outlets)
+            trace.total = sum(len(book.entries) for book in books)
+            trace.budget = min(allowance, sum(book.token_budget for book in books))
+            trace.failures = template_failures
             activation = dict(play.lore_activation)
             for kind, book in sources.items():
-                timing = LoreTiming(chat_count, activation.get(kind, {})) if kind in timers and chat_count is not None else None
-                chosen = active_entries(book, history, lore_cost, remaining, chat_messages=chat_count,
-                                        regex_budget=regex_budget, outlets=outlets, timing=timing, rendered_templates=rendered)
+                timing = (
+                    LoreTiming(chat_count, activation.get(kind, {}))
+                    if kind in timers and chat_count is not None
+                    else None
+                )
+                start = len(trace.entries)
+                chosen = active_entries(
+                    book,
+                    history,
+                    lore_cost,
+                    remaining,
+                    chat_messages=chat_count,
+                    regex_budget=regex_budget,
+                    outlets=outlets,
+                    timing=timing,
+                    rendered_templates=rendered,
+                    trace=trace.entries,
+                    source=kind,
+                    head_ids=head_ids,
+                    base_matches=base_matches.get(kind),
+                )
                 entries.extend(chosen)
-                remaining -= sum(lore_cost(e.content) for e in chosen)
+                remaining -= sum(e["tokens"] for e in trace.entries[start:])
                 if timing is not None and timing.next:
                     activation[kind] = timing.next
                 elif timing is not None:
                     activation.pop(kind, None)
             if activation != play.lore_activation:
                 self._save(play.model_copy(update={"lore_activation": activation}).model_dump())
-            static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries)
+            static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids)
             head = tavern_static_context(play.card, play.player, play.notes, static_lore)
             if not play.enableStoryChoices:
                 head += "\nDo not output a kt_roleplay.choices block."
@@ -1318,36 +1468,65 @@ class RoleplayPlugin(BasePlugin):
                 head += "\n" + choice_direction
             state = []
             if play.state_fields:
-                state.append("Use rp_set_card_state for changed declared fields only. Settle independent in-world actions "
-                            "in separate tool calls, even in the same turn. Group only steps that must succeed together. "
-                            "Do not replay successful calls if a different call fails. Keep private fields out of prose.\n"
-                            + json.dumps(model_fields(play.state_fields, play.values), ensure_ascii=False))
-            gameplay = public_panels([panel for panel in play.native_panels if isinstance(panel, (InventoryPanel, QuestPanel))],
-                                     play.state_fields, play.values)
+                state.append(
+                    "Use rp_set_card_state for changed declared fields only. Settle independent in-world actions "
+                    "in separate tool calls, even in the same turn. Group only steps that must succeed together. "
+                    "Do not replay successful calls if a different call fails. Keep private fields out of prose.\n"
+                    + json.dumps(model_fields(play.state_fields, play.values), ensure_ascii=False)
+                )
+            gameplay = public_panels(
+                [panel for panel in play.native_panels if isinstance(panel, (InventoryPanel, QuestPanel))],
+                play.state_fields,
+                play.values,
+            )
             if gameplay:
-                state.append("For an inventory or quest action, use rp_apply_gameplay with these panel IDs; "
-                            "do not replace inventory contents or set a quest to its completed value through rp_set_card_state.\n" + json.dumps(gameplay, ensure_ascii=False))
-            if play.mvu is not None and play.mvu.values:
-                mvu_tool = 'rp_apply_mvu_update' if play.pinned_mvu is not None else 'rp_update_mvu'
-                state.append(f"These are initialized variables in the current fictional session only. Use {mvu_tool} to "
-                            "record only justified changes. Variables not selected for display are private; do not copy "
-                            "their values into prose.\n" + json.dumps({"mvu_variables": play.mvu.values,
-                                                                       "mvu_displayed_paths": [json.loads(key) for key in play.mvu_public]},
-                                                                      ensure_ascii=False))
+                state.append(
+                    "For an inventory or quest action, use rp_apply_gameplay with these panel IDs; "
+                    "do not replace inventory contents or set a quest to its completed value through rp_set_card_state.\n"
+                    + json.dumps(gameplay, ensure_ascii=False)
+                )
+            if play.mvu is not None:
+                instruction = (
+                    "Write the narrative; an independent settlement follows the completed reply."
+                    if play.mvu_settle_mode == "fork"
+                    else "Use rp_update_mvu or rp_apply_mvu_update for justified changes."
+                )
+                state.append(
+                    instruction + " Variables not selected for display are private; do not copy "
+                    "their values into prose.\n"
+                    + json.dumps(
+                        {
+                            "mvu_variables": play.mvu.values,
+                            "mvu_displayed_paths": [json.loads(key) for key in play.mvu_public],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
             if play.script_state.approved and self._script_turn_index() is not None:
-                script_choices = [{"id": script.id, "name": script.name} for script in approved(play.scripts, play.script_state)]
+                script_choices = [
+                    {"id": script.id, "name": script.name} for script in approved(play.scripts, play.script_state)
+                ]
                 if script_choices:
-                    state.append("Only use rp_run_card_script for a justified action with a registered ID from this list:\n" + json.dumps(script_choices, ensure_ascii=False))
-            if play.pinned_mvu is not None:
-                head += '\nUse one <UpdateVariable><JSONPatch>…</JSONPatch></UpdateVariable> with literal JSON add, replace and remove operations. Do not print the update in the story.'
-            elif play.mvu_legacy:
-                head += "\nIf the card requests a literal <UpdateVariable> block, call rp_apply_mvu_update instead of printing the block. Do not apply the same change through both update tools."
+                    state.append(
+                        "Only use rp_run_card_script for a justified action with a registered ID from this list:\n"
+                        + json.dumps(script_choices, ensure_ascii=False)
+                    )
             tail = tavern_dynamic_context(dynamic_lore, state)
-            if books and self.binding:
-                lore_view = {"totalEntries": sum(len(book.entries) for book in books), "activeTitles": [e.name or e.comment or ", ".join(e.keys) for e in entries], "usedTokens": allowance - remaining, "budgetTokens": min(allowance, sum(book.token_budget for book in books))}
-                if template_failures:
-                    lore_view['templateFailures'] = template_failures
-                if self.binding.get_state("loreView") != lore_view:
-                    self.binding.set_state("loreView", lore_view)
-                    self.ui_emit("state", self.ui_state())
+            segments["dynamicLore"] = json.dumps(dynamic_lore, ensure_ascii=False) if dynamic_lore else ""
+            segments["stateAndMvu"] = "\n".join(state)
+            segments["chaptersOrOther"] = "Current turn roleplay context (reference only):" if tail else ""
+            segments['memoryTables']=memory_tables_tail(play.memory_tables)
+            note = play.author_note
+            segments["objectivesAndDirector"] = director_tail(play.objectives, note)
+        if self._prompt_epoch is not epoch:
+            raise PluginBlockError("The session stopped during prompt assembly")
+        tail += segments['objectivesAndDirector'] + segments['memoryTables']
+        self._note_ticket = self._note_key(note) if note.once and note.text else None
+        previous = summary(self._prompt_telemetry)
+        self._prompt_telemetry = snapshot(
+            self.mode, head, self._previous_head, messages, trace, mvu_summary(play), segments, _text
+        )
+        self._previous_head = head
+        if summary(self._prompt_telemetry) != previous:
+            self.ui_emit("state", self.ui_state())
         return insert_roleplay_context(insert_tail_context(messages, tail), head)

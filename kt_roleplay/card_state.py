@@ -3,7 +3,14 @@
 from math import isfinite
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from .errors import CardError
 
@@ -41,7 +48,7 @@ class StateField(BaseModel):
 
     def check(self, value: Value) -> None:
         if self.type == "number":
-            if type(value) not in (int, float) or (isinstance(value, float) and not isfinite(value)):
+            if isinstance(value, bool) or not isinstance(value, (int,float)) or (isinstance(value, float) and not isfinite(value)):
                 raise ValueError(f"{self.key}: expected a finite number")
             if (self.min is not None and value < self.min) or (self.max is not None and value > self.max):
                 raise ValueError(f"{self.key}: number outside the declared bounds")

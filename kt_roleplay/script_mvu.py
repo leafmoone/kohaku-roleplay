@@ -103,7 +103,7 @@ def execute_update(payload: dict) -> dict:
             lines = [f'_.{c.op}({json.dumps(_path(c.path), ensure_ascii=False)}, {json.dumps(c.value, ensure_ascii=False)});' for c in changes]
             body = '\n'.join(lines)
             parsed = read_update(body)
-            if [p.change for p in parsed] != changes:
+            if [(p.op, p.path, p.args) for p in parsed] != [(c.op, c.path, [c.value]) for c in changes]:
                 raise ValueError('This typed path cannot be represented for the command-parsed listener')
             state, keep = filter_commands(state, [p.command for p in parsed], f'<UpdateVariable>\n{body}\n</UpdateVariable>')
             changes = [changes[i] for i in keep]
