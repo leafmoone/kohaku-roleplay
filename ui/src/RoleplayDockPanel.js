@@ -222,6 +222,18 @@ export const RoleplayDockPanel = {
         .sort();
       return JSON.stringify(ids);
     });
+    const mvuTelemetryRefreshKey = computed(() => {
+      const mvu = state.value.mvu;
+      if (!mvu || typeof mvu !== "object") return "";
+      const attempt = mvu.lastAttempt && typeof mvu.lastAttempt === "object" ? mvu.lastAttempt : null;
+      return JSON.stringify([
+        Number.isInteger(mvu.revision) ? mvu.revision : null,
+        typeof mvu.settleMode === "string" ? mvu.settleMode : "",
+        attempt?.at === undefined || attempt?.at === null ? "" : String(attempt.at),
+        attempt ? Boolean(attempt.ok) : null,
+        typeof attempt?.source === "string" ? attempt.source : "",
+      ]);
+    });
     const saveMvuSelection = (ids) => owner.call("set_mvu_public", { ids });
     const fetchMvuTree = () => owner.call("get_mvu_tree", {});
     const editMvuValue = async (payload) => {
@@ -1286,6 +1298,7 @@ export const RoleplayDockPanel = {
       tavernScopeKey,
       memoryScopeKey,
       mvuPublicSignature,
+      mvuTelemetryRefreshKey,
       saveMvuSelection,
       fetchMvuTree,
       editMvuValue,
@@ -1797,6 +1810,7 @@ export const RoleplayDockPanel = {
           <TelemetryPanel
             :key="'tavern-tel:' + tavernScopeKey"
             :summary="state.telemetrySummary || null"
+            :refresh-key="mvuTelemetryRefreshKey"
             :fetch-telemetry="fetchPromptTelemetry"
             :disabled="busy"
           />

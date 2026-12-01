@@ -16,6 +16,7 @@ from .novel import Story
 from .novel_revision import LEDGER, RUN, active_revision, ledger_for
 from .scene_tools import resolve_story_director
 from .tavern_state import TavernSession
+from .telemetry import mvu_summary
 from .tool_base import DirectTool
 
 ACTIONS = frozenset(
@@ -311,7 +312,10 @@ async def call_control(host, action, args):
     if action == "get_prompt_telemetry" and host.mode in ("tavern", "novel"):
         if args:
             raise OwnerArgumentError("Diagnostics take no arguments")
-        return {"telemetry": host._prompt_telemetry}
+        detail = host._prompt_telemetry
+        if detail is not None and host.mode == "tavern":
+            detail = {**detail, "mvu": mvu_summary(controls(host))}
+        return {"telemetry": detail}
     state = controls(root)
     if action == "get_dice_receipt":
         if set(args) != {"rollId"} or not isinstance(args["rollId"], str):

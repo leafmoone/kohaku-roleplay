@@ -65,6 +65,7 @@ export const TelemetryPanel = {
   components: { ActionButton },
   props: {
     summary: { type: Object, default: null },
+    refreshKey: { type: String, default: "" },
     fetchTelemetry: { type: Function, required: true },
     disabled: { type: Boolean, default: false },
   },
@@ -149,6 +150,20 @@ export const TelemetryPanel = {
           return;
         }
         if (expanded.value) {
+          void loadTelemetry();
+        }
+      },
+    );
+
+    watch(
+      () => (props.refreshKey === undefined || props.refreshKey === null ? "" : String(props.refreshKey)),
+      (nextKey, prevKey) => {
+        if (nextKey === prevKey) return;
+        const hasSummaryAt =
+          props.summary?.at !== undefined &&
+          props.summary?.at !== null &&
+          String(props.summary.at) !== "";
+        if (expanded.value && hasSummaryAt) {
           void loadTelemetry();
         }
       },
