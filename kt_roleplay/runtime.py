@@ -4,6 +4,7 @@ import json
 import logging
 from asyncio import Lock, Task, create_task, current_task, to_thread
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Literal
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ from kohakuterrarium.modules.plugin.base import (
 from kohakuterrarium.modules.tool.base import BaseTool, ToolContext
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError, OwnerForbiddenError
 from kohakuterrarium.parsing import is_action_event, parse_full
+from kohakuterrarium.parsing.events import CommandResultEvent
 from kohakuterrarium.terrarium.tools.context import (
     resolve_group_context,
     resolve_group_target,
@@ -44,6 +46,16 @@ from .gameplay_pack import (
     tavern_creature,
 )
 from .header_summary import MAX_HEADER_PINS, header_summary
+from .isolation import (
+    PURE_MODES,
+    disconnect_instance_mcp,
+    enforce_pure_rp_isolation,
+    has_mcp_section,
+    owned_rp_tool,
+    refresh_rp_prompt,
+    tavern_base_prompt,
+    without_mcp_section,
+)
 from .legacy_plugins import (
     LegacyPluginError,
     LegacyRequest,
@@ -91,6 +103,8 @@ from .novel import (
     StoryChoicesToggle,
     actor_memory,
     format_choice_fence,
+    split_choices,
+    story_chapters,
 )
 from .novel_lore import novel_lore
 from .novel_media import materialize_image, media_pool
@@ -99,7 +113,6 @@ from .novel_revision import (
     BASELINE,
     PLAYER_INPUT,
     active_revision,
-    canonical_chapters,
     committed_revision,
     revision_view,
     variant_id,
@@ -128,9 +141,10 @@ from .presets import (
     ResetPresetBlocks,
     SessionPreset,
     TogglePresetBlock,
+    UpdatePresetRuntimeOptions,
+    active_counts,
     apply_block_toggle,
     preset_state,
-    render_preset_slots,
     same_tavern_inputs,
 )
 from .projections import (
@@ -139,13 +153,18 @@ from .projections import (
     insert_tail_context,
     mount_persona,
     render_tavern_text,
-    tavern_dynamic_context,
     tavern_head_ids,
     tavern_lore_context,
     tavern_outlets,
-    tavern_static_context,
 )
 from .recovery import resume_scene
+from .rp_engine import (
+    compile_rp_messages,
+    detect_provider_capabilities,
+    render_prose_tavern_head,
+    render_prose_tavern_tail,
+    sync_session_sampling,
+)
 from .scene_tools import ingest_report, resolve_story_director
 from .script_session import (
     ScriptSession,
@@ -231,6 +250,11 @@ class RoleplayPlugin(BasePlugin):
         self._committed_image: ImagePart | None = None
         self._restore_feedback: Callable[[], None] | None = None
         self._runtime_active = False
+        self._isolation: dict | None = None
+        self._isolation_notes: list[str] = []
+        self._mcp_prompt_dirty = False
+        self._request_options: ContextVar = ContextVar('roleplay_sampling', default=None)
+        self._restore_sampling: Callable[[], None] | None = None
         self._prompt_telemetry: dict | None = None
         self._previous_head: str | None = None
         self._note_ticket: tuple | None = None
@@ -252,8 +276,73 @@ class RoleplayPlugin(BasePlugin):
         self._previous_head = None
         self._note_ticket = None
 
+    def _capabilities(self):
+        agent = self.binding.host_agent if self.binding else None
+        llm = getattr(agent, 'llm', None)
+        model = getattr(getattr(llm, 'config', None), 'model', '') or getattr(self.binding, 'model', '')
+        return detect_provider_capabilities(llm, model)
+
+    def _pack_owners(self):
+        pack = (self._record() or {}).get('gameplay_pack') if self.mode == 'tavern' else None
+        return (pack['name'],) if pack else ()
+
+    def check_isolation(self, agent, extra_allowed=(), *, outbound_mcp=False, repair_prompt=True) -> None:
+        if self.mode not in PURE_MODES:
+            return
+        notes: list[str] = []
+        try:
+            dirty_now = outbound_mcp or has_mcp_section(agent.get_system_prompt())
+            if (dirty_now or self._mcp_prompt_dirty) and repair_prompt:
+                # Repair future requests even when this already-captured request must stay downgraded.
+                dirty_now |= not refresh_rp_prompt(agent)
+            self._mcp_prompt_dirty |= dirty_now
+            report = enforce_pure_rp_isolation(agent, mode=self.mode, extra_allowed=(*extra_allowed, *self._pack_owners()), degradations=notes)
+            if self._mcp_prompt_dirty:
+                self._mcp_prompt_dirty = dirty_now or not report['isolated'] or has_mcp_section(agent.get_system_prompt())
+                if self._mcp_prompt_dirty:
+                    report['isolated'] = False
+                    notes.append('The MCP prompt section has not been verified clean.')
+        except Exception as exc:  # noqa: BLE001 - an unavailable host inventory must deny authority, not ordinary chat.
+            logger.warning('Cannot audit RP instance (%s); untrusted presets remain user context', type(exc).__name__)
+            # A failed inventory is unknown, not a successful count of zero.
+            report = {'mode': self.mode, 'isolated': False, 'activePlugins': [], 'disabledPlugins': [], 'hostToolsCount': -1}
+            notes.append('The runtime tool inventory could not be verified.')
+        self._isolation, self._isolation_notes = report, list(dict.fromkeys(notes))
+
+    def _role_restriction(self, preset, play, messages):
+        if not preset or not preset.runtimeOptions.allowSystemRole:
+            return 'System role has not been authorized for this preset.'
+        if self.mode != 'tavern' or play is None:
+            return 'Imported system roles are limited to dedicated taverns.'
+        if not self._isolation or not self._isolation['isolated'] or self._isolation['hostToolsCount'] != 0:
+            return 'Instance isolation was not verified.'
+        live = self._record() or {}
+        if play.gameplay_pack or live.get('gameplay_pack') or play.script_state.approved or (live.get('script_state') or {}).get('approved'):
+            return 'A gameplay pack or approved card scripts are active.'
+        bound = live.get('preset') or {}
+        if (bound.get('presetId') != preset.presetId or bound.get('revision') != preset.revision
+                or not (bound.get('runtimeOptions') or {}).get('allowSystemRole')):
+            return 'The authorized snapshot changed during this request.'
+        first = messages[0] if messages else {}
+        text = first.get('content')
+        try:
+            base = tavern_base_prompt()
+        except (OSError, UnicodeError):
+            return 'The dedicated tavern system prompt could not be verified.'
+        if not base or first.get('role') != 'system' or not isinstance(text, str) or not (text.rstrip() == base or text.startswith(base + '\n')):
+            return 'The dedicated tavern system prompt is not the request prefix.'
+        return None
+
+    async def on_agent_start(self) -> None:
+        if self.mode in PURE_MODES and self.binding and self.binding.host_agent:
+            try:
+                self._mcp_prompt_dirty |= not await disconnect_instance_mcp(self.binding.host_agent)
+            finally:
+                self.check_isolation(self.binding.host_agent)
+
     async def on_agent_stop(self) -> None:
         self._clear_request_state()
+        self._isolation = None
 
     async def on_load(self, context: PluginContext) -> None:
         self._detach_runtime_hooks()
@@ -261,6 +350,50 @@ class RoleplayPlugin(BasePlugin):
         self._runtime_active = True
         self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
         agent = context.host_agent
+        controller = context.controller
+        if self.mode in PURE_MODES and controller is not None:
+            original_chat = controller._chat_with_recovery
+            original_inline = controller._execute_command_inline
+
+            async def no_inline_command(event):
+                # Degraded text-mode requests may narrate, but never execute model-authored host commands.
+                return '', CommandResultEvent(command=event.command, error='Host commands are unavailable in dedicated RP')
+
+            def chat(messages, **kwargs):
+                ticket = self._request_options.get()
+                if ticket and ticket[0] is self._prompt_epoch and ticket[1] is controller.llm and ticket[2] is current_task():
+                    self._request_options.set(None)
+                    overrides = dict(ticket[3])
+                    if 'extra_body' in overrides:
+                        overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
+                    kwargs.update(overrides)
+                # Filter again at dispatch: a failed visibility hook must never advertise MCP or other host tools.
+                try:
+                    allowed = self.get_tool_visibility(context)
+                    owners = self._pack_owners()
+                    schemas = [s for s in kwargs.get('tools') or () if allowed and allowed.allowed_tools is not None
+                               and s.name in allowed.allowed_tools and owned_rp_tool(agent, s.name, owners)]
+                except Exception as exc:  # noqa: BLE001 - a failing host hook must not expose the unfiltered tool list.
+                    logger.warning('RP tool inventory unavailable (%s); sending a text-only request', type(exc).__name__)
+                    schemas = []
+                kwargs.update(tools=schemas or None, provider_native_tools=None)
+                configured = getattr(controller.llm, 'extra_body', {}) or {}
+                overrides = dict(kwargs.get('extra_body') or {})
+                if configured.get('tools') or overrides.get('tools'):
+                    overrides['tools'] = []
+                if configured.get('web_search_options') is not None or overrides.get('web_search_options') is not None:
+                    overrides['web_search_options'] = None
+                if overrides:
+                    kwargs['extra_body'] = overrides
+                return original_chat(messages, **kwargs)
+            controller._chat_with_recovery = chat
+            controller._execute_command_inline = no_inline_command
+            def restore_sampling():
+                if controller._execute_command_inline is no_inline_command:
+                    controller._execute_command_inline = original_inline
+                if controller._chat_with_recovery is chat:
+                    controller._chat_with_recovery = original_chat
+            self._restore_sampling = restore_sampling
         if self.mode == 'tavern' and agent is not None:
             self._legacy_reply_capture = LegacyReplyCapture(self._capture_legacy_reply)
             agent.output_router.add_secondary(self._legacy_reply_capture)
@@ -452,6 +585,10 @@ class RoleplayPlugin(BasePlugin):
     def _detach_runtime_hooks(self) -> None:
         self._clear_request_state()
         self._runtime_active = False
+        self._isolation = None
+        if self._restore_sampling:
+            self._restore_sampling()
+            self._restore_sampling = None
         if self._legacy_reply_capture is not None:
             self._legacy_reply_capture.detach()
             if self.binding and self.binding.host_agent:
@@ -469,6 +606,10 @@ class RoleplayPlugin(BasePlugin):
         self._committed_prose = None
         self._committed_choices = None
         self._committed_image = None
+
+    def refuses_disable(self) -> bool:
+        # Removing the dedicated creature's visibility policy would reveal inherited tools.
+        return self.mode in PURE_MODES
 
     def on_disable(self) -> None:
         self._detach_runtime_hooks()
@@ -557,7 +698,36 @@ class RoleplayPlugin(BasePlugin):
             return frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
         return frozenset()
 
+    async def pre_tool_execute(self, args: dict, **kwargs: object) -> dict | None:
+        if self.mode not in PURE_MODES:
+            return None
+        try:
+            context = self.binding
+            agent = context.host_agent if context else None
+            name, tool = kwargs.get('tool_name'), kwargs.get('tool')
+            allowed = agent.controller._get_tool_visibility() if agent else None
+            rp = self.get_tool_visibility(context) if context else None
+            phase = self._novel_phase_tools() if self.novel is not None else None
+            if (agent is None or not isinstance(name, str) or tool is None or getattr(tool, 'tool_name', None) != name
+                    or allowed is None or allowed.allowed_tools is None or name not in allowed.allowed_tools
+                    or rp is None or rp.allowed_tools is None or name not in rp.allowed_tools
+                    or (phase is not None and name not in phase) or not owned_rp_tool(agent, name, self._pack_owners()) or agent.executor.get_tool(name) is not tool):
+                raise PluginBlockError('This tool is not authorized to execute in the current RP phase')
+        except PluginBlockError:
+            raise
+        except Exception as exc:
+            raise PluginBlockError('Unable to verify the executing RP tool') from exc
+        return None
+
     async def pre_tool_dispatch(self, call, context: PluginContext):
+        if self.mode in PURE_MODES:
+            try:
+                if not owned_rp_tool(context.host_agent, call.name, self._pack_owners()):
+                    raise PluginBlockError('This tool is not owned by the RP creature')
+            except PluginBlockError:
+                raise
+            except Exception as exc:
+                raise PluginBlockError('Dedicated RP tool isolation could not be verified') from exc
         remember_call(self, call, context)
         if self.mode == "persona" and call.name in {"rp_roll_dice", "rp_update_objective", "rp_update_memory_table"}:
             raise PluginBlockError("Story tools require an active game")
@@ -832,6 +1002,12 @@ class RoleplayPlugin(BasePlugin):
         self.binding.set_state(self.mode, value)
 
     def ui_state(self) -> dict[str, object]:
+        view = self._roleplay_view()
+        if self.mode in PURE_MODES:
+            view.update(isolation=self._isolation, isolationDegradations=list(self._isolation_notes), providerCapabilities=self._capabilities().model_dump())
+        return view
+
+    def _roleplay_view(self) -> dict[str, object]:
         if self.novel:
             view = self.novel.view(self.binding)
             if self.mode == "novel" and view["active"]:
@@ -949,6 +1125,7 @@ class RoleplayPlugin(BasePlugin):
             current, revision = preset_state(play.preset, play.preset_revision)
         request = (BindSessionPreset.model_validate(args) if action == 'bind_session_preset'
                    else TogglePresetBlock.model_validate(args) if action == 'toggle_preset_block'
+                   else UpdatePresetRuntimeOptions.model_validate(args) if action == 'update_preset_options'
                    else ResetPresetBlocks.model_validate(args))
         if request.expectedRevision != revision:
             raise OwnerArgumentError('Session preset revision changed; reload before editing')
@@ -957,6 +1134,9 @@ class RoleplayPlugin(BasePlugin):
             updated = preset_for_session(library_dir(), request.presetId, next_revision) if request.presetId else None
         elif current is None:
             raise OwnerArgumentError('Bind a session preset first')
+        elif isinstance(request, UpdatePresetRuntimeOptions):
+            changes = request.model_dump(exclude_unset=True, exclude={'expectedRevision'})
+            updated = current.model_copy(update={'revision': next_revision, 'runtimeOptions': current.runtimeOptions.model_copy(update=changes)})
         elif isinstance(request, TogglePresetBlock):
             try:
                 updated = apply_block_toggle(current, request.blockId, request.enabled)
@@ -981,7 +1161,7 @@ class RoleplayPlugin(BasePlugin):
                     raise OwnerArgumentError('Listing presets takes no arguments')
                 presets, _ = await to_thread(list_presets, library_dir())
                 return {'presets': presets}
-            if self.mode in ('tavern', 'novel') and action in ('bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks'):
+            if self.mode in ('tavern', 'novel') and action in ('bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options'):
                 self._change_preset(action, args)
                 view = self.ui_state()
                 self.ui_emit('state', view)
@@ -1374,7 +1554,27 @@ class RoleplayPlugin(BasePlugin):
         return None
 
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
+        if self.mode == 'persona':
+            record = self._record()
+            return mount_persona(messages, Attach.model_validate(record).persona) if record is not None else None
+        try:
+            return await self._story_request(messages)
+        except PluginBlockError:
+            raise
+        except Exception as exc:
+            # KT otherwise proceeds with the unmodified request on a failed pre-hook.
+            raise PluginBlockError('Could not safely assemble the roleplay request') from exc
+
+    async def _story_request(self, messages: list[dict]) -> list[dict] | None:
         epoch = self._prompt_epoch
+        llm = getattr(self.binding.host_agent, 'llm', None) if self.binding else None
+        if not self.binding or not self.binding.host_agent:
+            return None
+        messages, outbound_mcp = without_mcp_section(messages)
+        self.check_isolation(self.binding.host_agent, outbound_mcp=outbound_mcp)
+        dirty_at_start = self._mcp_prompt_dirty
+        self._request_options.set(None)
+        world_depth = []
         trace = LoreTrace()
         record = self._record()
         play = TavernSession.model_validate(record) if self.mode == 'tavern' and record is not None else None
@@ -1403,7 +1603,10 @@ class RoleplayPlugin(BasePlugin):
             if self.mode == "novel":
                 story = self.story()
                 segments["stateAndMvu"] = tail
-                chapters = canonical_chapters(story)
+                recent = story_chapters(story)[-3:]
+                chapters = ('\n\n## Committed Chapters\n' + '\n\n'.join(
+                    f'{c.number}. {c.title}\n{split_choices(c.prose)[0][-1800:]}' for c in recent)
+                    + '\nThese chapters supersede earlier drafts.' if recent else '')
                 segments["chaptersOrOther"] = chapters
                 tail += chapters
                 messages = without_scene_images(messages)
@@ -1420,7 +1623,7 @@ class RoleplayPlugin(BasePlugin):
                     if count is not None
                     else {}
                 )
-                lore = await novel_lore(messages, shelves, settings, _text, _cost, trace=trace, timing_by_book=clocks)
+                lore = await novel_lore(messages, shelves, settings, _text, _cost, trace=trace, timing_by_book=clocks, depth_entries=world_depth)
                 if self._prompt_epoch is not epoch or (shelves and self.story() != story):
                     raise PluginBlockError("Director session changed during prompt assembly; retry this request")
                 if clocks:
@@ -1428,9 +1631,7 @@ class RoleplayPlugin(BasePlugin):
                     if timers_next != story.lore_activation:
                         self._save(story.model_copy(update={"lore_activation": timers_next}).model_dump())
                 if lore:
-                    segments["dynamicLore"] = "\nDirector-only worldbook references: " + json.dumps(
-                        lore, ensure_ascii=False
-                    )
+                    segments["dynamicLore"] = "\n\n## World Context\n" + '\n\n'.join(lore)
                     tail += segments["dynamicLore"]
                 media = media_pool(self.binding, self.novel.members(self.binding))
                 if media:
@@ -1443,9 +1644,7 @@ class RoleplayPlugin(BasePlugin):
                 note = story.author_note
                 segments["objectivesAndDirector"] = director_tail(story.objectives, note)
         elif record is None:
-            return None
-        elif self.mode == "persona":
-            return mount_persona(messages, Attach.model_validate(record).persona)
+            return messages if outbound_mcp else None
         else:
             assert play is not None
             char_name, player_name = play.card.name, play.player.name
@@ -1543,8 +1742,10 @@ class RoleplayPlugin(BasePlugin):
                     activation.pop(kind, None)
             if activation != play.lore_activation:
                 self._save({**record, 'lore_activation': activation})
-            static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids)
-            head = tavern_static_context(play.card, play.player, play.notes, static_lore)
+            static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids, include_depth=False)
+            world_depth = [(entry.depth, entry.insertion_order, render_tavern_text(entry.content, play.card, play.player))
+                           for entry in entries if entry.position == 'at_depth']
+            head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
             if not play.enableStoryChoices:
                 head += "\nDo not output a kt_roleplay.choices block."
             elif self.binding and (choice_direction := self.presentation_contribution(self.binding)):
@@ -1594,32 +1795,49 @@ class RoleplayPlugin(BasePlugin):
                         "Only use rp_run_card_script for a justified action with a registered ID from this list:\n"
                         + json.dumps(script_choices, ensure_ascii=False)
                     )
-            tail = tavern_dynamic_context(dynamic_lore, state)
-            segments["dynamicLore"] = json.dumps(dynamic_lore, ensure_ascii=False) if dynamic_lore else ""
+            tail = render_prose_tavern_tail(dynamic_lore, state)
+            segments["dynamicLore"] = render_prose_tavern_tail(dynamic_lore, [])
             segments["stateAndMvu"] = "\n".join(state)
-            segments["chaptersOrOther"] = "Current turn roleplay context (reference only):" if tail else ""
+            segments["chaptersOrOther"] = '## Current State' if state else ''
             segments['memoryTables']=memory_tables_tail(play.memory_tables)
             note = play.author_note
             segments["objectivesAndDirector"] = director_tail(play.objectives, note)
         if self._prompt_epoch is not epoch:
             raise PluginBlockError("The session stopped during prompt assembly")
         tail += segments['objectivesAndDirector'] + segments['memoryTables']
-        preset_info = None
-        if preset is not None:
-            base, live, counts = render_preset_slots(preset, char_name=char_name, player_name=player_name)
-            base = '\n\nRoleplay preset baseline directives:\n' + base if base else ''
-            live = '\n\nActive roleplay preset directives:\n' + live if live else ''
-            head += base
-            tail += live
-            segments['presetTail'] = live
-            preset_info = {'presetId': preset.presetId, 'name': preset.name, 'revision': preset.revision,
-                           'headTokens': _cost(base) if base else 0, 'tailTokens': _cost(live) if live else 0, **counts}
+        self.check_isolation(self.binding.host_agent if self.binding else None, outbound_mcp=outbound_mcp or dirty_at_start, repair_prompt=False)
+        if not self.binding or not self.binding.host_agent or self.binding.host_agent.llm is not llm:
+            raise PluginBlockError('The RP provider changed during prompt assembly; retry')
+        caps = self._capabilities()
+        compiled = compile_rp_messages(messages, preset=preset, capabilities=caps, prose_head=head, prose_tail=tail,
+                                       char_name=char_name, player_name=player_name, world_depth=world_depth,
+                                       system_prompt_clean=not self._mcp_prompt_dirty,
+                                       imported_system_restriction=self._role_restriction(preset, play, messages))
+        options, applied, notes = sync_session_sampling(preset, caps, llm)
+        if options and self._restore_sampling:
+            self._request_options.set((epoch, llm, current_task(), options))
+        elif options:
+            applied = {}
+            notes.append('No request-scoped sampling adapter available.')
+        if world_depth:
+            segments['dynamicLore'] += '\n'.join(text for _,_,text in world_depth)
+        segments['chaptersOrOther'] += compiled.explicit_prefill
+        segments['presetTail'] = compiled.tail_text
+        segments['presetDepth'] = compiled.depth_text
+        preset_info = None if preset is None else {'presetId':preset.presetId, 'name':preset.name, 'revision':preset.revision,
+            'headTokens':_cost(compiled.head_text) if compiled.head_text else 0, 'depthTokens':_cost(compiled.depth_text) if compiled.depth_text else 0,
+            'tailTokens':_cost(compiled.tail_text) if compiled.tail_text else 0, **active_counts(preset.blocks),
+            'prefillApplied':compiled.prefill_applied, 'regexMatches':compiled.regex_matches, 'samplingApplied':applied,
+            'regexEnabled': preset.runtimeOptions.applyPromptRegex, 'hasSystemBlocks': any(b.enabled and b.sourceRole == 'system' for b in preset.blocks),
+            'providerTier':caps.tier, 'systemRoleHonored':compiled.system_role_honored, 'degradations':[*self._isolation_notes, *compiled.degradations, *notes]}
         self._note_ticket = self._note_key(note) if note.once and note.text else None
         previous = summary(self._prompt_telemetry)
         self._prompt_telemetry = snapshot(
-            self.mode, head, self._previous_head, messages, trace, mvu_summary(play), segments, _text, preset_info=preset_info
+            self.mode, compiled.static_key, self._previous_head, compiled.history, trace, mvu_summary(play), segments, _text,
+            preset_info=preset_info, isolation=self._isolation, capabilities=caps.model_dump(), compiled=compiled
         )
-        self._previous_head = head
+        self._prompt_telemetry['degradations'] = list(dict.fromkeys([*self._isolation_notes, *compiled.degradations, *notes]))
+        self._previous_head = compiled.static_key
         if summary(self._prompt_telemetry) != previous:
             self.ui_emit("state", self.ui_state())
-        return insert_roleplay_context(insert_tail_context(messages, tail), head)
+        return compiled.messages

@@ -144,7 +144,7 @@ def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str]) -> frozenset
 
 
 def tavern_lore_context(card: CardFields, player: Player, books: list[LoreBook],
-                        entries: list[LoreEntry], *, head_ids: frozenset[int] | None = None) -> tuple[dict[str, object], dict[str, object]]:
+                        entries: list[LoreEntry], *, head_ids: frozenset[int] | None = None, include_depth: bool = True) -> tuple[dict[str, object], dict[str, object]]:
     outlets = tavern_outlets(card)
     stable_ids = tavern_head_ids(books, outlets) if head_ids is None else head_ids
     static = _tavern_lore([entry for entry in entries if id(entry) in stable_ids], card, player)
@@ -153,7 +153,7 @@ def tavern_lore_context(card: CardFields, player: Player, books: list[LoreBook],
     def render(value: str) -> str:
         return render_tavern_text(value, card, player)
 
-    if depths := depth_lore(entries):
+    if include_depth and (depths := depth_lore(entries)):
         dynamic["world_info"] = [render(entry.content) for entry in depths]
     variable_outlet = any(entry.enabled and entry.position == "outlet" and entry.outlet_name in outlets and id(entry) not in stable_ids
                           for book in books if book.token_budget for entry in book.entries)

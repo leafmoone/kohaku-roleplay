@@ -121,6 +121,7 @@ async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
         plugin = entry.agent.plugins.get_plugin("roleplay")
         if not isinstance(plugin, RoleplayPlugin) or plugin.mode != "tavern":
             raise OwnerArgumentError("The selected creature did not load the tavern plugin")
+        plugin.check_isolation(entry.agent, (card.gameplay_pack.name,) if card.gameplay_pack else ())
         await plugin.ui_call("start_tavern", {**body.model_dump(exclude_unset=True), 'presetId': preset_id}, None,
                              prepared_worldbook=book, prepared_preset=preset)
         return {"sessionId": sid, "creatureId": entry.creature_id}
@@ -202,6 +203,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
             raise OwnerArgumentError("Director was not loaded on the novel root")
         if plugin.binding is None or plugin.binding.session_store is None:
             raise OwnerArgumentError("Director has no persistent session")
+        plugin.check_isolation(root.agent)
         group = resolve_group_context(root.agent.executor._build_tool_context())
         engine = group.engine
         await engine.add_channel(sid, "report_to_root", description="NPC scene reports")

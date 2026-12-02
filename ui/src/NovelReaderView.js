@@ -1,4 +1,4 @@
-import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   ActionButton,
   notify,
@@ -216,6 +216,9 @@ export const NovelReaderView = {
     let unmounted = false;
     let discoverSeq = 0;
     let stateFetchSeq = 0;
+    let stateMutationSeq = 0;
+    let confirmedStateSeq = 0;
+    let reconcilingDirectState = false;
     let actionSeq = 0;
     let worldbookSeq = 0;
     let revisionSeq = 0;
@@ -228,6 +231,7 @@ export const NovelReaderView = {
     let pollTimer = null;
     let selectionDebounceTimer = null;
 
+    const directAuthoritativeState = shallowRef(owner.state.value || null);
     const currentScopeSessionId = computed(() => session.value?.id || "");
     const targetOverrideMismatch = computed(
       () =>
@@ -236,7 +240,10 @@ export const NovelReaderView = {
         props.initialSessionId !== currentScopeSessionId.value,
     );
     const isDirectNovelOwner = computed(
-      () => !targetOverrideMismatch.value && owner.state.value?.mode === "novel",
+      () =>
+        !targetOverrideMismatch.value &&
+        (directAuthoritativeState.value?.mode === "novel" ||
+          owner.state.value?.mode === "novel"),
     );
     const isPackageOwner = computed(
       () =>
@@ -248,10 +255,67 @@ export const NovelReaderView = {
     );
 
     const activeRawState = computed(() => {
-      if (isDirectNovelOwner.value) return owner.state.value;
+      if (isDirectNovelOwner.value) return directAuthoritativeState.value;
       if (bridgedState.value?.mode === "novel") return bridgedState.value;
       return null;
     });
+
+    function commitDirectNovelState(nextState, allowInactiveReset) {
+      if (!nextState || typeof nextState !== "object" || nextState.mode !== "novel") {
+        return false;
+      }
+      if (
+        !shouldApplyPresetStateReply(
+          directAuthoritativeState.value,
+          nextState,
+          allowInactiveReset === true,
+        )
+      ) {
+        return false;
+      }
+      const merged = preserveFresherPresetSlice(
+        directAuthoritativeState.value,
+        nextState,
+        allowInactiveReset === true,
+      );
+      confirmedStateSeq += 1;
+      stateFetchSeq += 1;
+      directAuthoritativeState.value = merged;
+      if (owner.state.value !== merged) {
+        reconcilingDirectState = true;
+        try {
+          owner.state.value = merged;
+        } finally {
+          reconcilingDirectState = false;
+        }
+      }
+      return true;
+    }
+
+    if (typeof owner.on === "function") {
+      owner.on("state", (liveState) => {
+        if (!unmounted && !targetOverrideMismatch.value && liveState?.mode === "novel") {
+          commitDirectNovelState(liveState, true);
+        }
+      });
+    }
+
+    watch(
+      () => owner.state.value,
+      (nextVal) => {
+        if (reconcilingDirectState) return;
+        if (!nextVal || typeof nextVal !== "object") {
+          directAuthoritativeState.value = null;
+          confirmedStateSeq += 1;
+          stateFetchSeq += 1;
+          return;
+        }
+        if (!targetOverrideMismatch.value && nextVal.mode === "novel") {
+          commitDirectNovelState(nextVal, false);
+        }
+      },
+      { flush: "sync" },
+    );
     const sessionPresetRevision = computed(() => resolveSessionPresetRevision(activeRawState.value));
 
     const novelView = computed(() => projectNovelView(activeRawState.value));
@@ -843,7 +907,13 @@ export const NovelReaderView = {
       return "";
     }
 
-    function applyBridgedNovelState(nextState, targetSid, targetCid, forceResetScope) {
+    function applyBridgedNovelState(
+      nextState,
+      targetSid,
+      targetCid,
+      forceResetScope,
+      allowInactiveReset,
+    ) {
       if (unmounted || !nextState || typeof nextState !== "object" || nextState.mode !== "novel") {
         return false;
       }
@@ -860,12 +930,26 @@ export const NovelReaderView = {
         (!canonicalCid ||
           !bridgedScopeCreatureId ||
           bridgedScopeCreatureId === canonicalCid);
-      if (sameScope && !shouldApplyPresetStateReply(bridgedState.value, nextState)) {
+      if (
+        sameScope &&
+        !shouldApplyPresetStateReply(
+          bridgedState.value,
+          nextState,
+          allowInactiveReset === true,
+        )
+      ) {
         return false;
       }
       bridgedScopeSessionId = targetSid || "";
       bridgedScopeCreatureId = canonicalCid;
-      bridgedState.value = nextState;
+      confirmedStateSeq += 1;
+      bridgedState.value = sameScope
+        ? preserveFresherPresetSlice(
+            bridgedState.value,
+            nextState,
+            allowInactiveReset === true,
+          )
+        : nextState;
       if (canonicalCid && activeCreatureId.value !== canonicalCid) {
         activeCreatureId.value = canonicalCid;
         if (targetSid) {
@@ -898,11 +982,19 @@ export const NovelReaderView = {
         return;
       }
       const seq = ++stateFetchSeq;
+      const confirmedSnap = confirmedStateSeq;
       try {
         const nextState = await fetchBridgedRootState(sid, cid);
-        if (unmounted || seq !== stateFetchSeq || activeSessionId.value !== sid) return;
+        if (
+          unmounted ||
+          seq !== stateFetchSeq ||
+          confirmedSnap !== confirmedStateSeq ||
+          activeSessionId.value !== sid
+        ) {
+          return;
+        }
         if (nextState?.mode === "novel") {
-          applyBridgedNovelState(nextState, sid, cid, false);
+          applyBridgedNovelState(nextState, sid, cid, false, true);
           bridgeError.value = "";
         }
       } catch (err) {
@@ -967,7 +1059,8 @@ export const NovelReaderView = {
           return;
         }
         if (msg?.type === "event" && msg.event === "state" && msg.data?.mode === "novel") {
-          if (applyBridgedNovelState(msg.data, sessionId, creatureId, false)) {
+          stateFetchSeq += 1;
+          if (applyBridgedNovelState(msg.data, sessionId, creatureId, false, true)) {
             bridgeError.value = "";
           }
         } else if (msg?.type === "overflow") {
@@ -1007,12 +1100,24 @@ export const NovelReaderView = {
       bridgeError.value = "";
       try {
         let novelList = [];
-        const targetSid = String(props.initialSessionId || activeSessionId.value || "");
-        const targetCid = String(props.initialCreatureId || activeCreatureId.value || "");
+        const initialSidSnap = String(props.initialSessionId || "");
+        const initialCidSnap = String(props.initialCreatureId || "");
+        const targetSid = String(initialSidSnap || activeSessionId.value || "");
+        const targetCid = String(initialCidSnap || activeCreatureId.value || "");
 
         if (targetSid && targetCid) {
           try {
             const directState = await fetchBridgedRootState(targetSid, targetCid);
+            if (unmounted || seq !== discoverSeq) return;
+            if (
+              String(props.initialSessionId || "") !== initialSidSnap ||
+              String(props.initialCreatureId || "") !== initialCidSnap
+            ) {
+              return;
+            }
+            if (!initialSidSnap && activeSessionId.value && activeSessionId.value !== targetSid) {
+              return;
+            }
             if (directState?.mode === "novel" && directState?.active) {
               const resolvedCid =
                 (typeof directState.rootCreatureId === "string" && directState.rootCreatureId) ||
@@ -1022,10 +1127,11 @@ export const NovelReaderView = {
                 activeCreatureId.value !== resolvedCid;
               activeSessionId.value = targetSid;
               activeCreatureId.value = resolvedCid;
-              applyBridgedNovelState(directState, targetSid, resolvedCid, directChanged);
+              applyBridgedNovelState(directState, targetSid, resolvedCid, directChanged, false);
               connectOwnerSocket(targetSid, resolvedCid);
             }
           } catch {
+            if (unmounted || seq !== discoverSeq) return;
             // Continue with active session list discovery below.
           }
         }
@@ -1076,6 +1182,7 @@ export const NovelReaderView = {
           if (unmounted || seq !== discoverSeq) return;
           novelList = probed.filter(Boolean);
         } catch (listErr) {
+          if (unmounted || seq !== discoverSeq) return;
           if (!bridgedState.value) {
             throw listErr;
           }
@@ -1092,7 +1199,7 @@ export const NovelReaderView = {
             activeCreatureId.value !== chosen.creatureId;
           activeSessionId.value = chosen.sessionId;
           activeCreatureId.value = chosen.creatureId;
-          applyBridgedNovelState(chosen.state, chosen.sessionId, chosen.creatureId, changed);
+          applyBridgedNovelState(chosen.state, chosen.sessionId, chosen.creatureId, changed, false);
           if (changed || !ownerSocket) {
             connectOwnerSocket(chosen.sessionId, chosen.creatureId);
           }
@@ -1119,6 +1226,10 @@ export const NovelReaderView = {
     function onSessionSelectChange(event) {
       const nextId = String(event?.target?.value || "");
       if (!nextId) return;
+      discoverSeq += 1;
+      stateFetchSeq += 1;
+      stateMutationSeq += 1;
+      confirmedStateSeq += 1;
       bridgedScopeSessionId = "";
       bridgedScopeCreatureId = "";
       bridgedState.value = null;
@@ -1130,7 +1241,7 @@ export const NovelReaderView = {
         "";
       activeCreatureId.value = nextCid;
       if (hit) {
-        applyBridgedNovelState(hit.state, nextId, nextCid, true);
+        applyBridgedNovelState(hit.state, nextId, nextCid, true, true);
       }
       inspectedWorldbook.value = null;
       worldbookError.value = "";
@@ -1149,29 +1260,35 @@ export const NovelReaderView = {
 
     async function callNovelOwner(action, args) {
       const isSpanApply = action === "apply_span_edit";
-      const isPresetMutation =
-        action === "bind_session_preset" ||
-        action === "toggle_preset_block" ||
-        action === "reset_preset_blocks";
       const snap = {
         epoch: readerVariantEpoch,
         scopeKey: currentReaderScopeKey(),
       };
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       if (isDirectNovelOwner.value) {
+        const directSid = currentScopeSessionId.value;
+        const directCid =
+          directAuthoritativeState.value?.rootCreatureId || activeCreatureId.value || "";
         const res = await owner.call(action, args);
+        const curSid = currentScopeSessionId.value;
+        const curCid =
+          directAuthoritativeState.value?.rootCreatureId || activeCreatureId.value || "";
+        const sameDirectScope =
+          !unmounted &&
+          isDirectNovelOwner.value &&
+          curSid === directSid &&
+          (!directCid || !curCid || curCid === directCid);
         if (
+          sameDirectScope &&
           res &&
           typeof res === "object" &&
           res.mode === "novel" &&
           (!isSpanApply || canApplySpanStateReply(res, args, snap))
         ) {
-          if (isPresetMutation) {
-            if (shouldApplyPresetStateReply(owner.state.value, res)) {
-              owner.state.value = res;
-            }
-          } else {
-            owner.state.value = preserveFresherPresetSlice(owner.state.value, res);
-          }
+          const isCurrentGen =
+            mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
+          commitDirectNovelState(res, isCurrentGen);
         }
         return res;
       }
@@ -1204,12 +1321,10 @@ export const NovelReaderView = {
         resolveCanonicalRootCreatureId(sid) === cid &&
         (!isSpanApply || canApplySpanStateReply(result, args, snap))
       ) {
-        if (isPresetMutation) {
-          applyBridgedNovelState(result, sid, cid, false);
-        } else {
-          const safeResult = preserveFresherPresetSlice(bridgedState.value, result);
-          applyBridgedNovelState(safeResult, sid, cid, false);
-        }
+        const isCurrentGen =
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
+        stateFetchSeq += 1;
+        applyBridgedNovelState(result, sid, cid, false, isCurrentGen);
       }
       return result;
     }
@@ -1227,7 +1342,21 @@ export const NovelReaderView = {
 
     async function refreshDirectorSession() {
       if (isDirectNovelOwner.value) {
-        return await owner.refresh();
+        const seq = ++stateFetchSeq;
+        const confirmedSnap = confirmedStateSeq;
+        const res = await owner.refresh();
+        if (
+          unmounted ||
+          !isDirectNovelOwner.value ||
+          seq !== stateFetchSeq ||
+          confirmedSnap !== confirmedStateSeq
+        ) {
+          return null;
+        }
+        if (res && typeof res === "object" && res.mode === "novel") {
+          commitDirectNovelState(res, true);
+        }
+        return directAuthoritativeState.value;
       }
       if (activeSessionId.value) {
         await refreshBridgedState();
@@ -1241,6 +1370,12 @@ export const NovelReaderView = {
       () => [props.initialSessionId, props.initialCreatureId],
       ([nextSid, nextCid], [prevSid]) => {
         const sidChanged = Boolean(nextSid && nextSid !== prevSid);
+        if (sidChanged) {
+          discoverSeq += 1;
+          stateFetchSeq += 1;
+          stateMutationSeq += 1;
+          confirmedStateSeq += 1;
+        }
         if (nextSid) {
           activeSessionId.value = nextSid;
         }
@@ -2010,6 +2145,8 @@ export const NovelReaderView = {
               :key="'reader-preset:' + activeSessionId"
               :preset="novelState?.preset || null"
               :preset-revision="sessionPresetRevision"
+              :isolation="novelState?.isolation || null"
+              :provider-capabilities="novelState?.providerCapabilities || null"
               :call-action="callDirectorPresetAction"
               :refresh-session="refreshDirectorSession"
               :disabled="false"

@@ -1,4 +1,4 @@
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   ActionButton,
   notify,
@@ -18,6 +18,7 @@ import {
   normalizeActorMemory,
   normalizeSheet,
   normalizeStateFields,
+  preserveFresherPresetSlice,
   projectNovelView,
   resolveSessionPresetRevision,
   shouldApplyPresetStateReply,
@@ -331,12 +332,70 @@ export const RoleplayMiniPanel = {
 
     let unmounted = false;
     let focusEpoch = 0;
+    let stateFetchSeq = 0;
+    let stateMutationSeq = 0;
+    let confirmedStateSeq = 0;
+    let reconcilingOwnerState = false;
 
     const focusScopeKey = computed(() =>
-      JSON.stringify([session.value?.id || "", creature.value?.name || ""]),
+      JSON.stringify([session.value?.id || "", creature.value?.id || creature.value?.name || ""]),
     );
-    const state = computed(() => owner.state.value || {});
+    const authoritativeState = shallowRef(owner.state.value || null);
+    const state = computed(() => authoritativeState.value || {});
     const sessionPresetRevision = computed(() => resolveSessionPresetRevision(state.value));
+
+    function commitOwnerState(candidate, allowInactiveReset) {
+      if (!candidate || typeof candidate !== "object") return false;
+      if (
+        !shouldApplyPresetStateReply(
+          authoritativeState.value,
+          candidate,
+          allowInactiveReset === true,
+        )
+      ) {
+        return false;
+      }
+      const merged = preserveFresherPresetSlice(
+        authoritativeState.value,
+        candidate,
+        allowInactiveReset === true,
+      );
+      confirmedStateSeq += 1;
+      stateFetchSeq += 1;
+      authoritativeState.value = merged;
+      if (owner.state.value !== merged) {
+        reconcilingOwnerState = true;
+        try {
+          owner.state.value = merged;
+        } finally {
+          reconcilingOwnerState = false;
+        }
+      }
+      return true;
+    }
+
+    if (typeof owner.on === "function") {
+      owner.on("state", (liveState) => {
+        if (!unmounted) {
+          commitOwnerState(liveState, true);
+        }
+      });
+    }
+
+    watch(
+      () => owner.state.value,
+      (nextVal) => {
+        if (reconcilingOwnerState) return;
+        if (!nextVal || typeof nextVal !== "object") {
+          authoritativeState.value = null;
+          confirmedStateSeq += 1;
+          stateFetchSeq += 1;
+          return;
+        }
+        commitOwnerState(nextVal, false);
+      },
+      { flush: "sync" },
+    );
     const mode = computed(() => {
       if (
         state.value.mode === "tavern" ||
@@ -586,7 +645,16 @@ export const RoleplayMiniPanel = {
       focusScopeKey,
       () => {
         focusEpoch += 1;
-        owner.state.value = null;
+        stateFetchSeq += 1;
+        stateMutationSeq += 1;
+        confirmedStateSeq += 1;
+        authoritativeState.value = null;
+        reconcilingOwnerState = true;
+        try {
+          owner.state.value = null;
+        } finally {
+          reconcilingOwnerState = false;
+        }
         summaryExpanded.value = false;
         presetDrawerOpen.value = false;
         showPrivateSheet.value = false;
@@ -634,7 +702,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         scriptSuccessNotice.value = t("cardScriptsButtonInvokedToast", { button: buttonName });
       } catch (err) {
@@ -701,7 +769,7 @@ export const RoleplayMiniPanel = {
         ) {
           return;
         }
-        await owner.refresh();
+        await refreshSessionState();
         if (
           unmounted ||
           epochSnap !== focusEpoch ||
@@ -750,7 +818,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         notify(t("sheetPortraitUploadedToast"), "success");
       } catch (err) {
@@ -787,7 +855,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         notify(t("sheetSavedToLibraryToast"), "success");
       } catch (err) {
@@ -831,7 +899,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
       } catch (err) {
         if (
@@ -959,9 +1027,9 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (res && res.state && typeof res.state === "object") {
-          owner.state.value = res.state;
+          commitOwnerState(res.state, false);
         } else if (res && typeof res === "object" && typeof res.mode === "string") {
-          owner.state.value = res;
+          commitOwnerState(res, false);
         }
       } catch (err) {
         if (
@@ -986,6 +1054,8 @@ export const RoleplayMiniPanel = {
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const scopeSnap = tavernScopeKey.value;
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.call(action, args);
       if (
         unmounted ||
@@ -1001,8 +1071,13 @@ export const RoleplayMiniPanel = {
           : res && typeof res === "object" && typeof res.mode === "string"
             ? res
             : null;
-      if (candidate && shouldApplyPresetStateReply(owner.state.value, candidate)) {
-        owner.state.value = candidate;
+      if (
+        candidate &&
+        (candidate.active === false || Boolean(state.value.active))
+      ) {
+        const isCurrentGen =
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
+        commitOwnerState(candidate, isCurrentGen);
       }
       return res;
     }
@@ -1011,9 +1086,20 @@ export const RoleplayMiniPanel = {
       if (unmounted) return null;
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
+      const seq = ++stateFetchSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.refresh();
-      if (unmounted || epochSnap !== focusEpoch || focusScopeKey.value !== focusSnap) {
+      if (
+        unmounted ||
+        epochSnap !== focusEpoch ||
+        focusScopeKey.value !== focusSnap ||
+        seq !== stateFetchSeq ||
+        confirmedSnap !== confirmedStateSeq
+      ) {
         return null;
+      }
+      if (res && typeof res === "object") {
+        commitOwnerState(res, true);
       }
       return res;
     }
@@ -1196,6 +1282,8 @@ export const RoleplayMiniPanel = {
           :key="'mini-preset:' + tavernScopeKey"
           :preset="state.preset || null"
           :preset-revision="sessionPresetRevision"
+          :isolation="state.isolation || null"
+          :provider-capabilities="state.providerCapabilities || null"
           :call-action="callPresetAction"
           :refresh-session="refreshSessionState"
           :disabled="false"
@@ -1210,7 +1298,7 @@ export const RoleplayMiniPanel = {
         data-testid="kt-rp-mini-error"
       >
         <span>{{ t('loadFailed') }} <small v-if="owner.error.value">{{ owner.error.value }}</small></span>
-        <ActionButton size="sm" @click="owner.refresh()">{{ t('retry') }}</ActionButton>
+        <ActionButton size="sm" @click="refreshSessionState()">{{ t('retry') }}</ActionButton>
       </div>
 
       <p

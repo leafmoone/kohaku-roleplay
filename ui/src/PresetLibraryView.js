@@ -11,10 +11,14 @@ import {
   DEFAULT_MAX_PRESET_BYTES,
   base64ToUint8Array,
   formatPresetIssueLabel,
+  formatSamplingEntries,
   groupPresetBlocksBySlot,
   normalizePresetBlocks,
   normalizePresetDiagnostics,
   normalizePresetGroups,
+  normalizePresetRegexRules,
+  normalizePresetSampling,
+  normalizePresetSummary,
   readFileAsBase64,
   sanitizeDownloadFilename,
   stripPresetExtension,
@@ -65,7 +69,9 @@ export const PresetLibraryView = {
       () => Math.round((maxPresetBytes.value / (1024 * 1024)) * 10) / 10,
     );
     const presets = computed(() =>
-      Array.isArray(state.value.presets) ? state.value.presets : [],
+      Array.isArray(state.value.presets)
+        ? state.value.presets.map(normalizePresetSummary).filter(Boolean)
+        : [],
     );
     const defaultPresetId = computed(() =>
       typeof state.value.defaultPresetId === "string" ? state.value.defaultPresetId : "",
@@ -102,19 +108,22 @@ export const PresetLibraryView = {
     const tailGroups = computed(() =>
       groupPresetBlocksBySlot(activeGroups.value, activeBlocks.value, "tail"),
     );
+    const depthGroups = computed(() =>
+      groupPresetBlocksBySlot(activeGroups.value, activeBlocks.value, "at_depth"),
+    );
     const headGroups = computed(() =>
       groupPresetBlocksBySlot(activeGroups.value, activeBlocks.value, "head"),
     );
+    const activeSamplingEntries = computed(() =>
+      formatSamplingEntries(activePreset.value?.sampling),
+    );
+    const activeRegexRules = computed(() =>
+      normalizePresetRegexRules(activePreset.value?.regexRules),
+    );
+    const activePrefill = computed(() =>
+      typeof activePreset.value?.prefill === "string" ? activePreset.value.prefill : "",
+    );
     const slotSections = computed(() => [
-      {
-        key: "tail",
-        titleKey: "presetTailSectionTitle",
-        badgeKey: "presetTailNoCacheImpactBadge",
-        badgeClass: "is-ok",
-        emptyKey: "presetNoTailBlocks",
-        testId: "kt-rp-preset-detail-tail",
-        groups: tailGroups.value,
-      },
       {
         key: "head",
         titleKey: "presetHeadSectionTitle",
@@ -123,6 +132,24 @@ export const PresetLibraryView = {
         emptyKey: "presetNoHeadBlocks",
         testId: "kt-rp-preset-detail-head",
         groups: headGroups.value,
+      },
+      {
+        key: "at_depth",
+        titleKey: "presetDepthSectionTitle",
+        badgeKey: "presetDepthBadge",
+        badgeClass: "is-info",
+        emptyKey: "presetNoDepthBlocks",
+        testId: "kt-rp-preset-detail-depth",
+        groups: depthGroups.value,
+      },
+      {
+        key: "tail",
+        titleKey: "presetTailSectionTitle",
+        badgeKey: "presetTailNoCacheImpactBadge",
+        badgeClass: "is-ok",
+        emptyKey: "presetNoTailBlocks",
+        testId: "kt-rp-preset-detail-tail",
+        groups: tailGroups.value,
       },
     ]);
     const diagnosticIssueEntries = computed(() => {
@@ -168,6 +195,9 @@ export const PresetLibraryView = {
             detail.value = result
               ? {
                   ...result,
+                  sampling: normalizePresetSampling(result.sampling),
+                  regexRules: normalizePresetRegexRules(result.regexRules),
+                  prefill: typeof result.prefill === "string" ? result.prefill : "",
                   diagnostics: normalizePresetDiagnostics(result.diagnostics),
                   groups: normalizePresetGroups(result.groups),
                   blocks: normalizePresetBlocks(result.blocks),
@@ -274,6 +304,9 @@ export const PresetLibraryView = {
           data: base64,
           name: serverName,
           description: typeof result?.description === "string" ? result.description.trim() : "",
+          sampling: normalizePresetSampling(result?.sampling),
+          regexRules: normalizePresetRegexRules(result?.regexRules),
+          prefill: typeof result?.prefill === "string" ? result.prefill : "",
           diagnostics: normalizePresetDiagnostics(result?.diagnostics),
           groups: normalizePresetGroups(result?.groups),
           blocks: normalizePresetBlocks(result?.blocks),
@@ -509,6 +542,22 @@ export const PresetLibraryView = {
       return format || "";
     }
 
+    function formatRegexDepthRange(rule) {
+      if (!rule) return "";
+      const hasMin = Number.isInteger(rule.minDepth);
+      const hasMax = Number.isInteger(rule.maxDepth);
+      if (hasMin && hasMax) return t("presetRegexDepthRange", { min: rule.minDepth, max: rule.maxDepth });
+      if (hasMin) return t("presetRegexDepthMin", { min: rule.minDepth });
+      if (hasMax) return t("presetRegexDepthMax", { max: rule.maxDepth });
+      return "";
+    }
+
+    function truncateRegexPattern(pattern) {
+      const raw = typeof pattern === "string" ? pattern : "";
+      if (raw.length <= 140) return raw;
+      return `${raw.slice(0, 137)}...`;
+    }
+
     return {
       owner,
       t,
@@ -529,6 +578,9 @@ export const PresetLibraryView = {
       isPreviewMode,
       activePreset,
       activeDiagnostics,
+      activeSamplingEntries,
+      activeRegexRules,
+      activePrefill,
       slotSections,
       diagnosticIssueEntries,
       maxPresetMiB,
@@ -552,6 +604,8 @@ export const PresetLibraryView = {
       refreshLibrary,
       issueLabel,
       formatBadgeLabel,
+      formatRegexDepthRange,
+      truncateRegexPattern,
     };
   },
   template: `
@@ -742,7 +796,34 @@ export const PresetLibraryView = {
                       {{ t('presetRecommendedBadge') }}
                     </span>
                     <span class="ktrp-chip">
-                      {{ t('presetCountsShort', { tail: preset.tailBlocks ?? 0, head: preset.headBlocks ?? 0 }) }}
+                      {{
+                        t('presetCountsThreeSlots', {
+                          head: preset.headBlocks,
+                          depth: preset.depthBlocks,
+                          tail: preset.tailBlocks,
+                        })
+                      }}
+                    </span>
+                    <span
+                      v-if="preset.hasSampling"
+                      class="ktrp-chip ktrp-chip--info"
+                      :data-testid="'kt-rp-preset-item-sampling-' + preset.id"
+                    >
+                      {{ t('presetHasSamplingBadge') }}
+                    </span>
+                    <span
+                      v-if="preset.regexRuleCount > 0"
+                      class="ktrp-chip ktrp-chip--info"
+                      :data-testid="'kt-rp-preset-item-regex-' + preset.id"
+                    >
+                      {{ t('presetRegexCountBadge', { count: preset.regexRuleCount }) }}
+                    </span>
+                    <span
+                      v-if="preset.hasPrefill"
+                      class="ktrp-chip ktrp-chip--info"
+                      :data-testid="'kt-rp-preset-item-prefill-' + preset.id"
+                    >
+                      {{ t('presetHasPrefillBadge') }}
                     </span>
                     <span
                       v-if="preset.flaggedBlocks > 0"
@@ -954,6 +1035,36 @@ export const PresetLibraryView = {
                     </span>
                   </div>
 
+                  <div
+                    v-if="activeDiagnostics.parsedSamplingFields.length"
+                    class="ktrp-chip-row"
+                    data-testid="kt-rp-preset-diag-parsed-sampling"
+                    data-test="preset-diag-parsed-sampling"
+                  >
+                    <span class="ktrp-muted">{{ t('presetDiagParsedSamplingLabel') }}</span>
+                    <span
+                      v-for="field in activeDiagnostics.parsedSamplingFields"
+                      :key="field"
+                      class="ktrp-chip ktrp-mono-chip"
+                    >
+                      {{ field }}
+                    </span>
+                  </div>
+
+                  <span
+                    v-if="activeDiagnostics.importedRegexRules > 0 || activeDiagnostics.skippedRegexRules > 0"
+                    class="ktrp-muted"
+                    data-testid="kt-rp-preset-diag-regex-summary"
+                    data-test="preset-diag-regex-summary"
+                  >
+                    {{
+                      t('presetDiagRegexSummary', {
+                        imported: activeDiagnostics.importedRegexRules,
+                        skipped: activeDiagnostics.skippedRegexRules,
+                      })
+                    }}
+                  </span>
+
                   <p
                     v-if="activeDiagnostics.ignoredSamplingParams"
                     class="ktrp-muted"
@@ -971,7 +1082,99 @@ export const PresetLibraryView = {
                 </div>
               </div>
 
-              <!-- Live Directives (tail) & Static Base (head) Sections -->
+              <!-- Parsed Sampling Parameters -->
+              <div
+                v-if="activeSamplingEntries.length"
+                class="ktrp-card-box"
+                data-testid="kt-rp-preset-detail-sampling"
+                data-test="preset-detail-sampling"
+              >
+                <div class="ktrp-row-between">
+                  <h4>{{ t('presetSamplingSectionTitle') }}</h4>
+                  <span class="ktrp-chip ktrp-chip--info">{{ t('presetHasSamplingBadge') }}</span>
+                </div>
+                <div class="ktrp-chip-row">
+                  <span
+                    v-for="entry in activeSamplingEntries"
+                    :key="entry.key"
+                    class="ktrp-chip ktrp-mono-chip"
+                    :data-testid="'kt-rp-preset-sampling-pill-' + entry.key"
+                  >
+                    {{ entry.text }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- Parsed promptOnly Regex Rules -->
+              <div
+                v-if="activeRegexRules.length"
+                class="ktrp-card-box"
+                data-testid="kt-rp-preset-detail-regex"
+                data-test="preset-detail-regex"
+              >
+                <div class="ktrp-row-between">
+                  <h4>{{ t('presetRegexSectionTitle') }}</h4>
+                  <span class="ktrp-chip ktrp-chip--info">
+                    {{ t('presetRegexCountBadge', { count: activeRegexRules.length }) }}
+                  </span>
+                </div>
+                <div class="ktrp-preset-regex-list">
+                  <div
+                    v-for="rule in activeRegexRules"
+                    :key="rule.id"
+                    class="ktrp-preset-regex-row"
+                    :data-testid="'kt-rp-preset-regex-rule-' + rule.id"
+                  >
+                    <div class="ktrp-row-between">
+                      <div class="ktrp-inline-actions">
+                        <strong class="ktrp-preset-block-name">{{ rule.name }}</strong>
+                        <span
+                          v-if="!rule.enabled"
+                          class="ktrp-chip"
+                        >
+                          {{ t('presetBlockDisabledBadge') }}
+                        </span>
+                      </div>
+                      <div class="ktrp-chip-row">
+                        <span
+                          v-for="place in rule.placement"
+                          :key="place"
+                          class="ktrp-chip ktrp-role-badge"
+                          :class="'is-' + place"
+                        >
+                          {{ place }}
+                        </span>
+                        <span
+                          v-if="formatRegexDepthRange(rule)"
+                          class="ktrp-chip ktrp-mono-chip"
+                        >
+                          {{ formatRegexDepthRange(rule) }}
+                        </span>
+                      </div>
+                    </div>
+                    <code
+                      class="ktrp-preset-regex-pattern"
+                      :title="rule.pattern"
+                    >{{ truncateRegexPattern(rule.pattern) }}</code>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Assistant Prefill Snippet -->
+              <div
+                v-if="activePrefill.trim().length"
+                class="ktrp-card-box"
+                data-testid="kt-rp-preset-detail-prefill"
+                data-test="preset-detail-prefill"
+              >
+                <div class="ktrp-row-between">
+                  <h4>{{ t('presetPrefillSectionTitle') }}</h4>
+                  <span class="ktrp-chip ktrp-role-badge is-assistant">assistant</span>
+                </div>
+                <pre class="ktrp-pre ktrp-preset-block-preview">{{ activePrefill }}</pre>
+              </div>
+
+              <!-- Static Head, @Depth Injections, and Dynamic Tail Sections -->
               <div
                 v-for="sec in slotSections"
                 :key="sec.key"
@@ -1021,8 +1224,21 @@ export const PresetLibraryView = {
                             >
                               {{ blk.enabled ? t('presetBlockEnabledBadge') : t('presetBlockDisabledBadge') }}
                             </span>
-                            <span v-if="blk.sourceRole" class="ktrp-chip">
-                              {{ t('presetBlockSourceRole', { role: blk.sourceRole }) }}
+                            <span
+                              v-if="blk.slot === 'at_depth'"
+                              class="ktrp-chip ktrp-depth-pill"
+                              data-test="preset-block-depth"
+                            >
+                              @Depth {{ blk.depth }}
+                            </span>
+                            <span
+                              v-if="blk.sourceRole"
+                              class="ktrp-chip ktrp-role-badge"
+                              :class="'is-' + blk.sourceRole"
+                              :title="t('presetBlockSourceRole', { role: blk.sourceRole })"
+                              data-test="preset-block-role"
+                            >
+                              {{ blk.sourceRole }}
                             </span>
                             <span
                               v-for="code in blk.issues"

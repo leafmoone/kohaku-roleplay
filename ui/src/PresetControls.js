@@ -2,8 +2,13 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { ActionButton, openTab } from "@kohakuterrarium/ui-sdk";
 
 import {
+  formatIsolationBadgeLabel,
   formatPresetIssueLabel,
+  formatSamplingEntries,
   groupPresetBlocksBySlot,
+  normalizeIsolationState,
+  normalizePresetRuntimeOptions,
+  normalizeProviderCapabilities,
   normalizeSessionPreset,
 } from "./helpers.js";
 import { useRoleplayText } from "./strings.js";
@@ -80,6 +85,21 @@ const PresetGroupList = {
             <span class="ktrp-preset-btn-dot" aria-hidden="true" />
             <span>{{ blk.name }}</span>
             <span
+              v-if="blk.slot === 'at_depth'"
+              class="ktrp-chip ktrp-depth-pill ktrp-preset-flag-badge"
+              data-test="preset-block-depth"
+            >
+              @Depth {{ blk.depth }}
+            </span>
+            <span
+              v-if="blk.sourceRole"
+              class="ktrp-chip ktrp-role-badge ktrp-preset-flag-badge"
+              :class="'is-' + blk.sourceRole"
+              data-test="preset-block-role"
+            >
+              {{ blk.sourceRole }}
+            </span>
+            <span
               v-if="blk.issues && blk.issues.length"
               class="ktrp-chip ktrp-chip--warn ktrp-preset-flag-badge"
             >
@@ -113,6 +133,8 @@ export const PresetControls = {
   props: {
     preset: { type: Object, default: null },
     presetRevision: { type: Number, default: null },
+    isolation: { type: Object, default: null },
+    providerCapabilities: { type: Object, default: null },
     callAction: { type: Function, required: true },
     refreshSession: { type: Function, default: null },
     disabled: { type: Boolean, default: false },
@@ -122,6 +144,8 @@ export const PresetControls = {
     const t = useRoleplayText();
 
     const expanded = ref(Boolean(props.compact));
+    const activeSlot = ref("tail");
+    const showIsolationPlugins = ref(false);
     const libraryPresets = ref([]);
     const libraryLoaded = ref(false);
     const listLoading = ref(false);
@@ -136,6 +160,10 @@ export const PresetControls = {
       listSeq += 1;
     });
 
+    const normalizedIsolation = computed(() => normalizeIsolationState(props.isolation));
+    const normalizedProviderCaps = computed(() =>
+      normalizeProviderCapabilities(props.providerCapabilities),
+    );
     const normalizedPreset = computed(() => normalizeSessionPreset(props.preset));
     const effectiveRevision = computed(() => {
       if (Number.isInteger(props.presetRevision) && props.presetRevision >= 0) {
@@ -175,6 +203,14 @@ export const PresetControls = {
         "tail",
       );
     });
+    const depthGroups = computed(() => {
+      if (!normalizedPreset.value) return [];
+      return groupPresetBlocksBySlot(
+        normalizedPreset.value.groups,
+        normalizedPreset.value.blocks,
+        "at_depth",
+      );
+    });
     const headGroups = computed(() => {
       if (!normalizedPreset.value) return [];
       return groupPresetBlocksBySlot(
@@ -187,6 +223,123 @@ export const PresetControls = {
       if (!normalizedPreset.value) return 0;
       return normalizedPreset.value.blocks.filter((blk) => blk.slot === "head").length;
     });
+    const depthTotalCount = computed(() => {
+      if (!normalizedPreset.value) return 0;
+      return normalizedPreset.value.blocks.filter((blk) => blk.slot === "at_depth").length;
+    });
+    const tailTotalCount = computed(() => {
+      if (!normalizedPreset.value) return 0;
+      return normalizedPreset.value.blocks.filter((blk) => blk.slot === "tail").length;
+    });
+
+    const samplingEntries = computed(() =>
+      formatSamplingEntries(normalizedPreset.value?.sampling),
+    );
+    const runtimeOptions = computed(() =>
+      normalizedPreset.value
+        ? normalizedPreset.value.runtimeOptions
+        : normalizePresetRuntimeOptions(null),
+    );
+    const hasTrailingAssistantBlock = computed(() => {
+      if (!normalizedPreset.value) return false;
+      const tailBlocks = normalizedPreset.value.blocks.filter((blk) => blk.slot === "tail");
+      const lastTail = tailBlocks.length ? tailBlocks[tailBlocks.length - 1] : null;
+      return Boolean(lastTail && lastTail.sourceRole === "assistant");
+    });
+    const hasPrefillContent = computed(() => {
+      if (!normalizedPreset.value) return false;
+      return (
+        normalizedPreset.value.prefill.trim().length > 0 ||
+        hasTrailingAssistantBlock.value
+      );
+    });
+    const regexRuleCount = computed(() => normalizedPreset.value?.regexRules.length || 0);
+    const providerAllowsSampling = computed(
+      () => !normalizedProviderCaps.value || normalizedProviderCaps.value.samplingParams,
+    );
+    const providerAllowsPrefill = computed(
+      () => !normalizedProviderCaps.value || normalizedProviderCaps.value.assistantPrefill,
+    );
+    const canToggleSampling = computed(
+      () =>
+        runtimeOptions.value.applySampling ||
+        (samplingEntries.value.length > 0 && providerAllowsSampling.value),
+    );
+    const canToggleRegex = computed(
+      () => runtimeOptions.value.applyPromptRegex || regexRuleCount.value > 0,
+    );
+    const canTogglePrefill = computed(
+      () =>
+        runtimeOptions.value.allowPrefill ||
+        (hasPrefillContent.value && providerAllowsPrefill.value),
+    );
+    const isBuiltInPreset = computed(() => {
+      const pid = normalizedPreset.value?.presetId || "";
+      if (!pid) return false;
+      if (pid === "__builtin_immersive__" || pid === "__builtin_roleplay_free__") {
+        return true;
+      }
+      const match = libraryPresets.value.find((item) => item && item.id === pid);
+      return Boolean(match && match.builtIn);
+    });
+    const hasSystemBlocks = computed(() =>
+      Boolean(
+        normalizedPreset.value?.blocks.some((blk) => blk.sourceRole === "system"),
+      ),
+    );
+    const isPureTavernZeroTool = computed(() => {
+      const iso = normalizedIsolation.value;
+      return Boolean(iso && iso.isolated && iso.mode === "tavern" && iso.hostToolsCount === 0);
+    });
+    const canToggleSystemRole = computed(
+      () =>
+        runtimeOptions.value.allowSystemRole ||
+        (!isBuiltInPreset.value && isPureTavernZeroTool.value && hasSystemBlocks.value),
+    );
+    const providerTierLabel = computed(() => {
+      const tier = normalizedProviderCaps.value?.tier || "";
+      if (tier === "full") return t("presetTierFull");
+      if (tier === "anthropic") return t("presetTierAnthropic");
+      if (tier === "antigravity") return t("presetTierAntigravity");
+      if (tier === "codex") return t("presetTierCodex");
+      return tier;
+    });
+    const capabilityChips = computed(() => {
+      const caps = normalizedProviderCaps.value;
+      if (!caps) return [];
+      return [
+        { key: "multiSystem", label: t("presetCapMultiSystem"), supported: caps.multiSystem },
+        { key: "depthInjection", label: t("presetCapDepth"), supported: caps.depthInjection },
+        { key: "samplingParams", label: t("presetCapSampling"), supported: caps.samplingParams },
+        { key: "assistantPrefill", label: t("presetCapPrefill"), supported: caps.assistantPrefill },
+      ];
+    });
+    const isolationTooltip = computed(() => {
+      const iso = normalizedIsolation.value;
+      if (!iso) return "";
+      if (!iso.disabledPlugins.length) {
+        return t("presetIsolationNoDisabledHint");
+      }
+      return t("presetIsolationDisabledHint", {
+        count: iso.disabledPlugins.length,
+        plugins: iso.disabledPlugins.join(", "),
+      });
+    });
+
+    watch(
+      () => normalizedPreset.value?.presetId || "",
+      (nextId, prevId) => {
+        if (nextId === prevId) return;
+        if (tailTotalCount.value > 0) {
+          activeSlot.value = "tail";
+        } else if (depthTotalCount.value > 0) {
+          activeSlot.value = "at_depth";
+        } else {
+          activeSlot.value = "head";
+        }
+      },
+      { immediate: true },
+    );
 
     async function loadLibraryPresets(preserveError) {
       if (unmounted || typeof props.callAction !== "function") return;
@@ -348,13 +501,46 @@ export const PresetControls = {
       }
     }
 
+    async function toggleRuntimeOption(optionKey) {
+      if (unmounted || props.disabled || mutating.value || !normalizedPreset.value) {
+        return;
+      }
+      const cur = runtimeOptions.value;
+      const nextPayload = {
+        expectedRevision: effectiveRevision.value,
+        [optionKey]: !cur[optionKey],
+      };
+      mutating.value = true;
+      actionError.value = "";
+      try {
+        await props.callAction("update_preset_options", nextPayload);
+      } catch (err) {
+        if (!unmounted) {
+          actionError.value = err?.message || String(err);
+          await syncAfterMutationError();
+        }
+      } finally {
+        if (!unmounted) {
+          mutating.value = false;
+        }
+      }
+    }
+
+    function setActiveSlot(slotKey) {
+      activeSlot.value = slotKey;
+    }
+
     return {
       t,
       expanded,
+      activeSlot,
+      showIsolationPlugins,
       libraryPresets,
       listLoading,
       mutating,
       actionError,
+      normalizedIsolation,
+      normalizedProviderCaps,
       normalizedPreset,
       effectiveRevision,
       selectedPresetIdValue,
@@ -362,8 +548,30 @@ export const PresetControls = {
       importedPresets,
       missingActivePresetOption,
       tailGroups,
+      depthGroups,
       headGroups,
       headTotalCount,
+      depthTotalCount,
+      tailTotalCount,
+      samplingEntries,
+      runtimeOptions,
+      hasPrefillContent,
+      regexRuleCount,
+      providerAllowsSampling,
+      providerAllowsPrefill,
+      canToggleSampling,
+      canToggleRegex,
+      canTogglePrefill,
+      isBuiltInPreset,
+      hasSystemBlocks,
+      isPureTavernZeroTool,
+      canToggleSystemRole,
+      providerTierLabel,
+      capabilityChips,
+      isolationTooltip,
+      isolationBadgeLabel: computed(() =>
+        formatIsolationBadgeLabel(t, normalizedIsolation.value),
+      ),
       loadLibraryPresets,
       refreshAll,
       toggleExpanded,
@@ -371,6 +579,8 @@ export const PresetControls = {
       onSelectPresetChange,
       toggleBlock,
       resetPresetBlocks,
+      toggleRuntimeOption,
+      setActiveSlot,
     };
   },
   template: `
@@ -398,6 +608,7 @@ export const PresetControls = {
             {{
               t('presetActiveCountsShort', {
                 tail: normalizedPreset.activeTailCount,
+                depth: normalizedPreset.activeDepthCount,
                 head: normalizedPreset.activeHeadCount,
               })
             }}
@@ -427,6 +638,79 @@ export const PresetControls = {
             {{ expanded ? t('collapseFieldBtn') : t('expandFieldBtn') }}
           </ActionButton>
         </div>
+      </div>
+
+      <div
+        v-if="normalizedIsolation || normalizedProviderCaps"
+        class="ktrp-rp-status-bar"
+        data-testid="kt-rp-preset-status-bar"
+        data-test="preset-status-bar"
+      >
+        <div class="ktrp-chip-row">
+          <span
+            v-if="normalizedIsolation"
+            class="ktrp-chip ktrp-kv-pill"
+            :class="
+              normalizedIsolation.isolated && normalizedIsolation.hostToolsCount === 0
+                ? 'is-ok'
+                : 'is-warn'
+            "
+            :title="isolationTooltip"
+            data-testid="kt-rp-preset-isolation-badge"
+            data-test="preset-isolation-badge"
+          >
+            {{ isolationBadgeLabel }}
+          </span>
+          <button
+            v-if="normalizedIsolation && normalizedIsolation.disabledPlugins.length"
+            type="button"
+            class="ktrp-chip ktrp-rp-status-btn"
+            :aria-expanded="String(showIsolationPlugins)"
+            :title="isolationTooltip"
+            data-testid="kt-rp-preset-isolation-plugins-btn"
+            data-test="preset-isolation-disabled-count"
+            @click="showIsolationPlugins = !showIsolationPlugins"
+          >
+            {{ t('presetIsolationDisabledCount', { count: normalizedIsolation.disabledPlugins.length }) }}
+          </button>
+          <span
+            v-if="normalizedProviderCaps"
+            class="ktrp-chip ktrp-chip--accent"
+            data-testid="kt-rp-preset-provider-tier"
+            data-test="preset-provider-tier"
+          >
+            {{ providerTierLabel }}
+          </span>
+          <span
+            v-for="cap in capabilityChips"
+            :key="cap.key"
+            class="ktrp-chip ktrp-kv-pill ktrp-rp-cap-chip"
+            :class="cap.supported ? 'is-ok' : 'is-muted'"
+            :data-test="'preset-cap-' + cap.key"
+          >
+            {{ cap.label }}
+          </span>
+        </div>
+
+        <div
+          v-if="showIsolationPlugins && normalizedIsolation && normalizedIsolation.disabledPlugins.length"
+          class="ktrp-rp-status-notes"
+          data-testid="kt-rp-preset-isolation-plugins-list"
+        >
+          <span class="ktrp-muted">{{ t('presetIsolationDisabledPluginsLabel') }}</span>
+          <span class="ktrp-mono-text">{{ normalizedIsolation.disabledPlugins.join(', ') }}</span>
+        </div>
+
+        <ul
+          v-if="normalizedProviderCaps && normalizedProviderCaps.notes.length"
+          class="ktrp-rp-degradation-list"
+          data-testid="kt-rp-preset-provider-notes"
+          data-test="preset-provider-notes"
+        >
+          <li v-for="(note, idx) in normalizedProviderCaps.notes" :key="idx">
+            {{ note }}
+          </li>
+        </ul>
       </div>
 
       <div v-if="expanded" class="ktrp-preset-controls-body" data-testid="kt-rp-preset-body">
@@ -504,8 +788,233 @@ export const PresetControls = {
         </p>
 
         <template v-else>
-          <!-- Live Directives (tail) Section FIRST (open by default when expanded) -->
-          <div class="ktrp-preset-slot-section" data-testid="kt-rp-preset-tail-section">
+          <!-- Runtime Engine Options Bar (CAS RPC update_preset_options) -->
+          <div
+            class="ktrp-preset-runtime-bar"
+            data-testid="kt-rp-preset-runtime-options"
+            data-test="preset-runtime-options"
+          >
+            <div class="ktrp-preset-runtime-row">
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.applySampling)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.applySampling }"
+                :disabled="disabled || mutating || !canToggleSampling"
+                data-testid="kt-rp-preset-opt-sampling"
+                data-test="preset-opt-sampling"
+                @click="toggleRuntimeOption('applySampling')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptApplySampling') }}</span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.applyPromptRegex)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.applyPromptRegex }"
+                :disabled="disabled || mutating || !canToggleRegex"
+                data-testid="kt-rp-preset-opt-regex"
+                data-test="preset-opt-regex"
+                @click="toggleRuntimeOption('applyPromptRegex')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptPromptRegex') }}</span>
+                <span v-if="regexRuleCount > 0" class="ktrp-chip ktrp-preset-flag-badge">
+                  {{ regexRuleCount }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.allowPrefill)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.allowPrefill }"
+                :disabled="disabled || mutating || !canTogglePrefill"
+                data-testid="kt-rp-preset-opt-prefill"
+                data-test="preset-opt-prefill"
+                @click="toggleRuntimeOption('allowPrefill')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptAllowPrefill') }}</span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.allowSystemRole)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.allowSystemRole }"
+                :disabled="disabled || mutating || !canToggleSystemRole"
+                data-testid="kt-rp-preset-opt-system-role"
+                data-test="preset-opt-system-role"
+                @click="toggleRuntimeOption('allowSystemRole')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptAllowSystemRole') }}</span>
+              </button>
+            </div>
+
+            <div
+              v-if="samplingEntries.length"
+              class="ktrp-chip-row"
+              data-testid="kt-rp-preset-runtime-sampling-pills"
+            >
+              <span
+                v-for="entry in samplingEntries"
+                :key="entry.key"
+                class="ktrp-chip ktrp-mono-chip"
+                :class="{ 'ktrp-chip--accent': runtimeOptions.applySampling }"
+              >
+                {{ entry.text }}
+              </span>
+            </div>
+
+            <div class="ktrp-preset-runtime-hints">
+              <p v-if="!samplingEntries.length" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSamplingEmptyHint') }}
+              </p>
+              <p v-else-if="!providerAllowsSampling" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSamplingUnsupportedHint') }}
+              </p>
+              <p v-if="!regexRuleCount" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptRegexEmptyHint') }}
+              </p>
+              <p v-else class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptRegexKvHint') }}
+              </p>
+              <p v-if="!hasPrefillContent" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptPrefillEmptyHint') }}
+              </p>
+              <p v-else-if="!providerAllowsPrefill" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptPrefillUnsupportedHint') }}
+              </p>
+              <p v-if="isBuiltInPreset" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSystemRoleBuiltInHint') }}
+              </p>
+              <p v-else-if="!hasSystemBlocks" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSystemRoleEmptyHint') }}
+              </p>
+              <p v-else-if="!isPureTavernZeroTool" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSystemRoleRequiresTavernHint') }}
+              </p>
+              <p v-else class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSystemRoleResetHint') }}
+              </p>
+            </div>
+          </div>
+
+          <!-- 3-Slot Tabs: Head / @Depth / Tail -->
+          <div
+            class="ktrp-preset-slot-tabs"
+            role="tablist"
+            :aria-label="t('presetControlsTitle')"
+            data-testid="kt-rp-preset-slot-tabs"
+            data-test="preset-slot-tabs"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="String(activeSlot === 'head')"
+              class="ktrp-preset-slot-tab"
+              :class="{ 'is-active': activeSlot === 'head' }"
+              data-testid="kt-rp-preset-slot-tab-head"
+              data-test="preset-slot-tab-head"
+              @click="setActiveSlot('head')"
+            >
+              {{ t('presetTabHead', { active: normalizedPreset.activeHeadCount, total: headTotalCount }) }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="String(activeSlot === 'at_depth')"
+              class="ktrp-preset-slot-tab"
+              :class="{ 'is-active': activeSlot === 'at_depth' }"
+              data-testid="kt-rp-preset-slot-tab-at_depth"
+              data-test="preset-slot-tab-depth"
+              @click="setActiveSlot('at_depth')"
+            >
+              {{ t('presetTabDepth', { active: normalizedPreset.activeDepthCount, total: depthTotalCount }) }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="String(activeSlot === 'tail')"
+              class="ktrp-preset-slot-tab"
+              :class="{ 'is-active': activeSlot === 'tail' }"
+              data-testid="kt-rp-preset-slot-tab-tail"
+              data-test="preset-slot-tab-tail"
+              @click="setActiveSlot('tail')"
+            >
+              {{ t('presetTabTail', { active: normalizedPreset.activeTailCount, total: tailTotalCount }) }}
+            </button>
+          </div>
+
+          <!-- Head Slot Panel -->
+          <div
+            v-if="activeSlot === 'head'"
+            role="tabpanel"
+            class="ktrp-preset-slot-section"
+            data-testid="kt-rp-preset-head-section"
+          >
+            <div class="ktrp-row-between">
+              <span class="ktrp-label">{{ t('presetHeadSectionTitle') }}</span>
+              <span class="ktrp-chip ktrp-kv-pill is-warn">
+                {{ t('presetHeadCacheNoticeBadge') }}
+              </span>
+            </div>
+            <p class="ktrp-muted ktrp-director-hint">
+              {{ t('presetHeadHelperNote') }}
+            </p>
+            <p v-if="!headGroups.length" class="ktrp-muted">
+              {{ t('presetNoHeadBlocks') }}
+            </p>
+            <PresetGroupList
+              v-else
+              :groups="headGroups"
+              :busy="disabled || mutating"
+              :on-toggle="toggleBlock"
+            />
+          </div>
+
+          <!-- @Depth Slot Panel -->
+          <div
+            v-else-if="activeSlot === 'at_depth'"
+            role="tabpanel"
+            class="ktrp-preset-slot-section"
+            data-testid="kt-rp-preset-depth-section"
+          >
+            <div class="ktrp-row-between">
+              <span class="ktrp-label">{{ t('presetDepthSectionTitle') }}</span>
+              <span class="ktrp-chip ktrp-kv-pill is-info">
+                {{ t('presetDepthBadge') }}
+              </span>
+            </div>
+            <p class="ktrp-muted ktrp-director-hint">
+              {{ t('presetDepthHelperNote') }}
+            </p>
+            <p v-if="!depthGroups.length" class="ktrp-muted">
+              {{ t('presetNoDepthBlocks') }}
+            </p>
+            <PresetGroupList
+              v-else
+              :groups="depthGroups"
+              :busy="disabled || mutating"
+              :on-toggle="toggleBlock"
+            />
+          </div>
+
+          <!-- Tail Slot Panel -->
+          <div
+            v-else
+            role="tabpanel"
+            class="ktrp-preset-slot-section"
+            data-testid="kt-rp-preset-tail-section"
+          >
             <div class="ktrp-row-between">
               <span class="ktrp-label">{{ t('presetTailSectionTitle') }}</span>
               <span class="ktrp-chip ktrp-kv-pill is-ok">
@@ -522,40 +1031,6 @@ export const PresetControls = {
               :on-toggle="toggleBlock"
             />
           </div>
-
-          <!-- Static Base (head) Section BELOW (collapsed by default inside details) -->
-          <details
-            v-if="headGroups.length"
-            class="ktrp-preset-head-details"
-            data-testid="kt-rp-preset-head-section"
-          >
-            <summary class="ktrp-preset-head-summary" data-testid="kt-rp-preset-head-toggle">
-              <span class="ktrp-inline-actions">
-                <span class="ktrp-label">{{ t('presetHeadSectionTitle') }}</span>
-                <span class="ktrp-chip ktrp-kv-pill is-warn">
-                  {{ t('presetHeadCacheNoticeBadge') }}
-                </span>
-              </span>
-              <span class="ktrp-muted ktrp-mono-text">
-                {{
-                  t('presetHeadCountBadge', {
-                    active: normalizedPreset.activeHeadCount,
-                    total: headTotalCount,
-                  })
-                }}
-              </span>
-            </summary>
-            <div class="ktrp-preset-head-body">
-              <p class="ktrp-muted ktrp-director-hint">
-                {{ t('presetHeadHelperNote') }}
-              </p>
-              <PresetGroupList
-                :groups="headGroups"
-                :busy="disabled || mutating"
-                :on-toggle="toggleBlock"
-              />
-            </div>
-          </details>
         </template>
       </div>
     </section>

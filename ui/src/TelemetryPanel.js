@@ -1,12 +1,20 @@
 import { computed, ref, watch } from "vue";
 import { ActionButton } from "@kohakuterrarium/ui-sdk";
 
+import {
+  formatIsolationBadgeLabel,
+  formatSamplingEntries,
+  normalizeIsolationState,
+  normalizePresetTelemetry,
+  normalizeProviderCapabilities,
+} from "./helpers.js";
 import { useRoleplayText } from "./strings.js";
 
 const BREAKDOWN_KEYS = Object.freeze([
   { key: "staticHead", colorClass: "is-head", labelKey: "telemetrySegStaticHead" },
   { key: "history", colorClass: "is-history", labelKey: "telemetrySegHistory" },
   { key: "dynamicLore", colorClass: "is-lore", labelKey: "telemetrySegDynamicLore" },
+  { key: "presetDepth", colorClass: "is-preset-depth", labelKey: "telemetrySegPresetDepth" },
   { key: "presetTail", colorClass: "is-preset", labelKey: "telemetrySegPresetTail" },
   { key: "stateAndMvu", colorClass: "is-state", labelKey: "telemetrySegStateMvu" },
   { key: "memoryTables", colorClass: "is-memory", labelKey: "telemetrySegMemoryTables" },
@@ -68,6 +76,8 @@ export const TelemetryPanel = {
     summary: { type: Object, default: null },
     refreshKey: { type: String, default: "" },
     fetchTelemetry: { type: Function, required: true },
+    isolation: { type: Object, default: null },
+    providerCapabilities: { type: Object, default: null },
     disabled: { type: Boolean, default: false },
   },
   setup(props) {
@@ -113,10 +123,79 @@ export const TelemetryPanel = {
     );
 
     const presetSnapshot = computed(() =>
-      detail.value && detail.value.preset && typeof detail.value.preset === "object"
-        ? detail.value.preset
-        : null,
+      normalizePresetTelemetry(detail.value?.preset),
     );
+
+    const isolationSnapshot = computed(() =>
+      normalizeIsolationState(detail.value?.isolation ?? props.isolation),
+    );
+
+    const providerCapsSnapshot = computed(() =>
+      normalizeProviderCapabilities(detail.value?.providerCapabilities ?? props.providerCapabilities),
+    );
+
+    const presetSamplingApplied = computed(() =>
+      formatSamplingEntries(presetSnapshot.value?.samplingApplied),
+    );
+
+    const providerTierDisplay = computed(() => {
+      const rawTier =
+        providerCapsSnapshot.value?.tier ||
+        (typeof presetSnapshot.value?.providerTier === "string"
+          ? presetSnapshot.value.providerTier.trim().toLowerCase()
+          : "");
+      if (rawTier === "full") return t("presetTierFull");
+      if (rawTier === "anthropic") return t("presetTierAnthropic");
+      if (rawTier === "antigravity") return t("presetTierAntigravity");
+      if (rawTier === "codex") return t("presetTierCodex");
+      return rawTier;
+    });
+
+    const degradationNotes = computed(() => {
+      const merged = [];
+      const seen = new Set();
+      const sources = [
+        ...(Array.isArray(detail.value?.degradations) ? detail.value.degradations : []),
+        ...(Array.isArray(presetSnapshot.value?.degradations)
+          ? presetSnapshot.value.degradations
+          : []),
+        ...(providerCapsSnapshot.value?.notes || []),
+      ];
+      for (const item of sources) {
+        const clean = typeof item === "string" ? item.trim() : "";
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          merged.push(clean);
+        }
+      }
+      return merged;
+    });
+
+    const showSystemRoleBadge = computed(() =>
+      Boolean(
+        presetSnapshot.value &&
+          (presetSnapshot.value.systemRoleHonored ||
+            presetSnapshot.value.hasSystemBlocks !== false),
+      ),
+    );
+
+    const showRegexBadge = computed(() =>
+      Boolean(
+        presetSnapshot.value &&
+          (presetSnapshot.value.regexEnabled || presetSnapshot.value.regexMatches > 0),
+      ),
+    );
+
+    const capabilityChips = computed(() => {
+      const caps = providerCapsSnapshot.value;
+      if (!caps) return [];
+      return [
+        { key: "multiSystem", label: t("presetCapMultiSystem"), supported: caps.multiSystem },
+        { key: "depthInjection", label: t("presetCapDepth"), supported: caps.depthInjection },
+        { key: "samplingParams", label: t("presetCapSampling"), supported: caps.samplingParams },
+        { key: "assistantPrefill", label: t("presetCapPrefill"), supported: caps.assistantPrefill },
+      ];
+    });
 
     async function loadTelemetry() {
       if (typeof props.fetchTelemetry !== "function") return;
@@ -200,6 +279,7 @@ export const TelemetryPanel = {
     function layerLabel(raw) {
       const s = String(raw || "").toLowerCase();
       if (s === "head" || s === "static") return t("telemetryLayerHead");
+      if (s === "at_depth" || s === "depth") return t("telemetryLayerDepth");
       if (s === "tail" || s === "dynamic") return t("telemetryLayerTail");
       return raw || "";
     }
@@ -217,6 +297,17 @@ export const TelemetryPanel = {
       loreEntries,
       mvuSnapshot,
       presetSnapshot,
+      isolationSnapshot,
+      providerCapsSnapshot,
+      presetSamplingApplied,
+      providerTierDisplay,
+      degradationNotes,
+      showSystemRoleBadge,
+      showRegexBadge,
+      capabilityChips,
+      isolationBadgeLabel: computed(() =>
+        formatIsolationBadgeLabel(t, isolationSnapshot.value),
+      ),
       loadTelemetry,
       toggleExpanded,
       sourceLabel,
@@ -346,6 +437,67 @@ export const TelemetryPanel = {
               </div>
             </div>
             <div
+              v-if="isolationSnapshot || providerCapsSnapshot || providerTierDisplay || degradationNotes.length"
+              class="ktrp-telemetry-preset-row"
+              data-testid="kt-rp-telemetry-isolation"
+              data-test="telemetry-isolation"
+            >
+              <div class="ktrp-row-between">
+                <span class="ktrp-label">{{ t('telemetryIsolationTitle') }}</span>
+                <div class="ktrp-chip-row">
+                  <span
+                    v-if="isolationSnapshot"
+                    class="ktrp-chip ktrp-kv-pill"
+                    :class="
+                      isolationSnapshot.isolated && isolationSnapshot.hostToolsCount === 0
+                        ? 'is-ok'
+                        : 'is-warn'
+                    "
+                    :title="isolationSnapshot.disabledPlugins.join(', ')"
+                    data-testid="kt-rp-telemetry-isolation-badge"
+                  >
+                    {{ isolationBadgeLabel }}
+                  </span>
+                  <span
+                    v-if="isolationSnapshot && isolationSnapshot.disabledPlugins.length"
+                    class="ktrp-chip"
+                    :title="isolationSnapshot.disabledPlugins.join(', ')"
+                    data-testid="kt-rp-telemetry-isolation-disabled"
+                  >
+                    {{ t('presetIsolationDisabledCount', { count: isolationSnapshot.disabledPlugins.length }) }}
+                  </span>
+                  <span
+                    v-if="providerTierDisplay"
+                    class="ktrp-chip ktrp-chip--accent"
+                    data-testid="kt-rp-telemetry-provider-tier"
+                  >
+                    {{ providerTierDisplay }}
+                  </span>
+                </div>
+              </div>
+              <div v-if="capabilityChips.length" class="ktrp-chip-row">
+                <span
+                  v-for="cap in capabilityChips"
+                  :key="cap.key"
+                  class="ktrp-chip ktrp-kv-pill ktrp-rp-cap-chip"
+                  :class="cap.supported ? 'is-ok' : 'is-muted'"
+                >
+                  {{ cap.label }}
+                </span>
+              </div>
+              <ul
+                v-if="degradationNotes.length"
+                class="ktrp-rp-degradation-list"
+                data-testid="kt-rp-telemetry-degradations"
+                data-test="telemetry-degradations"
+              >
+                <li v-for="(note, idx) in degradationNotes" :key="idx">
+                  {{ note }}
+                </li>
+              </ul>
+            </div>
+
+            <div
               v-if="presetSnapshot"
               class="ktrp-telemetry-preset-row"
               data-testid="kt-rp-telemetry-preset"
@@ -370,6 +522,18 @@ export const TelemetryPanel = {
                       })
                     }}
                   </span>
+                  <span
+                    class="ktrp-chip ktrp-mono-chip"
+                    data-testid="kt-rp-telemetry-preset-depth"
+                    data-test="telemetry-preset-depth"
+                  >
+                    {{
+                      t('telemetryPresetDepthStat', {
+                        tokens: presetSnapshot.depthTokens ?? 0,
+                        count: presetSnapshot.activeDepthCount ?? 0,
+                      })
+                    }}
+                  </span>
                   <span class="ktrp-chip ktrp-mono-chip" data-testid="kt-rp-telemetry-preset-tail">
                     {{
                       t('telemetryPresetTailStat', {
@@ -378,6 +542,54 @@ export const TelemetryPanel = {
                       })
                     }}
                   </span>
+                </span>
+              </div>
+              <div
+                v-if="
+                  showSystemRoleBadge ||
+                  showRegexBadge ||
+                  presetSnapshot.prefillApplied ||
+                  presetSamplingApplied.length
+                "
+                class="ktrp-chip-row"
+              >
+                <span
+                  v-if="showSystemRoleBadge"
+                  class="ktrp-chip ktrp-kv-pill"
+                  :class="presetSnapshot.systemRoleHonored ? 'is-ok' : 'is-muted'"
+                  data-testid="kt-rp-telemetry-preset-system-role"
+                  data-test="telemetry-preset-system-role"
+                >
+                  {{
+                    presetSnapshot.systemRoleHonored
+                      ? t('telemetryPresetSystemRoleHonored')
+                      : t('telemetryPresetSystemRoleDemoted')
+                  }}
+                </span>
+                <span
+                  v-if="showRegexBadge"
+                  class="ktrp-chip ktrp-chip--info"
+                  data-testid="kt-rp-telemetry-preset-regex"
+                  data-test="telemetry-preset-regex"
+                >
+                  {{ t('telemetryPresetRegexMatches', { count: presetSnapshot.regexMatches }) }}
+                </span>
+                <span
+                  v-if="presetSnapshot.prefillApplied"
+                  class="ktrp-chip ktrp-kv-pill is-ok"
+                  data-testid="kt-rp-telemetry-preset-prefill"
+                  data-test="telemetry-preset-prefill"
+                >
+                  {{ t('telemetryPresetPrefillApplied') }}
+                </span>
+                <span
+                  v-for="entry in presetSamplingApplied"
+                  :key="entry.key"
+                  class="ktrp-chip ktrp-mono-chip"
+                  data-testid="kt-rp-telemetry-preset-sampling"
+                  data-test="telemetry-preset-sampling"
+                >
+                  {{ entry.text }}
                 </span>
               </div>
             </div>

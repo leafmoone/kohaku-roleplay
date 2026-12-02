@@ -1,4 +1,4 @@
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   ActionButton,
   confirm,
@@ -165,7 +165,8 @@ export const RoleplayDockPanel = {
     const storyChoicesBusy = ref(false);
     let storyChoicesSeq = 0;
 
-    const state = computed(() => owner.state.value || {});
+    const authoritativeState = shallowRef(owner.state.value || null);
+    const state = computed(() => authoritativeState.value || {});
     const mode = computed(() => {
       if (
         state.value.mode === "tavern" ||
@@ -218,15 +219,97 @@ export const RoleplayDockPanel = {
     watch(memoryScopeKey, () => {
       memoryScopeGen += 1;
     });
+    const baseScopeKey = computed(() =>
+      JSON.stringify([
+        session.value?.id || "",
+        creature.value?.id || creature.value?.name || "",
+      ]),
+    );
     const presetScopeKey = computed(() =>
       JSON.stringify([
         session.value?.id || "",
         creature.value?.id || creature.value?.name || "",
         mode.value,
+        Boolean(state.value.active),
         state.value.cardId || "",
       ]),
     );
+    let unmounted = false;
     let presetScopeGen = 0;
+    let stateFetchSeq = 0;
+    let stateMutationSeq = 0;
+    let confirmedStateSeq = 0;
+    let reconcilingOwnerState = false;
+
+    onUnmounted(() => {
+      unmounted = true;
+      stateFetchSeq += 1;
+      stateMutationSeq += 1;
+    });
+
+    function commitOwnerState(candidate, allowInactiveReset) {
+      if (unmounted || !candidate || typeof candidate !== "object") return false;
+      if (
+        !shouldApplyPresetStateReply(
+          authoritativeState.value,
+          candidate,
+          allowInactiveReset === true,
+        )
+      ) {
+        return false;
+      }
+      const merged = preserveFresherPresetSlice(
+        authoritativeState.value,
+        candidate,
+        allowInactiveReset === true,
+      );
+      confirmedStateSeq += 1;
+      stateFetchSeq += 1;
+      authoritativeState.value = merged;
+      if (owner.state.value !== merged) {
+        reconcilingOwnerState = true;
+        try {
+          owner.state.value = merged;
+        } finally {
+          reconcilingOwnerState = false;
+        }
+      }
+      return true;
+    }
+
+    if (typeof owner.on === "function") {
+      owner.on("state", (liveState) => {
+        commitOwnerState(liveState, true);
+      });
+    }
+
+    watch(
+      () => owner.state.value,
+      (nextVal) => {
+        if (reconcilingOwnerState) return;
+        if (!nextVal || typeof nextVal !== "object") {
+          authoritativeState.value = null;
+          confirmedStateSeq += 1;
+          stateFetchSeq += 1;
+          return;
+        }
+        commitOwnerState(nextVal, false);
+      },
+      { flush: "sync" },
+    );
+
+    watch(
+      baseScopeKey,
+      (nextKey, prevKey) => {
+        if (nextKey === prevKey) return;
+        stateFetchSeq += 1;
+        stateMutationSeq += 1;
+        confirmedStateSeq += 1;
+        authoritativeState.value = null;
+      },
+      { flush: "sync" },
+    );
+
     watch(
       presetScopeKey,
       () => {
@@ -259,37 +342,56 @@ export const RoleplayDockPanel = {
     const saveMvuSelection = (ids) => owner.call("set_mvu_public", { ids });
     const fetchMvuTree = () => owner.call("get_mvu_tree", {});
     const editMvuValue = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.call("edit_mvu_value", payload);
       if (res && res.state && typeof res.state === "object") {
-        owner.state.value = res.state;
+        commitOwnerState(
+          res.state,
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        );
       }
       return res;
     };
     const rollbackMvu = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.call("rollback_mvu", payload);
       if (res && res.state && typeof res.state === "object") {
-        owner.state.value = res.state;
+        commitOwnerState(
+          res.state,
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        );
       }
       return res;
     };
     const setMvuSettings = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const nextView = await owner.call("set_mvu_settings", payload);
       if (nextView && typeof nextView === "object") {
-        owner.state.value = nextView;
+        commitOwnerState(
+          nextView,
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        );
       }
       return nextView;
     };
     const retryMvuFork = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.call("retry_mvu_fork", payload);
+      const isCurrentGen =
+        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
       if (res && res.state && typeof res.state === "object") {
-        owner.state.value = res.state;
+        commitOwnerState(res.state, isCurrentGen);
       } else if (res && typeof res === "object" && typeof res.mode === "string") {
-        owner.state.value = res;
+        commitOwnerState(res, isCurrentGen);
       }
       return res;
     };
     const fetchPromptTelemetry = () => owner.call("get_prompt_telemetry", {});
-    const applyStateReply = (res) => {
+    const applyStateReply = (res, allowInactiveReset) => {
       const candidate =
         res && res.state && typeof res.state === "object"
           ? res.state
@@ -297,7 +399,7 @@ export const RoleplayDockPanel = {
             ? res
             : null;
       if (candidate) {
-        owner.state.value = preserveFresherPresetSlice(owner.state.value, candidate);
+        commitOwnerState(candidate, allowInactiveReset === true);
       }
       return res;
     };
@@ -306,10 +408,10 @@ export const RoleplayDockPanel = {
         res && res.state && typeof res.state === "object"
           ? res.state
           : null;
-      const curState = owner.state.value;
+      const curState = authoritativeState.value;
       if (!nextState) return res;
       if (!curState || typeof curState !== "object") {
-        owner.state.value = nextState;
+        commitOwnerState(nextState, false);
         return res;
       }
       const curSummary = curState.memoryTablesSummary || null;
@@ -332,19 +434,42 @@ export const RoleplayDockPanel = {
             (nextSummary.lastAttempt &&
               compareIsoTimestamps(nextSummary.lastAttempt.at, curSummary.lastAttempt.at) >= 0)));
       if (shouldMergeSummary) {
-        owner.state.value = { ...curState, memoryTablesSummary: nextSummary };
+        commitOwnerState({ ...curState, memoryTablesSummary: nextSummary }, false);
       }
       return res;
     };
-    const saveAuthorNote = async (payload) =>
-      applyStateReply(await owner.call("set_author_note", payload));
-    const upsertObjective = async (payload) =>
-      applyStateReply(await owner.call("upsert_objective", payload));
-    const deleteObjective = async (payload) =>
-      applyStateReply(await owner.call("delete_objective", payload));
+    const saveAuthorNote = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
+      const res = await owner.call("set_author_note", payload);
+      return applyStateReply(
+        res,
+        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+      );
+    };
+    const upsertObjective = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
+      const res = await owner.call("upsert_objective", payload);
+      return applyStateReply(
+        res,
+        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+      );
+    };
+    const deleteObjective = async (payload) => {
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
+      const res = await owner.call("delete_objective", payload);
+      return applyStateReply(
+        res,
+        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+      );
+    };
     const callPresetAction = async (action, payload) => {
       const scopeSnap = presetScopeKey.value;
       const genSnap = presetScopeGen;
+      const mutSnap = ++stateMutationSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.call(action, payload);
       if (presetScopeGen !== genSnap || presetScopeKey.value !== scopeSnap) {
         return null;
@@ -355,17 +480,29 @@ export const RoleplayDockPanel = {
           : res && typeof res === "object" && typeof res.mode === "string"
             ? res
             : null;
-      if (candidate && shouldApplyPresetStateReply(owner.state.value, candidate)) {
-        owner.state.value = candidate;
+      if (candidate) {
+        const isCurrentGen =
+          mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
+        commitOwnerState(candidate, isCurrentGen);
       }
       return res;
     };
     const refreshSessionState = async () => {
       const scopeSnap = presetScopeKey.value;
       const genSnap = presetScopeGen;
+      const seq = ++stateFetchSeq;
+      const confirmedSnap = confirmedStateSeq;
       const res = await owner.refresh();
-      if (presetScopeGen !== genSnap || presetScopeKey.value !== scopeSnap) {
+      if (
+        presetScopeGen !== genSnap ||
+        presetScopeKey.value !== scopeSnap ||
+        seq !== stateFetchSeq ||
+        confirmedSnap !== confirmedStateSeq
+      ) {
         return null;
+      }
+      if (res && typeof res === "object") {
+        commitOwnerState(res, true);
       }
       return res;
     };
@@ -959,7 +1096,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("bind_library_worldbook", { bookId });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         if (activeWorldbookSlot.value === "attached") {
           if (bookId) {
@@ -1012,7 +1149,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("set_worldbook", { book: parsed });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         if (activeWorldbookSlot.value === "attached") {
           await loadWorldbookSlot("attached", true);
@@ -1040,7 +1177,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("bind_library_worldbook", { bookId: null });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         selectedSessionWorldbookId.value = "";
         if (activeWorldbookSlot.value === "attached") {
@@ -1115,7 +1252,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("set_card_scripts", { enabled: Boolean(enabled) });
         if (seq !== scriptMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         notify(
           enabled ? t("cardScriptsEnabledToast") : t("cardScriptsDisabledToast"),
@@ -1149,7 +1286,7 @@ export const RoleplayDockPanel = {
         });
         if (seq !== scriptMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         scriptSuccessNotice.value = t("cardScriptsButtonInvokedToast", { button: buttonName });
       } catch (err) {
@@ -1208,7 +1345,7 @@ export const RoleplayDockPanel = {
         if (seq !== headerPinsSeq || tavernScopeKey.value !== scopeSnap) return;
         headerPinsDirty.value = false;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
         headerPinsSaved.value = true;
       } catch (err) {
@@ -1230,7 +1367,7 @@ export const RoleplayDockPanel = {
       resumeError.value = "";
       try {
         await owner.call("resume_scene", { scene: pending.number });
-        await owner.refresh();
+        await refreshSessionState();
         notify(t("novelResumeSentToast", { number: pending.number }), "info");
       } catch (err) {
         resumeError.value = err?.message || String(err);
@@ -1252,7 +1389,7 @@ export const RoleplayDockPanel = {
         });
         if (seq !== storyChoicesSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          owner.state.value = nextView;
+          commitOwnerState(nextView, false);
         }
       } catch (err) {
         if (seq === storyChoicesSeq && tavernScopeKey.value === scopeSnap) {
@@ -1478,7 +1615,7 @@ export const RoleplayDockPanel = {
         data-testid="kt-rp-panel-error"
       >
         <span>{{ t('loadFailed') }} <small v-if="owner.error.value">{{ owner.error.value }}</small></span>
-        <ActionButton size="sm" @click="owner.refresh()">{{ t('retry') }}</ActionButton>
+        <ActionButton size="sm" @click="refreshSessionState()">{{ t('retry') }}</ActionButton>
       </div>
 
       <p v-else-if="owner.status.value !== 'ready'" class="ktrp-muted" role="status" data-testid="kt-rp-panel-loading">
@@ -1663,6 +1800,8 @@ export const RoleplayDockPanel = {
               :key="'novel-preset:' + tavernScopeKey"
               :preset="state.preset || null"
               :preset-revision="sessionPresetRevision"
+              :isolation="state.isolation || null"
+              :provider-capabilities="state.providerCapabilities || null"
               :call-action="callPresetAction"
               :refresh-session="refreshSessionState"
               :disabled="busy"
@@ -1697,6 +1836,8 @@ export const RoleplayDockPanel = {
             <TelemetryPanel
               :key="'novel-tel:' + tavernScopeKey"
               :summary="state.telemetrySummary || null"
+              :isolation="state.isolation || null"
+              :provider-capabilities="state.providerCapabilities || null"
               :fetch-telemetry="fetchPromptTelemetry"
               :disabled="busy"
             />
@@ -1868,6 +2009,8 @@ export const RoleplayDockPanel = {
             :key="'tavern-preset:' + tavernScopeKey"
             :preset="state.preset || null"
             :preset-revision="sessionPresetRevision"
+            :isolation="state.isolation || null"
+            :provider-capabilities="state.providerCapabilities || null"
             :call-action="callPresetAction"
             :refresh-session="refreshSessionState"
             :disabled="busy"
@@ -1903,6 +2046,8 @@ export const RoleplayDockPanel = {
             :key="'tavern-tel:' + tavernScopeKey"
             :summary="state.telemetrySummary || null"
             :refresh-key="mvuTelemetryRefreshKey"
+            :isolation="state.isolation || null"
+            :provider-capabilities="state.providerCapabilities || null"
             :fetch-telemetry="fetchPromptTelemetry"
             :disabled="busy"
           />

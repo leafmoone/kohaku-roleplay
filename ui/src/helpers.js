@@ -1256,9 +1256,163 @@ export function stripPresetExtension(filename) {
   return (stripped || "Preset").slice(0, 120);
 }
 
+const SAMPLING_FIELD_SPECS = Object.freeze([
+  { key: "temperature", snakeKey: "temperature", label: "temp", integer: false },
+  { key: "topP", snakeKey: "top_p", label: "top_p", integer: false },
+  { key: "topK", snakeKey: "top_k", label: "top_k", integer: true },
+  { key: "frequencyPenalty", snakeKey: "frequency_penalty", label: "freq_pen", integer: false },
+  { key: "presencePenalty", snakeKey: "presence_penalty", label: "pres_pen", integer: false },
+  { key: "repetitionPenalty", snakeKey: "repetition_penalty", label: "rep_pen", integer: false },
+  { key: "maxTokens", snakeKey: "max_tokens", label: "max_tokens", integer: true },
+]);
+
 function nonNegativeInt(raw) {
   const num = Number(raw);
   return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+}
+
+function normalizeStringList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((item) => item.trim());
+}
+
+function normalizePresetSlot(rawSlot) {
+  if (rawSlot === "head" || rawSlot === "at_depth" || rawSlot === "tail") {
+    return rawSlot;
+  }
+  return "tail";
+}
+
+function normalizePresetDepth(rawDepth) {
+  if (rawDepth === null || rawDepth === undefined || typeof rawDepth === "boolean") {
+    return 0;
+  }
+  if (typeof rawDepth === "string" && !rawDepth.trim()) {
+    return 0;
+  }
+  const num = Number(rawDepth);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(999, Math.round(num));
+}
+
+function normalizePresetRole(rawRole) {
+  const role = typeof rawRole === "string" ? rawRole.trim().toLowerCase() : "";
+  if (role === "system" || role === "assistant" || role === "user") {
+    return role;
+  }
+  return "user";
+}
+
+function normalizeOptionalDepthBound(rawDepth) {
+  if (rawDepth === null || rawDepth === undefined || typeof rawDepth === "boolean") {
+    return null;
+  }
+  if (typeof rawDepth === "string" && !rawDepth.trim()) {
+    return null;
+  }
+  const num = Number(rawDepth);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.trunc(num);
+}
+
+/**
+ * Normalize PresetSampling payloads from PresetDocument, SessionPreset, or telemetry.
+ */
+export function normalizePresetSampling(rawSampling) {
+  const src =
+    rawSampling && typeof rawSampling === "object" && !Array.isArray(rawSampling)
+      ? rawSampling
+      : {};
+  const out = {};
+  for (const spec of SAMPLING_FIELD_SPECS) {
+    const rawVal = src[spec.key] !== undefined ? src[spec.key] : src[spec.snakeKey];
+    if (
+      rawVal === null ||
+      rawVal === undefined ||
+      typeof rawVal === "boolean" ||
+      (typeof rawVal === "string" && !rawVal.trim())
+    ) {
+      out[spec.key] = null;
+      continue;
+    }
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) {
+      out[spec.key] = null;
+      continue;
+    }
+    out[spec.key] = spec.integer ? Math.round(num) : num;
+  }
+  return out;
+}
+
+/**
+ * Return ordered display entries for non-null preset sampling parameters.
+ */
+export function formatSamplingEntries(sampling) {
+  const normalized = normalizePresetSampling(sampling);
+  const entries = [];
+  for (const spec of SAMPLING_FIELD_SPECS) {
+    const value = normalized[spec.key];
+    if (value === null) continue;
+    entries.push({
+      key: spec.key,
+      label: spec.label,
+      value,
+      text: `${spec.label} ${value}`,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Normalize PresetRegexRule records without trimming opaque IDs.
+ */
+export function normalizePresetRegexRules(rawRules) {
+  if (!Array.isArray(rawRules)) return [];
+  const out = [];
+  for (const item of rawRules) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const id = typeof item.id === "string" ? item.id : "";
+    if (!id.length) continue;
+    const pattern = typeof item.pattern === "string" ? item.pattern : "";
+    if (!pattern.length) continue;
+    const rawPlacement = Array.isArray(item.placement) ? item.placement : [];
+    const placement = [];
+    for (const place of rawPlacement) {
+      if ((place === "user" || place === "assistant") && !placement.includes(place)) {
+        placement.push(place);
+      }
+    }
+    out.push({
+      id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
+      pattern,
+      replacement: typeof item.replacement === "string" ? item.replacement : "",
+      placement: placement.length ? placement : ["assistant"],
+      minDepth: normalizeOptionalDepthBound(item.minDepth),
+      maxDepth: normalizeOptionalDepthBound(item.maxDepth),
+      enabled: item.enabled !== undefined ? Boolean(item.enabled) : true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalize PresetRuntimeOptions flags (all default to false).
+ */
+export function normalizePresetRuntimeOptions(rawOptions) {
+  const src =
+    rawOptions && typeof rawOptions === "object" && !Array.isArray(rawOptions)
+      ? rawOptions
+      : {};
+  return {
+    applySampling: Boolean(src.applySampling),
+    applyPromptRegex: Boolean(src.applyPromptRegex),
+    allowPrefill: Boolean(src.allowPrefill),
+    allowSystemRole: Boolean(src.allowSystemRole),
+  };
 }
 
 /**
@@ -1278,9 +1432,8 @@ export function normalizePresetDiagnostics(raw) {
       issueCounts[cleanCode] = cleanCount;
     }
   }
-  const ignoredExtensions = Array.isArray(raw.ignoredExtensions)
-    ? raw.ignoredExtensions.filter((ext) => typeof ext === "string" && ext.trim()).map((ext) => ext.trim())
-    : [];
+  const ignoredExtensions = normalizeStringList(raw.ignoredExtensions);
+  const parsedSamplingFields = normalizeStringList(raw.parsedSamplingFields);
   return {
     format: raw.format === "native" ? "native" : raw.format === "sillytavern" ? "sillytavern" : String(raw.format || ""),
     totalEntries: nonNegativeInt(raw.totalEntries),
@@ -1290,9 +1443,43 @@ export function normalizePresetDiagnostics(raw) {
     flaggedBlocks: nonNegativeInt(raw.flaggedBlocks),
     skippedFlagged: nonNegativeInt(raw.skippedFlagged),
     cleanedMacroBlocks: nonNegativeInt(raw.cleanedMacroBlocks),
+    parsedSamplingFields,
+    importedRegexRules: nonNegativeInt(raw.importedRegexRules),
+    skippedRegexRules: nonNegativeInt(raw.skippedRegexRules),
     issueCounts,
     ignoredExtensions,
     ignoredSamplingParams: Boolean(raw.ignoredSamplingParams),
+  };
+}
+
+/**
+ * Normalize PresetSummary items without trimming opaque IDs.
+ */
+export function normalizePresetSummary(rawSummary) {
+  if (!rawSummary || typeof rawSummary !== "object" || Array.isArray(rawSummary)) {
+    return null;
+  }
+  const id = typeof rawSummary.id === "string" ? rawSummary.id : "";
+  if (!id.length) return null;
+  return {
+    id,
+    name: typeof rawSummary.name === "string" && rawSummary.name.trim() ? rawSummary.name.trim() : id,
+    description: typeof rawSummary.description === "string" ? rawSummary.description : "",
+    builtIn: Boolean(rawSummary.builtIn),
+    format:
+      rawSummary.format === "native"
+        ? "native"
+        : rawSummary.format === "sillytavern"
+          ? "sillytavern"
+          : String(rawSummary.format || "native"),
+    totalBlocks: nonNegativeInt(rawSummary.totalBlocks),
+    headBlocks: nonNegativeInt(rawSummary.headBlocks),
+    tailBlocks: nonNegativeInt(rawSummary.tailBlocks),
+    depthBlocks: nonNegativeInt(rawSummary.depthBlocks),
+    hasSampling: Boolean(rawSummary.hasSampling),
+    regexRuleCount: nonNegativeInt(rawSummary.regexRuleCount),
+    hasPrefill: Boolean(rawSummary.hasPrefill),
+    flaggedBlocks: nonNegativeInt(rawSummary.flaggedBlocks),
   };
 }
 
@@ -1310,7 +1497,7 @@ export function normalizePresetGroups(rawGroups) {
       id,
       name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
       selectionMode: item.selectionMode === "single" ? "single" : "multi",
-      slot: item.slot === "head" ? "head" : "tail",
+      slot: normalizePresetSlot(item.slot),
     });
   }
   return out;
@@ -1326,9 +1513,7 @@ export function normalizePresetBlocks(rawBlocks) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return;
     const id = typeof item.id === "string" ? item.id : "";
     if (!id.length) return;
-    const issues = Array.isArray(item.issues)
-      ? item.issues.filter((code) => typeof code === "string" && code.trim()).map((code) => code.trim())
-      : [];
+    const issues = normalizeStringList(item.issues);
     const orderNum = Number(item.order);
     out.push({
       id,
@@ -1336,10 +1521,11 @@ export function normalizePresetBlocks(rawBlocks) {
       content: typeof item.content === "string" ? item.content : "",
       enabled: Boolean(item.enabled),
       defaultEnabled: typeof item.defaultEnabled === "boolean" ? item.defaultEnabled : undefined,
-      slot: item.slot === "head" ? "head" : "tail",
+      slot: normalizePresetSlot(item.slot),
       groupId: typeof item.groupId === "string" ? item.groupId : "",
+      depth: normalizePresetDepth(item.depth),
       order: Number.isFinite(orderNum) ? orderNum : idx,
-      sourceRole: typeof item.sourceRole === "string" ? item.sourceRole.trim() : "",
+      sourceRole: normalizePresetRole(item.sourceRole),
       issues,
     });
   });
@@ -1348,10 +1534,10 @@ export function normalizePresetBlocks(rawBlocks) {
 }
 
 /**
- * Group normalized preset blocks for a target slot ('tail' or 'head') preserving group order.
+ * Group normalized preset blocks for a target slot ('head', 'at_depth', or 'tail') preserving group order.
  */
 export function groupPresetBlocksBySlot(groups, blocks, targetSlot) {
-  const slot = targetSlot === "head" ? "head" : "tail";
+  const slot = normalizePresetSlot(targetSlot);
   const slotBlocks = (Array.isArray(blocks) ? blocks : []).filter((blk) => blk.slot === slot);
   if (!slotBlocks.length) return [];
 
@@ -1402,9 +1588,15 @@ export function normalizeSessionPreset(rawPreset) {
   const activeHeadCount = Number.isInteger(rawPreset.activeHeadCount)
     ? Math.max(0, rawPreset.activeHeadCount)
     : blocks.filter((blk) => blk.slot === "head" && blk.enabled).length;
+  const activeDepthCount = Number.isInteger(rawPreset.activeDepthCount)
+    ? Math.max(0, rawPreset.activeDepthCount)
+    : blocks.filter((blk) => blk.slot === "at_depth" && blk.enabled).length;
   const activeTailCount = Number.isInteger(rawPreset.activeTailCount)
     ? Math.max(0, rawPreset.activeTailCount)
     : blocks.filter((blk) => blk.slot === "tail" && blk.enabled).length;
+  const activeCount = Number.isInteger(rawPreset.activeCount)
+    ? Math.max(0, rawPreset.activeCount)
+    : activeHeadCount + activeDepthCount + activeTailCount;
   const defaultEnabled =
     rawPreset.defaultEnabled && typeof rawPreset.defaultEnabled === "object" && !Array.isArray(rawPreset.defaultEnabled)
       ? { ...rawPreset.defaultEnabled }
@@ -1415,10 +1607,133 @@ export function normalizeSessionPreset(rawPreset) {
     revision: Number.isInteger(rawPreset.revision) ? rawPreset.revision : 1,
     groups,
     blocks,
+    sampling: normalizePresetSampling(rawPreset.sampling),
+    regexRules: normalizePresetRegexRules(rawPreset.regexRules),
+    prefill: typeof rawPreset.prefill === "string" ? rawPreset.prefill : "",
+    runtimeOptions: normalizePresetRuntimeOptions(rawPreset.runtimeOptions),
     defaultEnabled,
     diagnostics: normalizePresetDiagnostics(rawPreset.diagnostics),
     activeHeadCount,
+    activeDepthCount,
     activeTailCount,
+    activeCount,
+  };
+}
+
+function normalizeHostToolsCount(rawCount) {
+  if (
+    rawCount === null ||
+    rawCount === undefined ||
+    typeof rawCount === "boolean" ||
+    (typeof rawCount === "string" && !rawCount.trim())
+  ) {
+    return null;
+  }
+  const num = Number(rawCount);
+  if (!Number.isFinite(num)) return null;
+  if (num < 0) return -1;
+  return Math.round(num);
+}
+
+/**
+ * Normalize session/telemetry isolation status payloads.
+ * Preserves -1 or null as unknown/unaudited (only 0 indicates verified zero host tools).
+ */
+export function normalizeIsolationState(rawIsolation) {
+  if (!rawIsolation || typeof rawIsolation !== "object" || Array.isArray(rawIsolation)) {
+    return null;
+  }
+  return {
+    isolated: Boolean(rawIsolation.isolated),
+    mode: typeof rawIsolation.mode === "string" ? rawIsolation.mode.trim() : "",
+    disabledPlugins: normalizeStringList(rawIsolation.disabledPlugins),
+    activePlugins: normalizeStringList(rawIsolation.activePlugins),
+    hostToolsCount: normalizeHostToolsCount(rawIsolation.hostToolsCount),
+  };
+}
+
+/**
+ * Format localized isolation badge text distinguishing verified 0 host tools from unknown (-1 / null).
+ */
+export function formatIsolationBadgeLabel(t, isolation) {
+  if (!isolation) return "";
+  if (isolation.hostToolsCount === null || isolation.hostToolsCount < 0) {
+    return isolation.isolated
+      ? t("presetIsolationPureUnknownBadge")
+      : t("presetIsolationUnisolatedUnknownBadge");
+  }
+  return isolation.isolated
+    ? t("presetIsolationPureBadge", { tools: isolation.hostToolsCount })
+    : t("presetIsolationUnisolatedBadge", { tools: isolation.hostToolsCount });
+}
+
+/**
+ * Normalize session/telemetry provider capability payloads.
+ */
+export function normalizeProviderCapabilities(rawCaps) {
+  if (!rawCaps || typeof rawCaps !== "object" || Array.isArray(rawCaps)) {
+    return null;
+  }
+  const rawTier = typeof rawCaps.tier === "string" ? rawCaps.tier.trim().toLowerCase() : "";
+  const tier =
+    rawTier === "full" ||
+    rawTier === "anthropic" ||
+    rawTier === "antigravity" ||
+    rawTier === "codex"
+      ? rawTier
+      : rawTier || "full";
+  return {
+    tier,
+    multiSystem: Boolean(rawCaps.multiSystem),
+    depthInjection:
+      rawCaps.depthInjection !== undefined ? Boolean(rawCaps.depthInjection) : true,
+    assistantPrefill: Boolean(rawCaps.assistantPrefill),
+    samplingParams: Boolean(rawCaps.samplingParams),
+    notes: normalizeStringList(rawCaps.notes),
+  };
+}
+
+/**
+ * Normalize preset telemetry summary payloads from get_prompt_telemetry.
+ */
+export function normalizePresetTelemetry(rawTelemetry) {
+  if (!rawTelemetry || typeof rawTelemetry !== "object" || Array.isArray(rawTelemetry)) {
+    return null;
+  }
+  const samplingApplied =
+    rawTelemetry.samplingApplied &&
+    typeof rawTelemetry.samplingApplied === "object" &&
+    !Array.isArray(rawTelemetry.samplingApplied)
+      ? { ...rawTelemetry.samplingApplied }
+      : {};
+  const regexEnabled =
+    rawTelemetry.regexEnabled !== undefined
+      ? Boolean(rawTelemetry.regexEnabled)
+      : Boolean(rawTelemetry.applyPromptRegex);
+  return {
+    presetId: typeof rawTelemetry.presetId === "string" ? rawTelemetry.presetId : "",
+    name: typeof rawTelemetry.name === "string" ? rawTelemetry.name : "",
+    revision: Number.isInteger(rawTelemetry.revision) ? rawTelemetry.revision : null,
+    headTokens: nonNegativeInt(rawTelemetry.headTokens),
+    depthTokens: nonNegativeInt(rawTelemetry.depthTokens),
+    tailTokens: nonNegativeInt(rawTelemetry.tailTokens),
+    activeHeadCount: nonNegativeInt(rawTelemetry.activeHeadCount),
+    activeDepthCount: nonNegativeInt(rawTelemetry.activeDepthCount),
+    activeTailCount: nonNegativeInt(rawTelemetry.activeTailCount),
+    activeCount: nonNegativeInt(rawTelemetry.activeCount),
+    prefillApplied: Boolean(rawTelemetry.prefillApplied),
+    regexMatches: nonNegativeInt(rawTelemetry.regexMatches),
+    regexEnabled,
+    applyPromptRegex: Boolean(rawTelemetry.applyPromptRegex),
+    hasSystemBlocks:
+      typeof rawTelemetry.hasSystemBlocks === "boolean"
+        ? rawTelemetry.hasSystemBlocks
+        : null,
+    samplingApplied,
+    providerTier:
+      typeof rawTelemetry.providerTier === "string" ? rawTelemetry.providerTier.trim() : "",
+    systemRoleHonored: Boolean(rawTelemetry.systemRoleHonored),
+    degradations: normalizeStringList(rawTelemetry.degradations),
   };
 }
 
@@ -1452,12 +1767,18 @@ export function resolveSessionPresetRevision(state) {
 /**
  * Return false when nextState belongs to the same active mode as curState
  * and carries a strictly lower session presetRevision (prevents out-of-order rollback).
+ * Strict by default; pass allowInactiveReset=true only for confirmed current-generation
+ * or live push active -> inactive resets.
  */
-export function shouldApplyPresetStateReply(curState, nextState) {
+export function shouldApplyPresetStateReply(curState, nextState, allowInactiveReset) {
+  const canResetInactive = allowInactiveReset === true;
   if (!nextState || typeof nextState !== "object" || typeof nextState.mode !== "string") {
     return false;
   }
   if (!curState || typeof curState !== "object" || curState.mode !== nextState.mode) {
+    return true;
+  }
+  if (canResetInactive && nextState.active === false) {
     return true;
   }
   const curRev = extractExplicitPresetRevision(curState);
@@ -1469,24 +1790,48 @@ export function shouldApplyPresetStateReply(curState, nextState) {
 }
 
 /**
- * Preserve fresher preset / presetRevision slices on non-preset state replies
- * so concurrent non-preset RPCs cannot roll back newer preset changes.
+ * Preserve fresher preset, presetRevision, isolation, and providerCapabilities slices
+ * on concurrent state replies so out-of-order responses never roll back newer engine state.
+ * Pass allowInactiveReset=true only for confirmed current-generation or live push resets.
  */
-export function preserveFresherPresetSlice(curState, nextState) {
+export function preserveFresherPresetSlice(curState, nextState, allowInactiveReset) {
+  const canResetInactive = allowInactiveReset === true;
   if (!nextState || typeof nextState !== "object") return nextState;
   if (!curState || typeof curState !== "object" || curState.mode !== nextState.mode) {
     return nextState;
   }
-  const curRev = extractExplicitPresetRevision(curState);
-  const nextRev = extractExplicitPresetRevision(nextState);
-  if (curRev !== null && nextRev !== null && nextRev < curRev) {
+  if (canResetInactive && nextState.active === false) {
     return {
       ...nextState,
-      preset: curState.preset,
-      presetRevision: curRev,
+      preset: null,
+      presetRevision: 0,
     };
   }
-  return nextState;
+  const curRev = extractExplicitPresetRevision(curState);
+  const nextRev = extractExplicitPresetRevision(nextState);
+  const isStaleRev = curRev !== null && nextRev !== null && nextRev < curRev;
+  const merged = { ...nextState };
+  if (isStaleRev) {
+    merged.preset = curState.preset;
+    merged.presetRevision = curRev;
+    if (curState.isolation !== undefined) {
+      merged.isolation = curState.isolation;
+    }
+    if (curState.providerCapabilities !== undefined) {
+      merged.providerCapabilities = curState.providerCapabilities;
+    }
+  } else {
+    if (merged.isolation === undefined && curState.isolation !== undefined) {
+      merged.isolation = curState.isolation;
+    }
+    if (
+      merged.providerCapabilities === undefined &&
+      curState.providerCapabilities !== undefined
+    ) {
+      merged.providerCapabilities = curState.providerCapabilities;
+    }
+  }
+  return merged;
 }
 
 /**

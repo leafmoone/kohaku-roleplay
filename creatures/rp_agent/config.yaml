@@ -7,7 +7,20 @@ output:
   type: stdout
   controller_direct: true
 fork_enabled: false
+tools: []
+subagents: []
+mcp_servers: []
+skills: []
+include_hints_in_prompt: false
+include_tools_in_prompt: false
+disable_provider_tools: [image_gen, web_search]
+framework_hint_overrides:
+  framework.execution_model: ''
+  framework.call_syntax: ''
+  framework.output_model: ''
 plugins:
+  - {name: ui.apps, enabled: false}
+  - {name: ui.declarative, enabled: false}
   - name: roleplay
     type: package
     module: kt_roleplay.runtime

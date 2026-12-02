@@ -23,6 +23,7 @@ async def novel_lore(
     *,
     trace: LoreTrace | None = None,
     timing_by_book: dict[str, LoreTiming] | None = None,
+    depth_entries: list[tuple[int, int, str]] | None = None,
 ) -> list[str]:
     if not books:
         return []
@@ -84,8 +85,10 @@ async def novel_lore(
         )
         if remaining <= 0:
             break
-    ordered = [
-        *depth_lore(selected),
-        *(entry for entry in selected if entry.position != "at_depth"),
-    ]
+    depths = depth_lore(selected)
+    ordered = [entry for entry in selected if entry.position != 'at_depth']
+    if depth_entries is None:
+        ordered = [*depths, *ordered]
+    else:
+        depth_entries.extend((e.depth, e.insertion_order, render_tavern_text(e.content, voice, player)) for e in depths)
     return [render_tavern_text(entry.content, voice, player) for entry in ordered]

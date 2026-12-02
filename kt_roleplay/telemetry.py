@@ -64,29 +64,25 @@ def mvu_summary(play):
     }
 
 
-def snapshot(mode, head, previous, messages, lore, mvu, segments, text, *, preset_info=None):
+def snapshot(mode, head, previous, messages, lore, mvu, segments, text, *, preset_info=None, isolation=None, capabilities=None, compiled=None):
     def cost(s):
         return estimate_message_tokens(UserMessage(s)) if s else 0
 
-    history = sum(
-        cost(text(m))
-        + (
-            cost(json.dumps(m["tool_calls"], ensure_ascii=False))
-            if m.get("tool_calls")
-            else 0
-        )
-        for m in messages
-    )
+    def message_cost(m):
+        return cost(text(m)) + (cost(json.dumps(m['tool_calls'], ensure_ascii=False)) if m.get('tool_calls') else 0)
+
+    history = sum(message_cost(m) for m in messages)
     breakdown = {
-        "staticHead": cost(head),
+        "staticHead": sum(message_cost(m) for m in compiled.prefix) if compiled else cost(head),
         "history": history,
         "presetTail": 0,
+        "presetDepth": 0,
         **{key: cost(value) for key, value in segments.items()},
     }
     return {
         "at": datetime.now(UTC).isoformat(),
         "mode": mode,
-        "totalTokens": sum(breakdown.values()),
+        "totalTokens": sum(message_cost(m) for m in compiled.messages) if compiled else sum(breakdown.values()),
         "breakdown": breakdown,
         "kvCache": {
             "status": "first"
@@ -99,4 +95,6 @@ def snapshot(mode, head, previous, messages, lore, mvu, segments, text, *, prese
         "lore": lore.view(),
         "mvu": mvu,
         "preset": preset_info,
+        'isolation': isolation,
+        'providerCapabilities': capabilities,
     }

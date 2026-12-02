@@ -20,6 +20,7 @@ from .card_state import (
 from .cards import CardFields, ParsedCard
 from .charx import CardMedia
 from .default_narrator import DEFAULT_NARRATOR_PORTRAIT_URL, Narrator
+from .isolation import dedicated_config
 from .novel import (
     CHOICE_SHAPE,
     PLAYER,
@@ -39,6 +40,7 @@ from .novel import (
 )
 from .portraits import PortraitRule, chosen_key, rules_for
 from .presets import SessionPreset, preset_state
+from .rp_engine import render_prose_novel_head, render_scene_values
 from .scene_tools import CheckScene, CommitScene, DispatchScene, ReportScene
 from .worldbook import LoreBook
 
@@ -111,8 +113,9 @@ def member_from_card(actor: str, card_id: str, card: ParsedCard, note: str) -> C
 
 
 def creature_spec(mode: str) -> dict:
-    return {"fork_enabled": False, "output": {"type": "stdout", "controller_direct": True},
-            "plugins": [{"name": "roleplay", "type": "package", "options": {"mode": mode}}]}
+    return {**dedicated_config(), "fork_enabled": False, "output": {"type": "stdout", "controller_direct": True},
+            "plugins": [{"name": "ui.apps", "enabled": False}, {"name": "ui.declarative", "enabled": False},
+                        {"name": "roleplay", "type": "package", "module": "kt_roleplay.runtime", "class": "RoleplayPlugin", "options": {"mode": mode}}]}
 
 
 def npc_spec(actor: str) -> dict:
@@ -234,7 +237,6 @@ class NovelBinding:
         settings, members = self.settings(binding), self.members(binding)
         initial = set(settings.initialActors) if settings.initialActors else {member.actor for member in members}
         cast = {member.actor: cast_material(member) for member in members if member.actor in initial}
-        player = None if settings.playerMode == "director" else {"actor": PLAYER, "name": settings.playerName, "persona": settings.playerPersona}
         player_instruction = ("Treat reader input as the protagonist's intent; do not decide the protagonist's choices for them. "
                               if settings.playerMode == "protagonist" else
                               "Treat reader input as direction for the story, not as actions or dialogue from a player character. ")
@@ -245,12 +247,10 @@ class NovelBinding:
             choices_instruction = (f"When the reader can direct what happens next, use outcome.choices in rp_commit_scene: {CHOICE_SHAPE}. "
                                    f"Offer 3–4 genuinely distinct directions in the novel's language; text must contain {direction}. "
                                    "Use a short tag, concise label, and one-line summary. Keep outcome.prose pure narrative without fences. ")
-        return (player_instruction + choices_instruction + "For state changes use sheet_updates; record witnessed facts, uncertain beliefs and impressions separately with memory_updates. "
+        direction = (player_instruction + choices_instruction + "For state changes use sheet_updates; record witnessed facts, uncertain beliefs and impressions separately with memory_updates. "
                 "Use card_updates for changes to declared card fields. Do not share private memories, sheets or matched worldbook entries wholesale with NPCs. "
-                "When mounted, narrator guides the narrative camera and pacing; proseStyle overlays diction and literary texture without changing story facts or character intent. Neither is a character in the scene. "
-                "Director static setup (reference data): " + json.dumps({"title": settings.title, "playerMode": settings.playerMode,
-                    "player": player, "premise": settings.premise, "sheetHint": settings.sheetHint,
-                    **settings.prose_reference(), "cast": cast}, ensure_ascii=False))
+                "When mounted, narrator guides the narrative camera and pacing; proseStyle overlays diction and literary texture without changing story facts or character intent. Neither is a character in the scene.")
+        return render_prose_novel_head(settings, cast, direction)
 
     def prompt_tail(self, binding) -> str:
         if self.actor:
@@ -285,7 +285,7 @@ class NovelBinding:
             live["playerSheet"] = story.sheets.get(PLAYER, CharacterSheet()).model_dump()
         instruction = ("All invited actors have reported in pending.reports. Adjudicate now with rp_commit_scene; "
                        "do not call rp_dispatch_scene again.\n" if phase and phase["ready"] else "")
-        return instruction + "Director live scene state (reference data): " + json.dumps(live, ensure_ascii=False)
+        return instruction + '## Current Scene\n' + render_scene_values(live)
 
     def view(self, binding) -> dict[str, object]:
         if binding is None or binding.session_store is None:
