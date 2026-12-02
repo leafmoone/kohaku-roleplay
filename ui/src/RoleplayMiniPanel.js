@@ -12,12 +12,15 @@ import { CharacterSheetView } from "./CharacterSheetView.js";
 import { normalizeObjectivesList } from "./DirectorControls.js";
 import { MvuStatusBar, isPlainObject } from "./MvuStatusBar.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
+import { PresetControls } from "./PresetControls.js";
 import {
   findPrivilegedRootCreature,
   normalizeActorMemory,
   normalizeSheet,
   normalizeStateFields,
   projectNovelView,
+  resolveSessionPresetRevision,
+  shouldApplyPresetStateReply,
 } from "./helpers.js";
 import { usePlayWindow } from "./playWindow.js";
 import { allocateOverlayHostId, openNovelReaderModal } from "./readerState.js";
@@ -269,6 +272,7 @@ export const RoleplayMiniPanel = {
     CharacterSheetView,
     MvuStatusBar,
     NovelReaderModalHost,
+    PresetControls,
   },
   setup() {
     const owner = useOwner();
@@ -287,6 +291,7 @@ export const RoleplayMiniPanel = {
     } = usePlayWindow(rootEl);
 
     const summaryExpanded = ref(false);
+    const presetDrawerOpen = ref(false);
 
     const scriptBusy = ref(false);
     const scriptError = ref("");
@@ -331,6 +336,7 @@ export const RoleplayMiniPanel = {
       JSON.stringify([session.value?.id || "", creature.value?.name || ""]),
     );
     const state = computed(() => owner.state.value || {});
+    const sessionPresetRevision = computed(() => resolveSessionPresetRevision(state.value));
     const mode = computed(() => {
       if (
         state.value.mode === "tavern" ||
@@ -582,6 +588,7 @@ export const RoleplayMiniPanel = {
         focusEpoch += 1;
         owner.state.value = null;
         summaryExpanded.value = false;
+        presetDrawerOpen.value = false;
         showPrivateSheet.value = false;
         selectedNovelActorId.value = "";
         clearActionFeedback();
@@ -591,6 +598,7 @@ export const RoleplayMiniPanel = {
 
     watch(tavernScopeKey, () => {
       summaryExpanded.value = false;
+      presetDrawerOpen.value = false;
       clearActionFeedback();
     });
 
@@ -598,6 +606,7 @@ export const RoleplayMiniPanel = {
       unmounted = true;
       focusEpoch += 1;
       summaryExpanded.value = false;
+      presetDrawerOpen.value = false;
       clearActionFeedback();
     });
 
@@ -970,6 +979,45 @@ export const RoleplayMiniPanel = {
       }
     }
 
+    async function callPresetAction(action, args) {
+      if (unmounted || (!isActiveTavern.value && !isActiveNovel.value)) {
+        throw new Error(t("miniPanelInactiveHint"));
+      }
+      const epochSnap = focusEpoch;
+      const focusSnap = focusScopeKey.value;
+      const scopeSnap = tavernScopeKey.value;
+      const res = await owner.call(action, args);
+      if (
+        unmounted ||
+        epochSnap !== focusEpoch ||
+        focusScopeKey.value !== focusSnap ||
+        tavernScopeKey.value !== scopeSnap
+      ) {
+        return null;
+      }
+      const candidate =
+        res && res.state && typeof res.state === "object"
+          ? res.state
+          : res && typeof res === "object" && typeof res.mode === "string"
+            ? res
+            : null;
+      if (candidate && shouldApplyPresetStateReply(owner.state.value, candidate)) {
+        owner.state.value = candidate;
+      }
+      return res;
+    }
+
+    async function refreshSessionState() {
+      if (unmounted) return null;
+      const epochSnap = focusEpoch;
+      const focusSnap = focusScopeKey.value;
+      const res = await owner.refresh();
+      if (unmounted || epochSnap !== focusEpoch || focusScopeKey.value !== focusSnap) {
+        return null;
+      }
+      return res;
+    }
+
     function openNovelReader() {
       const sid = session.value?.id || "";
       const rawCreatures =
@@ -1040,6 +1088,7 @@ export const RoleplayMiniPanel = {
       summaryItems,
       expandedSummaryItems,
       summaryExpanded,
+      presetDrawerOpen,
       runnableScriptButtonGroups,
       nativeChoicePanels,
       scriptBusy,
@@ -1055,6 +1104,9 @@ export const RoleplayMiniPanel = {
       uploadActorPortrait,
       saveCastMemberToLibrary,
       toggleStoryChoices,
+      sessionPresetRevision,
+      callPresetAction,
+      refreshSessionState,
       openNovelReader,
       itemTestId,
       detailTestId,
@@ -1095,6 +1147,16 @@ export const RoleplayMiniPanel = {
           <ActionButton
             v-if="isActiveTavern || isActiveNovel"
             size="sm"
+            :variant="presetDrawerOpen ? 'secondary' : 'ghost'"
+            :aria-expanded="String(presetDrawerOpen)"
+            data-testid="kt-rp-mini-preset-toggle"
+            @click="presetDrawerOpen = !presetDrawerOpen"
+          >
+            {{ t('presetMiniToggleBtn') }}
+          </ActionButton>
+          <ActionButton
+            v-if="isActiveTavern || isActiveNovel"
+            size="sm"
             :variant="enableStoryChoices ? 'secondary' : 'ghost'"
             :aria-pressed="String(enableStoryChoices)"
             :disabled="storyChoicesBusy"
@@ -1123,6 +1185,22 @@ export const RoleplayMiniPanel = {
             {{ playWindowExpanded ? t('playWindowRestoreBtn') : t('playWindowExpandBtn') }}
           </ActionButton>
         </div>
+      </div>
+
+      <div
+        v-if="(isActiveTavern || isActiveNovel) && presetDrawerOpen"
+        class="ktrp-mini-section ktrp-mini-preset-drawer"
+        data-testid="kt-rp-mini-preset-drawer"
+      >
+        <PresetControls
+          :key="'mini-preset:' + tavernScopeKey"
+          :preset="state.preset || null"
+          :preset-revision="sessionPresetRevision"
+          :call-action="callPresetAction"
+          :refresh-session="refreshSessionState"
+          :disabled="false"
+          compact
+        />
       </div>
 
       <div

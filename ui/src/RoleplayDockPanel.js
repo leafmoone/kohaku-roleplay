@@ -17,7 +17,10 @@ import {
   normalizeStateFields,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
+  preserveFresherPresetSlice,
   projectNovelView,
+  resolveSessionPresetRevision,
+  shouldApplyPresetStateReply,
 } from "./helpers.js";
 import { CardMediaGallery } from "./CardMediaGallery.js";
 import { CardWebPanel } from "./CardWebPanel.js";
@@ -28,6 +31,7 @@ import { MvuPanel } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PortraitFrame } from "./PortraitFrame.js";
+import { PresetControls } from "./PresetControls.js";
 import { RoleplayHeaderSummary } from "./RoleplayHeaderSummary.js";
 import { StateFieldsView } from "./StateFieldsView.js";
 import { TelemetryPanel } from "./TelemetryPanel.js";
@@ -72,6 +76,7 @@ export const RoleplayDockPanel = {
     NativePanels,
     NovelReaderModalHost,
     PortraitFrame,
+    PresetControls,
     RoleplayHeaderSummary,
     StateFieldsView,
     TelemetryPanel,
@@ -213,6 +218,23 @@ export const RoleplayDockPanel = {
     watch(memoryScopeKey, () => {
       memoryScopeGen += 1;
     });
+    const presetScopeKey = computed(() =>
+      JSON.stringify([
+        session.value?.id || "",
+        creature.value?.id || creature.value?.name || "",
+        mode.value,
+        state.value.cardId || "",
+      ]),
+    );
+    let presetScopeGen = 0;
+    watch(
+      presetScopeKey,
+      () => {
+        presetScopeGen += 1;
+      },
+      { flush: "sync" },
+    );
+    const sessionPresetRevision = computed(() => resolveSessionPresetRevision(state.value));
     const mvuPublicSignature = computed(() => {
       const selected = state.value.mvu?.selected;
       if (!Array.isArray(selected)) return "[]";
@@ -268,10 +290,14 @@ export const RoleplayDockPanel = {
     };
     const fetchPromptTelemetry = () => owner.call("get_prompt_telemetry", {});
     const applyStateReply = (res) => {
-      if (res && res.state && typeof res.state === "object") {
-        owner.state.value = res.state;
-      } else if (res && typeof res === "object" && typeof res.mode === "string") {
-        owner.state.value = res;
+      const candidate =
+        res && res.state && typeof res.state === "object"
+          ? res.state
+          : res && typeof res === "object" && typeof res.mode === "string"
+            ? res
+            : null;
+      if (candidate) {
+        owner.state.value = preserveFresherPresetSlice(owner.state.value, candidate);
       }
       return res;
     };
@@ -316,6 +342,33 @@ export const RoleplayDockPanel = {
       applyStateReply(await owner.call("upsert_objective", payload));
     const deleteObjective = async (payload) =>
       applyStateReply(await owner.call("delete_objective", payload));
+    const callPresetAction = async (action, payload) => {
+      const scopeSnap = presetScopeKey.value;
+      const genSnap = presetScopeGen;
+      const res = await owner.call(action, payload);
+      if (presetScopeGen !== genSnap || presetScopeKey.value !== scopeSnap) {
+        return null;
+      }
+      const candidate =
+        res && res.state && typeof res.state === "object"
+          ? res.state
+          : res && typeof res === "object" && typeof res.mode === "string"
+            ? res
+            : null;
+      if (candidate && shouldApplyPresetStateReply(owner.state.value, candidate)) {
+        owner.state.value = candidate;
+      }
+      return res;
+    };
+    const refreshSessionState = async () => {
+      const scopeSnap = presetScopeKey.value;
+      const genSnap = presetScopeGen;
+      const res = await owner.refresh();
+      if (presetScopeGen !== genSnap || presetScopeKey.value !== scopeSnap) {
+        return null;
+      }
+      return res;
+    };
     const callMemoryScoped = async (action, payload) => {
       const genSnap = memoryScopeGen;
       const scopeSnap = memoryScopeKey.value;
@@ -1228,6 +1281,14 @@ export const RoleplayDockPanel = {
       }
     }
 
+    function openPresetsTab() {
+      try {
+        openTab("kohaku-roleplay/presets");
+      } catch {
+        openLibraryTab();
+      }
+    }
+
     function openNovelReaderTab() {
       const sid = session.value?.id || "";
       const rawCreatures =
@@ -1309,6 +1370,9 @@ export const RoleplayDockPanel = {
       saveAuthorNote,
       upsertObjective,
       deleteObjective,
+      sessionPresetRevision,
+      callPresetAction,
+      refreshSessionState,
       fetchMemoryTables,
       initDefaultMemoryTables,
       saveMemoryTableSchema,
@@ -1368,6 +1432,7 @@ export const RoleplayDockPanel = {
       resumePendingScene,
       openLibraryTab,
       openWorldbooksTab,
+      openPresetsTab,
       openNovelReaderTab,
       openLibrarySettings,
     };
@@ -1384,6 +1449,15 @@ export const RoleplayDockPanel = {
             @click="openWorldbooksTab"
           >
             {{ t('openWorldbookLibraryBtn') }}
+          </ActionButton>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            icon="i-carbon-sliders"
+            data-testid="kt-rp-open-presets-btn"
+            @click="openPresetsTab"
+          >
+            {{ t('openPresetLibraryBtn') }}
           </ActionButton>
           <ActionButton
             size="sm"
@@ -1585,6 +1659,15 @@ export const RoleplayDockPanel = {
               </div>
             </div>
 
+            <PresetControls
+              :key="'novel-preset:' + tavernScopeKey"
+              :preset="state.preset || null"
+              :preset-revision="sessionPresetRevision"
+              :call-action="callPresetAction"
+              :refresh-session="refreshSessionState"
+              :disabled="busy"
+            />
+
             <DirectorControls
               :key="'novel-dir:' + tavernScopeKey"
               :author-note="state.authorNote || null"
@@ -1778,6 +1861,15 @@ export const RoleplayDockPanel = {
             :rollback-mvu="rollbackMvu"
             :set-mvu-settings="setMvuSettings"
             :retry-mvu-fork="retryMvuFork"
+            :disabled="busy"
+          />
+
+          <PresetControls
+            :key="'tavern-preset:' + tavernScopeKey"
+            :preset="state.preset || null"
+            :preset-revision="sessionPresetRevision"
+            :call-action="callPresetAction"
+            :refresh-session="refreshSessionState"
             :disabled="busy"
           />
 

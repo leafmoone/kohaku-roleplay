@@ -7,6 +7,7 @@ const BREAKDOWN_KEYS = Object.freeze([
   { key: "staticHead", colorClass: "is-head", labelKey: "telemetrySegStaticHead" },
   { key: "history", colorClass: "is-history", labelKey: "telemetrySegHistory" },
   { key: "dynamicLore", colorClass: "is-lore", labelKey: "telemetrySegDynamicLore" },
+  { key: "presetTail", colorClass: "is-preset", labelKey: "telemetrySegPresetTail" },
   { key: "stateAndMvu", colorClass: "is-state", labelKey: "telemetrySegStateMvu" },
   { key: "memoryTables", colorClass: "is-memory", labelKey: "telemetrySegMemoryTables" },
   {
@@ -111,6 +112,12 @@ export const TelemetryPanel = {
         : null,
     );
 
+    const presetSnapshot = computed(() =>
+      detail.value && detail.value.preset && typeof detail.value.preset === "object"
+        ? detail.value.preset
+        : null,
+    );
+
     async function loadTelemetry() {
       if (typeof props.fetchTelemetry !== "function") return;
       const seq = ++loadSeq;
@@ -209,6 +216,7 @@ export const TelemetryPanel = {
       segments,
       loreEntries,
       mvuSnapshot,
+      presetSnapshot,
       loadTelemetry,
       toggleExpanded,
       sourceLabel,
@@ -335,6 +343,42 @@ export const TelemetryPanel = {
                 <span class="ktrp-telemetry-swatch" :class="seg.colorClass" aria-hidden="true" />
                 <span class="ktrp-telemetry-legend-label">{{ t(seg.labelKey) }}</span>
                 <span class="ktrp-telemetry-legend-val">{{ seg.tokens }} ({{ seg.percent }}%)</span>
+              </div>
+            </div>
+            <div
+              v-if="presetSnapshot"
+              class="ktrp-telemetry-preset-row"
+              data-testid="kt-rp-telemetry-preset"
+            >
+              <div class="ktrp-row-between">
+                <span class="ktrp-inline-actions">
+                  <span class="ktrp-telemetry-swatch is-preset" aria-hidden="true" />
+                  <span class="ktrp-label">{{ t('telemetryPresetTitle') }}</span>
+                  <strong class="ktrp-telemetry-preset-name" data-testid="kt-rp-telemetry-preset-name">
+                    {{ presetSnapshot.name }}
+                  </strong>
+                  <span v-if="Number.isInteger(presetSnapshot.revision)" class="ktrp-chip">
+                    rev {{ presetSnapshot.revision }}
+                  </span>
+                </span>
+                <span class="ktrp-chip-row">
+                  <span class="ktrp-chip ktrp-mono-chip" data-testid="kt-rp-telemetry-preset-head">
+                    {{
+                      t('telemetryPresetHeadStat', {
+                        tokens: presetSnapshot.headTokens ?? 0,
+                        count: presetSnapshot.activeHeadCount ?? 0,
+                      })
+                    }}
+                  </span>
+                  <span class="ktrp-chip ktrp-mono-chip" data-testid="kt-rp-telemetry-preset-tail">
+                    {{
+                      t('telemetryPresetTailStat', {
+                        tokens: presetSnapshot.tailTokens ?? 0,
+                        count: presetSnapshot.activeTailCount ?? 0,
+                      })
+                    }}
+                  </span>
+                </span>
               </div>
             </div>
           </div>

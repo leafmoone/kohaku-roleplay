@@ -7,6 +7,7 @@
 export const DEFAULT_MAX_CARD_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_WORLDBOOK_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_PRESET_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_NOVEL_MEDIA_BYTES = 8 * 1024 * 1024;
 
 export function validateWorldbookFile(file, maxBytes = DEFAULT_MAX_WORLDBOOK_BYTES) {
@@ -1224,4 +1225,286 @@ export function normalizeDefaultNarrator(rawDefault) {
     personality: typeof src.personality === "string" ? src.personality : "",
     examples: typeof src.examples === "string" ? src.examples : "",
   };
+}
+
+/**
+ * Validate a selected preset JSON file against type and byte budget limits.
+ */
+export function validatePresetFile(file, maxBytes) {
+  if (!file || typeof file.size !== "number") {
+    return { ok: false, code: "size" };
+  }
+  const limit = Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_MAX_PRESET_BYTES;
+  const name = String(file.name || "").toLowerCase();
+  const mime = String(file.type || "").toLowerCase();
+  const isJson = name.endsWith(".json") || mime === "application/json" || mime === "text/json";
+  if (!isJson) {
+    return { ok: false, code: "type" };
+  }
+  if (file.size <= 0 || file.size > limit) {
+    return { ok: false, code: "size" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Strip a trailing .json extension from an uploaded preset filename.
+ */
+export function stripPresetExtension(filename) {
+  const raw = String(filename || "").trim();
+  const stripped = raw.toLowerCase().endsWith(".json") ? raw.slice(0, -5).trim() : raw;
+  return (stripped || "Preset").slice(0, 120);
+}
+
+function nonNegativeInt(raw) {
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+}
+
+/**
+ * Normalize PresetDiagnostics payloads from preview_preset, preset_detail, or SessionPresetView.
+ */
+export function normalizePresetDiagnostics(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawIssueCounts =
+    raw.issueCounts && typeof raw.issueCounts === "object" && !Array.isArray(raw.issueCounts)
+      ? raw.issueCounts
+      : {};
+  const issueCounts = {};
+  for (const [code, count] of Object.entries(rawIssueCounts)) {
+    const cleanCode = typeof code === "string" ? code.trim() : "";
+    const cleanCount = nonNegativeInt(count);
+    if (cleanCode && cleanCount > 0) {
+      issueCounts[cleanCode] = cleanCount;
+    }
+  }
+  const ignoredExtensions = Array.isArray(raw.ignoredExtensions)
+    ? raw.ignoredExtensions.filter((ext) => typeof ext === "string" && ext.trim()).map((ext) => ext.trim())
+    : [];
+  return {
+    format: raw.format === "native" ? "native" : raw.format === "sillytavern" ? "sillytavern" : String(raw.format || ""),
+    totalEntries: nonNegativeInt(raw.totalEntries),
+    importedBlocks: nonNegativeInt(raw.importedBlocks),
+    skippedMarkers: nonNegativeInt(raw.skippedMarkers),
+    skippedEmpty: nonNegativeInt(raw.skippedEmpty),
+    flaggedBlocks: nonNegativeInt(raw.flaggedBlocks),
+    skippedFlagged: nonNegativeInt(raw.skippedFlagged),
+    cleanedMacroBlocks: nonNegativeInt(raw.cleanedMacroBlocks),
+    issueCounts,
+    ignoredExtensions,
+    ignoredSamplingParams: Boolean(raw.ignoredSamplingParams),
+  };
+}
+
+/**
+ * Normalize PresetGroup records into explicit UI descriptors without trimming opaque IDs.
+ */
+export function normalizePresetGroups(rawGroups) {
+  if (!Array.isArray(rawGroups)) return [];
+  const out = [];
+  for (const item of rawGroups) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const id = typeof item.id === "string" ? item.id : "";
+    if (!id.length) continue;
+    out.push({
+      id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
+      selectionMode: item.selectionMode === "single" ? "single" : "multi",
+      slot: item.slot === "head" ? "head" : "tail",
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalize PresetBlock records sorted stably by order without trimming opaque IDs.
+ */
+export function normalizePresetBlocks(rawBlocks) {
+  if (!Array.isArray(rawBlocks)) return [];
+  const out = [];
+  rawBlocks.forEach((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    const id = typeof item.id === "string" ? item.id : "";
+    if (!id.length) return;
+    const issues = Array.isArray(item.issues)
+      ? item.issues.filter((code) => typeof code === "string" && code.trim()).map((code) => code.trim())
+      : [];
+    const orderNum = Number(item.order);
+    out.push({
+      id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
+      content: typeof item.content === "string" ? item.content : "",
+      enabled: Boolean(item.enabled),
+      defaultEnabled: typeof item.defaultEnabled === "boolean" ? item.defaultEnabled : undefined,
+      slot: item.slot === "head" ? "head" : "tail",
+      groupId: typeof item.groupId === "string" ? item.groupId : "",
+      order: Number.isFinite(orderNum) ? orderNum : idx,
+      sourceRole: typeof item.sourceRole === "string" ? item.sourceRole.trim() : "",
+      issues,
+    });
+  });
+  out.sort((a, b) => a.order - b.order);
+  return out;
+}
+
+/**
+ * Group normalized preset blocks for a target slot ('tail' or 'head') preserving group order.
+ */
+export function groupPresetBlocksBySlot(groups, blocks, targetSlot) {
+  const slot = targetSlot === "head" ? "head" : "tail";
+  const slotBlocks = (Array.isArray(blocks) ? blocks : []).filter((blk) => blk.slot === slot);
+  if (!slotBlocks.length) return [];
+
+  const buckets = new Map();
+  const orderedGroups = [];
+  for (const grp of Array.isArray(groups) ? groups : []) {
+    if (grp.slot !== slot) continue;
+    if (!buckets.has(grp.id)) {
+      const entry = { ...grp, ungrouped: false, blocks: [] };
+      buckets.set(grp.id, entry);
+      orderedGroups.push(entry);
+    }
+  }
+
+  const ungroupedBlocks = [];
+  for (const blk of slotBlocks) {
+    const targetBucket = blk.groupId ? buckets.get(blk.groupId) : null;
+    if (targetBucket) {
+      targetBucket.blocks.push(blk);
+    } else {
+      ungroupedBlocks.push(blk);
+    }
+  }
+
+  const result = orderedGroups.filter((grp) => grp.blocks.length > 0);
+  if (ungroupedBlocks.length) {
+    result.push({
+      id: `__ungrouped_${slot}`,
+      name: "",
+      selectionMode: "multi",
+      slot,
+      ungrouped: true,
+      blocks: ungroupedBlocks,
+    });
+  }
+  return result;
+}
+
+/**
+ * Normalize a SessionPresetView object from plugin:roleplay ui_state without trimming opaque IDs.
+ */
+export function normalizeSessionPreset(rawPreset) {
+  if (!rawPreset || typeof rawPreset !== "object" || Array.isArray(rawPreset)) return null;
+  const presetId = typeof rawPreset.presetId === "string" ? rawPreset.presetId : "";
+  if (!presetId.length) return null;
+  const groups = normalizePresetGroups(rawPreset.groups);
+  const blocks = normalizePresetBlocks(rawPreset.blocks);
+  const activeHeadCount = Number.isInteger(rawPreset.activeHeadCount)
+    ? Math.max(0, rawPreset.activeHeadCount)
+    : blocks.filter((blk) => blk.slot === "head" && blk.enabled).length;
+  const activeTailCount = Number.isInteger(rawPreset.activeTailCount)
+    ? Math.max(0, rawPreset.activeTailCount)
+    : blocks.filter((blk) => blk.slot === "tail" && blk.enabled).length;
+  const defaultEnabled =
+    rawPreset.defaultEnabled && typeof rawPreset.defaultEnabled === "object" && !Array.isArray(rawPreset.defaultEnabled)
+      ? { ...rawPreset.defaultEnabled }
+      : null;
+  return {
+    presetId,
+    name: typeof rawPreset.name === "string" && rawPreset.name.trim() ? rawPreset.name.trim() : presetId,
+    revision: Number.isInteger(rawPreset.revision) ? rawPreset.revision : 1,
+    groups,
+    blocks,
+    defaultEnabled,
+    diagnostics: normalizePresetDiagnostics(rawPreset.diagnostics),
+    activeHeadCount,
+    activeTailCount,
+  };
+}
+
+/**
+ * Extract the monotonic session presetRevision when present on state or bound preset.
+ */
+export function extractExplicitPresetRevision(state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return null;
+  if (Number.isInteger(state.presetRevision) && state.presetRevision >= 0) {
+    return state.presetRevision;
+  }
+  if (
+    state.preset &&
+    typeof state.preset === "object" &&
+    Number.isInteger(state.preset.revision) &&
+    state.preset.revision >= 0
+  ) {
+    return state.preset.revision;
+  }
+  return null;
+}
+
+/**
+ * Resolve session-level monotonic presetRevision (defaulting to 0 when absent).
+ */
+export function resolveSessionPresetRevision(state) {
+  const rev = extractExplicitPresetRevision(state);
+  return rev === null ? 0 : rev;
+}
+
+/**
+ * Return false when nextState belongs to the same active mode as curState
+ * and carries a strictly lower session presetRevision (prevents out-of-order rollback).
+ */
+export function shouldApplyPresetStateReply(curState, nextState) {
+  if (!nextState || typeof nextState !== "object" || typeof nextState.mode !== "string") {
+    return false;
+  }
+  if (!curState || typeof curState !== "object" || curState.mode !== nextState.mode) {
+    return true;
+  }
+  const curRev = extractExplicitPresetRevision(curState);
+  const nextRev = extractExplicitPresetRevision(nextState);
+  if (curRev !== null && nextRev !== null && nextRev < curRev) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Preserve fresher preset / presetRevision slices on non-preset state replies
+ * so concurrent non-preset RPCs cannot roll back newer preset changes.
+ */
+export function preserveFresherPresetSlice(curState, nextState) {
+  if (!nextState || typeof nextState !== "object") return nextState;
+  if (!curState || typeof curState !== "object" || curState.mode !== nextState.mode) {
+    return nextState;
+  }
+  const curRev = extractExplicitPresetRevision(curState);
+  const nextRev = extractExplicitPresetRevision(nextState);
+  if (curRev !== null && nextRev !== null && nextRev < curRev) {
+    return {
+      ...nextState,
+      preset: curState.preset,
+      presetRevision: curRev,
+    };
+  }
+  return nextState;
+}
+
+/**
+ * Map a preset diagnostic issue code to a localized display label.
+ */
+export function formatPresetIssueLabel(t, code, count) {
+  switch (code) {
+    case "proprietary_macro":
+      return t("presetIssueProprietaryMacro", { count });
+    case "unsupported_macro":
+      return t("presetIssueUnsupportedMacro", { count });
+    case "script_dependency":
+      return t("presetIssueScriptDependency", { count });
+    case "tool_hijack":
+      return t("presetIssueToolHijack", { count });
+    case "template_syntax":
+      return t("presetIssueTemplateSyntax", { count });
+    default:
+      return t("presetIssueUnknown", { code, count });
+  }
 }

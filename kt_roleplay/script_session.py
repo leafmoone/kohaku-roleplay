@@ -13,6 +13,7 @@ from .card_scripts import (
 )
 from .mvu_history import journal
 from .mvu_patch import json_equal
+from .presets import same_tavern_inputs
 from .script_tool import CardScriptError, effective_buttons, run_card_script
 
 
@@ -72,6 +73,8 @@ class ScriptSession:
     async def fire(self, event: str, *, sequence: int | None = None, script_id: str | None = None,
                    args: JsonValue = None) -> None:
         async with self.lock:
+            binding = self.host.binding
+            store = binding.session_store if binding else None
             record, play = self.host.script_record()
             scripts = approved(play.scripts, play.script_state) if play.mvu is not None else []
             if not scripts:
@@ -120,7 +123,9 @@ class ScriptSession:
                     errors[script.id] = str(exc)
             if script_id is not None and not handled:
                 raise CardScriptError("The script has no compatible handler for this action")
-            if self.host._record() != record:
+            latest = self.host._record()
+            if (self.host.binding is not binding or not binding or binding.session_store is not store
+                    or latest is None or not same_tavern_inputs(record, latest)):
                 if script_id is not None:
                     raise CardScriptError("The tavern changed while the script ran; try again")
                 return
@@ -131,9 +136,7 @@ class ScriptSession:
                 mvu = journal(mvu, values, source)
                 if event == 'tool':
                     mvu = mvu.model_copy(update={'settled_turn': self.host._script_turn_index()})
-            self.host._save(play.model_copy(update={
-                "mvu": mvu,
-                "script_state": old.model_copy(update={"seen": seen, "issues": errors, "mvu_listeners": listeners,
-                                                       'inactive_events': inactive, 'appended_buttons': published}),
-            }).model_dump())
+            updated = old.model_copy(update={"seen": seen, "issues": errors, "mvu_listeners": listeners,
+                                              'inactive_events': inactive, 'appended_buttons': published})
+            self.host._save({**latest, 'mvu': mvu.model_dump(), 'script_state': updated.model_dump()})
             self.host.ui_emit("state", self.host.ui_state())

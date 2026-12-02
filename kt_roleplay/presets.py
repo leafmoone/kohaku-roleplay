@@ -1,0 +1,475 @@
+"""Plain-text style presets. Source roles and diagnostics are metadata only."""
+
+import json
+import re
+from collections import Counter
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .errors import CardError
+
+MAX_PRESET_BYTES = 4 * 1024 * 1024
+BUILTIN_IMMERSIVE_ID = '__builtin_immersive__'
+BUILTIN_MINIMAL_ID = '__builtin_roleplay_free__'
+Slot = Literal['head', 'tail']
+Format = Literal['native', 'sillytavern']
+PresetIssueCode = Literal['proprietary_macro', 'script_dependency', 'tool_hijack', 'template_syntax', 'unsupported_macro']
+Key = Annotated[str, Field(min_length=1)]
+Revision = Annotated[int, Field(ge=1)]
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', frozen=True)
+
+
+class PresetGroup(Model):
+    id: Key
+    name: Key
+    selectionMode: Literal['single', 'multi'] = 'multi'
+    slot: Slot
+
+
+class PresetBlock(Model):
+    id: Key
+    name: Key
+    content: str
+    enabled: bool = True
+    slot: Slot
+    groupId: Key
+    order: int = 0
+    sourceRole: Literal['system', 'assistant', 'user'] = 'user'
+    issues: list[PresetIssueCode] = Field(default_factory=list)
+
+
+class PresetDiagnostics(Model):
+    format: Format = 'native'
+    totalEntries: int = 0
+    importedBlocks: int = 0
+    skippedMarkers: int = 0
+    skippedEmpty: int = 0
+    flaggedBlocks: int = 0
+    skippedFlagged: int = 0
+    cleanedMacroBlocks: int = 0
+    issueCounts: dict[PresetIssueCode, int] = Field(default_factory=dict)
+    ignoredExtensions: list[str] = Field(default_factory=list)
+    ignoredSamplingParams: bool = False
+
+
+class PresetContent(Model):
+    name: Key
+    groups: list[PresetGroup]
+    blocks: list[PresetBlock]
+    diagnostics: PresetDiagnostics = Field(default_factory=PresetDiagnostics)
+
+    @model_validator(mode='after')
+    def check_structure(self) -> Self:
+        groups = {g.id: g for g in self.groups}
+        if len(groups) != len(self.groups) or len({b.id for b in self.blocks}) != len(self.blocks):
+            raise ValueError('Preset group and block identifiers must be unique')
+        selected = set()
+        for b in self.blocks:
+            if b.groupId not in groups or groups[b.groupId].slot != b.slot:
+                raise ValueError('Each preset block needs a group in the same slot')
+            if b.enabled and groups[b.groupId].selectionMode == 'single':
+                if b.groupId in selected:
+                    raise ValueError('A single-selection group cannot enable multiple blocks')
+                selected.add(b.groupId)
+        return self
+
+
+class PresetDocument(PresetContent):
+    schemaVersion: Literal[1] = 1
+    description: str = ''
+
+
+class SessionPreset(PresetContent):
+    presetId: Key
+    revision: Revision = 1
+    defaultEnabled: dict[str, bool] = Field(default_factory=dict)
+
+    def view(self):
+        return {**self.model_dump(), **active_counts(self.blocks)}
+
+
+class PresetSummary(Model):
+    id: str
+    name: str
+    description: str
+    builtIn: bool
+    format: Format
+    totalBlocks: int
+    headBlocks: int
+    tailBlocks: int
+    flaggedBlocks: int
+
+
+class BindSessionPreset(Model):
+    presetId: Key | None
+    expectedRevision: int = Field(ge=0)
+
+
+class TogglePresetBlock(Model):
+    blockId: Key
+    enabled: bool
+    expectedRevision: int = Field(ge=0)
+
+
+class ResetPresetBlocks(Model):
+    expectedRevision: int = Field(ge=0)
+
+
+_MARKERS = {'chatHistory', 'charDescription', 'charPersonality', 'scenario', 'personaDescription',
+            'worldInfoBefore', 'worldInfoAfter', 'dialogueExamples'}
+_SAMPLING = {'temperature', 'top_p', 'top_k', 'frequency_penalty', 'presence_penalty', 'assistant_prefill',
+             'continue_prefill', 'min_p', 'top_a', 'seed', 'n', 'repetition_penalty', 'max_tokens',
+             'openai_max_context', 'openai_max_tokens', 'reasoning_effort'}
+_SPECIAL = re.compile(r'\{\{\s*(?://|trim\s*\}\})', re.IGNORECASE)
+_BRACE = re.compile(r'\{\{|\}\}')
+_MACRO = re.compile(r'<<<\|(?:(?!>>>|<<<\|)[^\r\n])*>>>|<\|[a-zA-Z0-9_:-]+\|>')
+_SCRIPT = re.compile(r'<script\b|SPreset|TavernHelper|tavern_helper|ToolBindings|window\.top|localStorage', re.IGNORECASE)
+_TOOL = re.compile(r'<run_tool_replacement\b|\bdummy[\s_-]+(?:reply[\s_-]+tool|tool[\s_-]+reply)\b|\breply[\s_-]+(?:dummy[\s_-]+tool|tool[\s_-]+dummy)\b', re.IGNORECASE)
+
+
+def _section_divider(title: str) -> str:
+    title = title.strip()
+    for delimiter in ('--', '=='):
+        if title.startswith(delimiter) and title.endswith(delimiter):
+            return title.strip(delimiter[0]).strip()
+    return ''
+
+
+def _divider(title: str) -> str:
+    if label := _section_divider(title):
+        return label
+    title = title.strip()
+    return title[1:-1].strip() if title.startswith('【') and title.endswith('】') else ''
+
+
+def _st_macros(text: str):
+    """Yield complete outer macro spans without interpreting their arguments."""
+    depth = start = 0
+    for token in _BRACE.finditer(text):
+        if token[0] == '{{':
+            if not depth:
+                start = token.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if not depth:
+                yield start, token.end()
+    if depth and _SPECIAL.match(text, start):
+        raise CardError('Unclosed SillyTavern preset comment')
+
+
+def _substitute_macros(text: str, names: dict[str, str], *, strip_unknown: bool = False) -> str:
+    parts = []
+    pos = 0
+    for start, end in _st_macros(text):
+        token = text[start:end]
+        replacement = '' if _SPECIAL.match(token) else names.get(token, '' if strip_unknown else token)
+        parts.extend((text[pos:start], replacement))
+        pos = end
+    return ''.join(parts) + text[pos:]
+
+
+def _plain(text: str) -> str:
+    return _substitute_macros(text, {}).strip()
+
+
+def _issues(block: PresetBlock, text: str) -> list[PresetIssueCode]:
+    found: list[PresetIssueCode] = []
+    if '<|' in text:
+        found.append('proprietary_macro')
+    if (_SCRIPT.search(text) or _SCRIPT.search(block.name) or _SCRIPT.search(block.id)
+            or len(text) > 2000 and text.startswith('{') and text.endswith('}')):
+        found.append('script_dependency')
+    if _TOOL.search(text):
+        found.append('tool_hijack')
+    if '<%' in text and '%>' in text:
+        found.append('template_syntax')
+    if any(text[start:end] not in ('{{char}}', '{{user}}') for start, end in _st_macros(text)):
+        found.append('unsupported_macro')
+    return found
+
+
+def _canonical_ids(entries: object, field: str) -> tuple[list[dict], dict[str, str]]:
+    if not isinstance(entries, list):
+        raise CardError('Expected an array of preset entries')
+    ids = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(key := entry.get(field), str) or not key.strip():
+            raise CardError('Each preset entry needs a non-blank identifier')
+        ids.append(key)
+    reserved = {key.strip() for key in ids}
+    uses: Counter[str] = Counter()
+    aliases: dict[str, str] = {}
+    result = []
+    for entry, raw in zip(entries, ids, strict=True):
+        base = raw.strip()
+        uses[base] += 1
+        key = base
+        if uses[base] > 1:
+            while (key := f'{base}_{uses[base]}') in reserved:
+                uses[base] += 1
+        # An exact source spelling wins; genuinely duplicate references select the first entry.
+        aliases.setdefault(raw, key)
+        result.append({**entry, field: key})
+    for entry in result:
+        aliases.setdefault(entry[field], entry[field])
+    return result, aliases
+
+
+def _ref(key: object, aliases: dict[str, str]) -> str:
+    if not isinstance(key, str) or not key.strip():
+        raise CardError('Expected a non-blank preset reference')
+    return aliases.get(key, aliases.get(key.strip(), key.strip()))
+
+
+def _native(source: dict, name: str) -> PresetDocument:
+    groups, aliases = _canonical_ids(source.get('groups'), 'id')
+    blocks, _ = _canonical_ids(source.get('blocks'), 'id')
+    for block in blocks:
+        block['groupId'] = _ref(block.get('groupId'), aliases)
+    return PresetDocument.model_validate({**source, 'name': name, 'groups': groups, 'blocks': blocks})
+
+
+def _ordered_prompts(source: dict) -> tuple[list[dict], int]:
+    prompts = source.get('prompts')
+    if not isinstance(prompts, list):
+        raise CardError('Expected a native v1 preset or SillyTavern prompts array')
+    prompts, aliases = _canonical_ids(prompts, 'identifier')
+    if 'prompt_order' not in source:
+        return prompts, len(prompts)
+    by_id = {p['identifier']: p for p in prompts}
+    orders = source['prompt_order']
+    if not isinstance(orders, list) or any(not isinstance(row, dict) or not isinstance(row.get('order'), list) for row in orders):
+        raise CardError('Invalid SillyTavern prompt_order')
+    active = max(orders, key=lambda row: (row.get('character_id') == 100001, len(row['order'])), default={'order': []})
+    sequence = []
+    seen = set()
+    for ref in active['order']:
+        if not isinstance(ref, dict):
+            raise CardError('Invalid SillyTavern prompt order reference')
+        key = _ref(ref.get('identifier'), aliases)
+        if key in seen:
+            continue
+        seen.add(key)
+        if key in by_id:
+            prompt = by_id[key]
+            sequence.append({**prompt, 'enabled': ref.get('enabled', prompt.get('enabled', True))})
+        elif key in _MARKERS:
+            sequence.append({'identifier': key, 'marker': True})
+    # Keep unplaced templates available for inspection, never active by default.
+    placed = len(sequence)
+    sequence.extend({**p, 'enabled': False} for key, p in by_id.items() if key not in seen)
+    return sequence, placed
+
+
+def _from_st(source: dict, name: str) -> PresetDocument:
+    groups: dict[str, PresetGroup] = {}
+    blocks = []
+    sequence, placed = _ordered_prompts(source)
+    slot: Slot = 'head'
+    group_id, group_name = 'head', 'Head'
+    markers = empty = 0
+    for i, p in enumerate(sequence):
+        if i == placed:
+            slot, group_id, group_name = 'tail', 'tail', 'Tail'
+        key = p['identifier']
+        if p.get('marker') is True or key in _MARKERS:
+            markers += 1
+            if key == 'chatHistory':
+                slot, group_id, group_name = 'tail', 'tail', 'Tail'
+            continue
+        title, body = p.get('name') or key, p.get('content', '')
+        if not isinstance(body, str) or not isinstance(title, str):
+            raise CardError('Preset names and prompt content must be text')
+        body = _plain(body)
+        section_label = _section_divider(title)
+        if section_label:
+            group_id, group_name = f'divider_{i}', section_label
+            if not body or body == title.strip() or _section_divider(body):
+                empty += 1
+                continue
+        elif not body:
+            empty += 1
+            if label := _divider(title):
+                group_id, group_name = f'divider_{i}', label
+            continue
+        if group_id not in groups:
+            groups[group_id] = PresetGroup(id=group_id, name=group_name, slot=slot)
+        role = p.get('role')
+        source_role: Literal['system', 'assistant', 'user'] = role if role in ('system', 'assistant', 'user') else 'system'
+        enabled = True if p.get('enabled') is None else bool(p.get('enabled'))
+        blocks.append(PresetBlock(id=key, name=title, content=body, enabled=enabled,
+                                  groupId=group_id, slot=slot, order=i, sourceRole=source_role))
+    extensions = source.get('extensions', {})
+    if not isinstance(extensions, dict):
+        raise CardError('Preset extensions must be an object')
+    diag = PresetDiagnostics(format='sillytavern', totalEntries=len(sequence), skippedMarkers=markers,
+                             skippedEmpty=empty, ignoredExtensions=sorted(extensions),
+                             ignoredSamplingParams=bool(_SAMPLING.intersection(source)))
+    raw_desc = source.get('description')
+    description = raw_desc if isinstance(raw_desc, str) else ''
+    return PresetDocument(name=name, description=description,
+                          groups=list(groups.values()), blocks=blocks, diagnostics=diag)
+
+
+def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) -> PresetDocument:
+    if not 0 < len(original) <= MAX_PRESET_BYTES:
+        raise CardError('Choose a non-empty JSON preset no larger than 4 MiB')
+    try:
+        source = json.loads(original.decode('utf-8-sig'))
+        json.dumps(source, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise CardError('Preset must be UTF-8 JSON with finite numbers and valid Unicode') from exc
+    if not isinstance(source, dict):
+        raise CardError('Preset root must be an object')
+    name = re.sub(r'\.json$', '', name.strip(), flags=re.IGNORECASE).strip()
+    if not name and isinstance(embedded := source.get('name'), str):
+        name = embedded.strip()
+    if not name or len(name) > 200 or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in name):
+        raise CardError('Expected a visible preset file name (1–200 characters)')
+    if 'schemaVersion' in source:
+        if type(source['schemaVersion']) is not int or source['schemaVersion'] != 1:
+            raise CardError('Unsupported native preset schema version')
+        doc = _native(source, name)
+        diag = PresetDiagnostics(totalEntries=len(doc.blocks))
+    else:
+        doc = _from_st(source, name)
+        diag = doc.diagnostics
+    kept = []
+    counts: Counter[PresetIssueCode] = Counter()
+    flagged = skipped = cleaned = 0
+    empty = diag.skippedEmpty
+    for block in doc.blocks:
+        text = _plain(block.content) if diag.format == 'native' else block.content
+        if not text:
+            empty += 1
+            continue
+        issues = _issues(block, text)
+        counts.update(issues)
+        flagged += bool(issues)
+        enabled = block.enabled and not {'script_dependency', 'tool_hijack'}.intersection(issues)
+        if issues and clean_only:
+            if set(issues) <= {'proprietary_macro', 'unsupported_macro'}:
+                text = _substitute_macros(_MACRO.sub('', text), {'{{char}}': '{{char}}', '{{user}}': '{{user}}'}, strip_unknown=True).strip()
+                remaining = _issues(block, text)
+                counts.update(k for k in remaining if k not in issues)
+                if not remaining and any(ch.isalnum() for ch in text):
+                    cleaned += 1
+                    issues = []
+            if issues:
+                skipped += 1
+                continue
+        kept.append(block.model_copy(update={'content': text, 'issues': issues, 'enabled': enabled}))
+    used = {b.groupId for b in kept}
+    return doc.model_copy(update={'blocks': kept, 'groups': [g for g in doc.groups if g.id in used],
+        'diagnostics': diag.model_copy(update={'issueCounts': dict(counts), 'flaggedBlocks': flagged,
+            'skippedFlagged': skipped, 'skippedEmpty': empty, 'cleanedMacroBlocks': cleaned, 'importedBlocks': len(kept)})})
+
+
+def export_preset_st_json(doc: PresetDocument) -> bytes:
+    prompts = []
+    occupied = {b.id for b in doc.blocks}
+    for slot in ('head', 'tail'):
+        if slot == 'tail':
+            for key, name in [('charDescription', 'Char Description'), ('chatHistory', 'Chat History')]:
+                prompts.append({'identifier': key, 'name': name, 'role': 'system', 'marker': True, 'enabled': True})
+        for block in sorted((b for b in doc.blocks if b.slot == slot), key=lambda b: b.order):
+            key = block.id
+            if key in _MARKERS:
+                while key in occupied:
+                    key = 'block:' + key
+                occupied.add(key)
+            prompts.append({'identifier': key, 'name': block.name, 'content': block.content, 'enabled': block.enabled,
+                            'role': block.sourceRole, 'marker': False})
+    order = [{'identifier': p['identifier'], 'enabled': p['enabled']} for p in prompts]
+    payload = {'name': doc.name, 'description': doc.description, 'prompts': prompts,
+               'prompt_order': [{'character_id': 100001, 'order': order}]}
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+    if len(raw) > MAX_PRESET_BYTES:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(raw) > MAX_PRESET_BYTES:
+            raise CardError('Even compact SillyTavern export exceeds the 4 MiB preset limit')
+    return raw
+
+
+def active_counts(blocks: list[PresetBlock]) -> dict[str, int]:
+    return {'activeHeadCount': sum(b.enabled and b.slot == 'head' for b in blocks),
+            'activeTailCount': sum(b.enabled and b.slot == 'tail' for b in blocks)}
+
+
+def render_preset_slots(preset: SessionPreset, *, char_name: str, player_name: str) -> tuple[str, str, dict[str, int]]:
+    parts: dict[Slot, list[str]] = {'head': [], 'tail': []}
+    names = {'{{char}}': char_name, '{{user}}': player_name}
+    for block in sorted((b for b in preset.blocks if b.enabled), key=lambda b: b.order):
+        parts[block.slot].append(_substitute_macros(block.content, names).strip())
+    return '\n\n'.join(parts['head']), '\n\n'.join(parts['tail']), active_counts(preset.blocks)
+
+
+def same_tavern_inputs(before: dict, after: dict) -> bool:
+    ignored = {'preset', 'preset_revision'}
+    return (before.keys() - ignored == after.keys() - ignored
+            and all(value == after[key] for key, value in before.items() if key not in ignored))
+
+
+def preset_state(preset: SessionPreset | None, revision: int) -> tuple[SessionPreset | None, int]:
+    """Read pre-counter snapshots without ever moving a session's revision backwards."""
+    if type(revision) is not int or revision < 0:
+        raise ValueError('Invalid saved session preset revision')
+    if preset is not None:
+        revision = max(revision, preset.revision)
+        if preset.revision != revision:
+            preset = preset.model_copy(update={'revision': revision})
+    return preset, revision
+
+
+def apply_block_toggle(preset: SessionPreset, block_id: str, enabled: bool) -> SessionPreset:
+    block = next((b for b in preset.blocks if b.id == block_id), None)
+    if block is None:
+        raise ValueError('Unknown preset block')
+    exclusive = enabled and any(g.id == block.groupId and g.selectionMode == 'single' for g in preset.groups)
+    blocks = [b.model_copy(update={'enabled': enabled if b.id == block_id else False})
+              if b.id == block_id or (exclusive and b.groupId == block.groupId) else b for b in preset.blocks]
+    return preset.model_copy(update={'blocks': blocks, 'revision': preset.revision + 1})
+
+
+def _builtin(name, description, definitions) -> PresetDocument:
+    groups, blocks = [], []
+    for gid, label, mode, slot, entries in definitions:
+        groups.append(PresetGroup(id=gid, name=label, selectionMode=mode, slot=slot))
+        for key, title, enabled, content in entries:
+            blocks.append(PresetBlock(id=key, name=title, content=content, enabled=enabled, slot=slot, groupId=gid, order=len(blocks)))
+    return PresetDocument(name=name, description=description, groups=groups, blocks=blocks,
+                          diagnostics=PresetDiagnostics(totalEntries=len(blocks), importedBlocks=len(blocks)))
+
+
+def builtin_presets() -> dict[str, PresetDocument]:
+    return {
+        BUILTIN_IMMERSIVE_ID: _builtin('沉浸文学标准', '以人物所见所感推进叙事，文风、创作边界和篇幅可独立调整。', [
+            ('foundation', '叙事基准', 'multi', 'head', [
+                ('base_immersion', '沉浸叙事', True, '让事件在场景里发生。写出人物手上正在做的事，让地点、声音与动作交代变化。'),
+                ('base_boundaries', '角色与读者边界', True, '以既定人物、场景事实和读者选择为基础。人物根据自己的处境回应，叙述不替读者决定下一步。')]),
+            ('style', '文风选择', 'single', 'tail', [
+                ('style_literary', '克制电影感与五感白描', True, '让镜头跟随动作。选择一两个视线或听觉能捕捉的细节，以白描呈现转折。'),
+                ('style_light_novel', '轻快对话流与节奏留白', False, '用短句和富于声口的对白接住节拍，在话音之间给动作和停顿留白。'),
+                ('style_atmospheric', '细腻心理与古典氛围描写', False, '以环境的光影、声息承接心绪，细写人物欲言又止之处。'),
+                ('style_noir', '冷峻克制硬派叙事', False, '措辞冷静直接，让动作的代价和对话里的回避显出冲突。')]),
+            ('rules', '创作控制', 'multi', 'tail', [
+                ('rule_no_cliche', '禁 AI 套话与强行升华', True, '删去万能比喻和总结式升华，让最后一个动作或细节自然收束。'),
+                ('rule_no_godmode', '严格防抢话', True, '不代写读者的对白、决定和未表达的意图；在需要选择处停下。'),
+                ('rule_no_omniscience', '信息边界与防全知', False, '区分亲眼所见、转述和猜测，不让角色知道感知范围之外的事实。'),
+                ('rule_grounded_emotion', '情绪克制与活人感', False, '用符合关系和场合的小动作、犹豫或自我修正呈现情绪。')]),
+            ('pacing', '篇幅节奏', 'single', 'tail', [
+                ('pacing_balanced', '适中篇幅', True, '围绕本轮最重要的一次变化展开，在新的回应机会处停笔。'),
+                ('pacing_concise', '紧凑快节奏', False, '快速进入行动，略过重复背景，用少量段落推进一拍。'),
+                ('pacing_detailed', '细致长镜头', False, '放慢关键瞬间，展开连续动作与感官变化，不提前跳到结果。')])]),
+        BUILTIN_MINIMAL_ID: _builtin('自由演绎基础', '保留角色与读者的分工，其余写法由本局决定。', [
+            ('foundation', '叙事基准', 'multi', 'head', [('base_free', '自由演绎', True, '依据场景与人物自由演绎，给读者留下回应的空间。')]),
+            ('rules', '创作控制', 'multi', 'tail', [('rule_no_godmode', '严格防抢话', False, '不代写读者的决定或对白。')])])}
+
+
+def get_builtin_preset(preset_id: str) -> PresetDocument | None:
+    return builtin_presets().get(preset_id)

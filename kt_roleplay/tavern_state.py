@@ -18,6 +18,7 @@ from .mvu import MvuInit
 from .opening_page_library import CALLBACK_RUNTIME, OpeningPageIssue, OpeningPageRuntime
 from .panels import NativePanel
 from .portraits import PortraitRule
+from .presets import SessionPreset
 from .projections import Player
 from .script_session import SessionScripts
 from .worldbook_library import WorldbookReference
@@ -31,6 +32,7 @@ class Play(Arguments):
     cardId: str
     player: Player
     greetingIndex: int = Field(ge=0)
+    presetId: str | None = Field(default=None, min_length=1)
     worldbookId: str | None = Field(default=None, min_length=1)
     enableStoryChoices: bool = True
     enableCardScripts: bool = False
@@ -70,6 +72,8 @@ def normalize_saved_tavern_record(record):
 
 
 class TavernSession(Arguments):
+    preset: SessionPreset | None = None
+    preset_revision: int = Field(default=0, ge=0)
     cardId: str
     card: CardFields
     player: Player

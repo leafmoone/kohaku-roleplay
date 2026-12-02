@@ -46,6 +46,7 @@ from .novel import (
     split_choices,
 )
 from .paths import library_dir
+from .preset_library import PresetNotFound, default_preset_for_card, preset_for_session
 from .runtime import RoleplayPlugin
 from .tavern_opening import resolve_tavern_worldbook
 from .tavern_state import Arguments, Play
@@ -64,6 +65,7 @@ StudioDep = Annotated[Studio, Depends(studio)]
 
 
 class NovelStart(Arguments):
+    presetId: str | None = Field(default=None, min_length=1)
     cardIds: list[str] = Field(min_length=1, max_length=32)
     name: str | None = None
     narratorCardId: str | None = None
@@ -88,6 +90,15 @@ def _library_card(key: str):
         raise HTTPException(404, f"Character card not found: {key}") from exc
 
 
+async def _snapshot_preset(key: str | None):
+    if key is None:
+        return None
+    try:
+        return await to_thread(preset_for_session, library_dir(), key)
+    except PresetNotFound as exc:
+        raise HTTPException(404, 'The selected preset is no longer in the library') from exc
+
+
 @router.post("/taverns")
 async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
     card = _library_card(body.cardId)
@@ -97,6 +108,8 @@ async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
         book = resolve_tavern_worldbook(library_dir(), body)
     except WorldbookNotFound as exc:
         raise HTTPException(404, "The selected worldbook is no longer in the library") from exc
+    preset_id = body.presetId if 'presetId' in body.model_fields_set else await to_thread(default_preset_for_card, library_dir(), body.cardId)
+    preset = await _snapshot_preset(preset_id)
     try:
         creature = tavern_creature(card.gameplay_pack)
     except GameplayPackUnavailable as exc:
@@ -108,7 +121,8 @@ async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
         plugin = entry.agent.plugins.get_plugin("roleplay")
         if not isinstance(plugin, RoleplayPlugin) or plugin.mode != "tavern":
             raise OwnerArgumentError("The selected creature did not load the tavern plugin")
-        await plugin.ui_call("start_tavern", body.model_dump(exclude_unset=True), None, prepared_worldbook=book)
+        await plugin.ui_call("start_tavern", {**body.model_dump(exclude_unset=True), 'presetId': preset_id}, None,
+                             prepared_worldbook=book, prepared_preset=preset)
         return {"sessionId": sid, "creatureId": entry.creature_id}
     except Exception:
         await host.sessions.end(sid)
@@ -145,6 +159,7 @@ async def novel_media(session_id: str, actor: str, key: str, host: StudioDep) ->
 async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) -> dict[str, str]:
     directory = library_dir()
     cards = [(key, _library_card(key)) for key in body.cardIds]
+    preset = await _snapshot_preset(body.presetId)
     player_name = body.playerName.strip() or "主角"
     root_name = "旁白视角" if body.playerMode == "director" else clean_node_name(player_name, "主角")
     if root_name in RESERVED_ACTORS:
@@ -183,7 +198,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
     try:
         root = host.sessions.find_creature(sid, session.creatures[0]["creature_id"])
         plugin = root.agent.plugins.get_plugin("roleplay")
-        if not isinstance(plugin, RoleplayPlugin) or plugin.mode != "novel":
+        if not isinstance(plugin, RoleplayPlugin) or plugin.mode != "novel" or plugin.novel is None:
             raise OwnerArgumentError("Director was not loaded on the novel root")
         if plugin.binding is None or plugin.binding.session_store is None:
             raise OwnerArgumentError("Director has no persistent session")
@@ -215,6 +230,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
         plugin.binding.set_state("novelSettings", settings.model_dump())
         plugin.binding.set_state("narrator", narrator.model_dump() if narrator else None)
         plugin.binding.set_state("novelWorldbooks", [book.model_dump() for book in books])
+        plugin.novel.save_preset(plugin.binding, preset, preset.revision if preset else 0)
         plugin.save_story(story)
         if chapters:
             await plugin.publish_opening(prologue)

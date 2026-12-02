@@ -117,6 +117,22 @@ from .play_controls import (
     remember_call,
 )
 from .portraits import chosen_key
+from .preset_library import (
+    PresetNotFound,
+    default_preset_for_card,
+    list_presets,
+    preset_for_session,
+)
+from .presets import (
+    BindSessionPreset,
+    ResetPresetBlocks,
+    SessionPreset,
+    TogglePresetBlock,
+    apply_block_toggle,
+    preset_state,
+    render_preset_slots,
+    same_tavern_inputs,
+)
 from .projections import (
     Persona,
     insert_roleplay_context,
@@ -822,10 +838,12 @@ class RoleplayPlugin(BasePlugin):
                 view["mediaPool"] = media_pool(self.binding, self.novel.members(self.binding))
                 view["revision"] = revision_view(self, self.story(), bool(view["isProcessing"]))
                 view.update(self._controls_view(self.story()))
+            elif self.mode == 'novel':
+                view.update(preset=None, presetRevision=0)
             return view
         record = self._record()
         if record is None:
-            return {"mode": self.mode, "active": False}
+            return {"mode": self.mode, "active": False, **({'preset': None, 'presetRevision': 0} if self.mode == 'tavern' else {})}
         if self.mode == "persona":
             return {"mode": self.mode, "active": True, **Attach.model_validate(record).model_dump()}
         play = TavernSession.model_validate(record)
@@ -880,7 +898,11 @@ class RoleplayPlugin(BasePlugin):
         return view
 
     def _controls_view(self, state) -> dict:
+        preset, revision = (self.novel.preset_state(self.binding) if self.novel else
+                            preset_state(state.preset, state.preset_revision))
         return {
+            'preset': preset.view() if preset else None,
+            'presetRevision': revision,
             "objectives": [item.model_dump() for item in state.objectives],
             "authorNote": state.author_note.model_dump(),
             "recentDice": recent_dice(self),
@@ -917,11 +939,53 @@ class RoleplayPlugin(BasePlugin):
             raise OwnerArgumentError(f'Legacy plugin {call.pluginId} is no longer enabled in this tavern')
         return await to_thread(request_plugin, providers, call)
 
+    def _change_preset(self, action: str, args: dict[str, object]) -> None:
+        if not self.binding or self.binding.session_store is None or (record := self._record()) is None:
+            raise OwnerArgumentError('Start a persistent session before changing presets')
+        if self.novel:
+            current, revision = self.novel.preset_state(self.binding)
+        else:
+            play = TavernSession.model_validate(record)
+            current, revision = preset_state(play.preset, play.preset_revision)
+        request = (BindSessionPreset.model_validate(args) if action == 'bind_session_preset'
+                   else TogglePresetBlock.model_validate(args) if action == 'toggle_preset_block'
+                   else ResetPresetBlocks.model_validate(args))
+        if request.expectedRevision != revision:
+            raise OwnerArgumentError('Session preset revision changed; reload before editing')
+        next_revision = revision + 1
+        if isinstance(request, BindSessionPreset):
+            updated = preset_for_session(library_dir(), request.presetId, next_revision) if request.presetId else None
+        elif current is None:
+            raise OwnerArgumentError('Bind a session preset first')
+        elif isinstance(request, TogglePresetBlock):
+            try:
+                updated = apply_block_toggle(current, request.blockId, request.enabled)
+            except ValueError as exc:
+                raise OwnerArgumentError(str(exc)) from exc
+        else:
+            blocks = [b.model_copy(update={'enabled': current.defaultEnabled.get(b.id, b.enabled)}) for b in current.blocks]
+            updated = current.model_copy(update={'blocks': blocks, 'revision': next_revision})
+        # No await between the revision check and the write. A novel preference is not a chapter edit.
+        if self.novel:
+            self.novel.save_preset(self.binding, updated, next_revision)
+        else:
+            self._save({**record, 'preset': updated.model_dump() if updated else None, 'preset_revision': next_revision})
+
     async def ui_call(self, action: str, args: dict[str, object], context, *,
-                      prepared_worldbook: WorldbookSnapshot | None = None) -> dict[str, object] | None:
+                      prepared_worldbook: WorldbookSnapshot | None = None, prepared_preset: SessionPreset | None = None) -> dict[str, object] | None:
         if context is not None and context.multi_user:
             raise OwnerForbiddenError("Roleplay currently supports single-user KT hosts only")
         try:
+            if self.mode in ('tavern', 'novel') and action == 'list_library_presets':
+                if args:
+                    raise OwnerArgumentError('Listing presets takes no arguments')
+                presets, _ = await to_thread(list_presets, library_dir())
+                return {'presets': presets}
+            if self.mode in ('tavern', 'novel') and action in ('bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks'):
+                self._change_preset(action, args)
+                view = self.ui_state()
+                self.ui_emit('state', view)
+                return view
             if action in MEMORY_ACTIONS:
                 try:return await call_memory(self,action,args)
                 except ValueError as exc:raise OwnerArgumentError(str(exc)) from exc
@@ -1126,7 +1190,12 @@ class RoleplayPlugin(BasePlugin):
                     library_dir(), choice, card, prepared_worldbook=prepared_worldbook,
                     has_script_clock=lambda: self._script_turn_index() is not None, ensure_current=check_opening_target,
                 )
-                self._save(play.model_dump())
+                if prepared_preset is None:
+                    key = choice.presetId if 'presetId' in choice.model_fields_set else await to_thread(default_preset_for_card, library_dir(), choice.cardId)
+                    if key:
+                        prepared_preset = await to_thread(preset_for_session, library_dir(), key)
+                check_opening_target()
+                self._save(play.model_copy(update={'preset': prepared_preset, 'preset_revision': prepared_preset.revision if prepared_preset else 0}).model_dump())
                 if enable_scripts:
                     await self._scripts.fire("opening", sequence=0)
                 changes: dict[str,object] = {'web_panel_ready': True} if play.web_panel is not None else {}
@@ -1161,7 +1230,7 @@ class RoleplayPlugin(BasePlugin):
                 self._save(existing.model_copy(update=Notes.model_validate(args).model_dump()).model_dump())
             else:
                 raise OwnerArgumentError(f"Action {action!r} is not available in the current {self.mode} session")
-        except (ValidationError, CardError, CardNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, LegacyPluginError, SettlementRejected) as exc:
+        except (ValidationError, CardError, CardNotFound, PresetNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, LegacyPluginError, SettlementRejected) as exc:
             raise OwnerArgumentError(f"Invalid roleplay request: {exc}") from exc
         view = self.ui_state()
         self.ui_emit("state", view)
@@ -1307,7 +1376,14 @@ class RoleplayPlugin(BasePlugin):
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
         epoch = self._prompt_epoch
         trace = LoreTrace()
-        play = None
+        record = self._record()
+        play = TavernSession.model_validate(record) if self.mode == 'tavern' and record is not None else None
+        preset = None
+        if play:
+            preset, _ = preset_state(play.preset, play.preset_revision)
+        elif self.mode == 'novel' and self.novel and self.binding:
+            preset, _ = self.novel.preset_state(self.binding)
+        char_name = player_name = ''
         note = AuthorNote()
         segments = {"dynamicLore": "", "stateAndMvu": "", "objectivesAndDirector": "", "chaptersOrOther": "", "memoryTables": ""}
         if (active := self._script_turn()) is not None:
@@ -1317,7 +1393,8 @@ class RoleplayPlugin(BasePlugin):
                 message = history[-1]
                 if message.role == "user" and (message.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND:
                     await self._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()[:900]})
-        record = self._record()
+                    record = self._record()
+                    play = TavernSession.model_validate(record) if record is not None else None
         if self.novel:
             head = self.novel.prompt_head(self.binding)
             tail = self.novel.prompt_tail(self.binding)
@@ -1331,6 +1408,8 @@ class RoleplayPlugin(BasePlugin):
                 tail += chapters
                 messages = without_scene_images(messages)
                 settings = self.novel.settings(self.binding)
+                char_name = settings.narrator.name if settings.narrator else settings.title
+                player_name = settings.playerName
                 shelves = self.novel.worldbooks(self.binding)
                 timed = [
                     row.id for row in shelves if any(e.sticky_messages or e.cooldown_messages for e in row.book.entries)
@@ -1368,7 +1447,8 @@ class RoleplayPlugin(BasePlugin):
         elif self.mode == "persona":
             return mount_persona(messages, Attach.model_validate(record).persona)
         else:
-            play = TavernSession.model_validate(record)
+            assert play is not None
+            char_name, player_name = play.card.name, play.player.name
             messages = without_scene_images(messages)
             history = [_text(m) for m in messages if m.get("role") in ("user", "assistant")]
             sources: dict[Literal["lore", "worldbook"], LoreBook] = {}
@@ -1414,8 +1494,11 @@ class RoleplayPlugin(BasePlugin):
                 rendered, template_failures = await to_thread(
                     render_templates, authored + recursive, play.mvu.values if play.mvu else {}, play.player.name
                 )
-                if self._prompt_epoch is not epoch or self._record() != record:
+                latest = self._record()
+                if self._prompt_epoch is not epoch or latest is None or not same_tavern_inputs(record, latest):
                     raise PluginBlockError("Roleplay session changed while rendering the worldbook; retry this turn")
+                # Render with the captured preset but merge lore timers into the current save.
+                record = latest
             entries = []
             allowance = TEMPLATE_BOOK_BUDGET if has_templates else 2048
             remaining = allowance
@@ -1459,7 +1542,7 @@ class RoleplayPlugin(BasePlugin):
                 elif timing is not None:
                     activation.pop(kind, None)
             if activation != play.lore_activation:
-                self._save(play.model_copy(update={"lore_activation": activation}).model_dump())
+                self._save({**record, 'lore_activation': activation})
             static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids)
             head = tavern_static_context(play.card, play.player, play.notes, static_lore)
             if not play.enableStoryChoices:
@@ -1521,10 +1604,20 @@ class RoleplayPlugin(BasePlugin):
         if self._prompt_epoch is not epoch:
             raise PluginBlockError("The session stopped during prompt assembly")
         tail += segments['objectivesAndDirector'] + segments['memoryTables']
+        preset_info = None
+        if preset is not None:
+            base, live, counts = render_preset_slots(preset, char_name=char_name, player_name=player_name)
+            base = '\n\nRoleplay preset baseline directives:\n' + base if base else ''
+            live = '\n\nActive roleplay preset directives:\n' + live if live else ''
+            head += base
+            tail += live
+            segments['presetTail'] = live
+            preset_info = {'presetId': preset.presetId, 'name': preset.name, 'revision': preset.revision,
+                           'headTokens': _cost(base) if base else 0, 'tailTokens': _cost(live) if live else 0, **counts}
         self._note_ticket = self._note_key(note) if note.once and note.text else None
         previous = summary(self._prompt_telemetry)
         self._prompt_telemetry = snapshot(
-            self.mode, head, self._previous_head, messages, trace, mvu_summary(play), segments, _text
+            self.mode, head, self._previous_head, messages, trace, mvu_summary(play), segments, _text, preset_info=preset_info
         )
         self._previous_head = head
         if summary(self._prompt_telemetry) != previous:

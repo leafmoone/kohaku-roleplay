@@ -38,6 +38,7 @@ from .novel import (
     story_chapters,
 )
 from .portraits import PortraitRule, chosen_key, rules_for
+from .presets import SessionPreset, preset_state
 from .scene_tools import CheckScene, CommitScene, DispatchScene, ReportScene
 from .worldbook import LoreBook
 
@@ -187,6 +188,18 @@ class NovelBinding:
             seeded = {m.actor: sheet_from_fields(m.state_fields, story.card_values.get(m.actor, {})) for m in members if m.actor not in story.sheets}
             story = story.model_copy(update={"sheets": {**seeded, **story.sheets}})
         return story
+
+    def preset_state(self, binding) -> tuple[SessionPreset | None, int]:
+        raw = binding.get_state('directorPreset')
+        preset = SessionPreset.model_validate(raw) if raw is not None else None
+        revision = binding.get_state('directorPresetRevision')
+        return preset_state(preset, 0 if revision is None else revision)
+
+    def save_preset(self, binding, preset: SessionPreset | None, revision: int) -> None:
+        binding.session_store.state.put_many([
+            (binding._state_key('directorPreset'), preset.model_dump() if preset else None),
+            (binding._state_key('directorPresetRevision'), revision),
+        ])
 
     def apply_fields(self, binding, story: Story, outcome: Outcome) -> Story:
         members = {m.actor: m for m in self.members(binding)}

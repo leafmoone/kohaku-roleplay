@@ -31,6 +31,7 @@ ui:
     - {kind: settings, id: library, label: Roleplay Cards, owner: package, icon: i-carbon-user-avatar}
     - {kind: tab, id: studio, label: Roleplay Library, owner: package, icon: i-carbon-book}
     - {kind: tab, id: worldbooks, label: Worldbook Library, owner: package, icon: i-carbon-notebook}
+    - {kind: tab, id: presets, label: Preset Library, owner: package, icon: i-carbon-sliders}
     - {kind: tab, id: novel-reader, label: Novel Reader, owner: package, icon: i-carbon-book}
     - {kind: panel, id: novel-book, label: Novel Reader, owner: 'plugin:roleplay', icon: i-carbon-book, dock: true}
     - {kind: panel, id: roleplay, label: role, owner: 'plugin:roleplay', icon: i-carbon-user-avatar, dock: true}

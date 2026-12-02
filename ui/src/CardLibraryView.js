@@ -165,9 +165,11 @@ export const CardLibraryView = {
     const savedCopyBanner = ref(false);
     const exporting = ref(false);
 
-    // Card default worldbook & embedded worldbook inspector state
+    // Card default worldbook & preset + embedded worldbook inspector state
     const defaultWorldbookDraft = ref("");
     const savingDefaultWorldbook = ref(false);
+    const defaultPresetDraft = ref("");
+    const savingDefaultPreset = ref(false);
     const savingCardScriptsDefault = ref(false);
     const embeddedInspectorOpen = ref(false);
     const embeddedBook = ref(null);
@@ -198,6 +200,7 @@ export const CardLibraryView = {
     const tavernLaunchDesc = ref("");
     const tavernLaunchGreetingIndex = ref(0);
     const tavernLaunchWorldbookMode = ref("__default__");
+    const tavernLaunchPresetMode = ref("__default__");
     const tavernLaunchScriptsMode = ref("__default__");
     const tavernLaunchStoryChoices = ref(true);
     const novelCastIds = ref([]);
@@ -208,6 +211,7 @@ export const CardLibraryView = {
     const novelPlayerPersona = ref("");
     const novelNarratorCardId = ref("__default__");
     const novelStyleCardId = ref("");
+    const novelLaunchPresetId = ref("__none__");
     const defaultNarratorRulesExpanded = ref(false);
     const copyingDefaultNarrator = ref(false);
     const novelWorldbookIds = ref([]);
@@ -249,6 +253,23 @@ export const CardLibraryView = {
     });
     const currentCardDefaultWorldbook = computed(
       () => worldbooks.value.find((wb) => wb.id === currentCardDefaultWorldbookId.value) || null,
+    );
+    const presets = computed(() =>
+      Array.isArray(state.value.presets) ? state.value.presets : [],
+    );
+    const cardPresetDefaults = computed(() =>
+      state.value.cardPresetDefaults && typeof state.value.cardPresetDefaults === "object"
+        ? state.value.cardPresetDefaults
+        : {},
+    );
+    const currentCardDefaultPresetId = computed(() => {
+      const id = selectedId.value;
+      if (!id) return "";
+      const raw = cardPresetDefaults.value[id];
+      return typeof raw === "string" ? raw : "";
+    });
+    const currentCardDefaultPreset = computed(
+      () => presets.value.find((preset) => preset.id === currentCardDefaultPresetId.value) || null,
     );
     const embeddedDiagnostics = computed(() =>
       normalizeWorldbookDiagnostics(
@@ -470,12 +491,28 @@ export const CardLibraryView = {
       { immediate: true },
     );
 
+    watch(
+      presets,
+      (list) => {
+        const validIds = new Set(list.map((preset) => preset.id));
+        if (
+          novelLaunchPresetId.value &&
+          novelLaunchPresetId.value !== "__none__" &&
+          !validIds.has(novelLaunchPresetId.value)
+        ) {
+          novelLaunchPresetId.value = "__none__";
+        }
+      },
+      { immediate: true },
+    );
+
     watch(selectedId, () => {
       embeddedSeq += 1;
       detailAssetsSeq += 1;
       openingPlanSeq += 1;
       tavernLaunchGreetingIndex.value = 0;
       tavernLaunchWorldbookMode.value = "__default__";
+      tavernLaunchPresetMode.value = "__default__";
       tavernLaunchScriptsMode.value = "__default__";
       editingCopy.value = false;
       editingPortraits.value = false;
@@ -500,6 +537,14 @@ export const CardLibraryView = {
       [selectedId, currentCardDefaultWorldbookId],
       ([, defId]) => {
         defaultWorldbookDraft.value = defId || "";
+      },
+      { immediate: true },
+    );
+
+    watch(
+      [selectedId, currentCardDefaultPresetId],
+      ([, defPresetId]) => {
+        defaultPresetDraft.value = defPresetId || "";
       },
       { immediate: true },
     );
@@ -552,6 +597,14 @@ export const CardLibraryView = {
     function openWorldbookLibraryTab() {
       try {
         openTab("kohaku-roleplay/worldbooks");
+      } catch (err) {
+        actionError.value = err?.message || String(err);
+      }
+    }
+
+    function openPresetLibraryTab() {
+      try {
+        openTab("kohaku-roleplay/presets");
       } catch (err) {
         actionError.value = err?.message || String(err);
       }
@@ -661,6 +714,36 @@ export const CardLibraryView = {
         actionError.value = err?.message || String(err);
       } finally {
         savingDefaultWorldbook.value = false;
+      }
+    }
+
+    async function saveCardDefaultPreset() {
+      const card = selectedCard.value;
+      if (!card || busy.value || savingDefaultPreset.value) return;
+      const targetCardId = card.id;
+      const presetId = defaultPresetDraft.value ? defaultPresetDraft.value : null;
+      savingDefaultPreset.value = true;
+      actionError.value = "";
+      try {
+        const nextState = await owner.call("set_default_preset", {
+          cardId: targetCardId,
+          presetId,
+        });
+        if (nextState && typeof nextState === "object") {
+          owner.state.value = nextState;
+          owner.status.value = "ready";
+          owner.error.value = "";
+        } else {
+          const refreshed = await owner.refresh();
+          if (!refreshed || owner.status.value !== "ready") {
+            return;
+          }
+        }
+        notify(t("cardDefaultPresetSavedToast"), "success");
+      } catch (err) {
+        actionError.value = err?.message || String(err);
+      } finally {
+        savingDefaultPreset.value = false;
       }
     }
 
@@ -1215,6 +1298,14 @@ export const CardLibraryView = {
         ) {
           payload.worldbookId = tavernLaunchWorldbookMode.value;
         }
+        if (tavernLaunchPresetMode.value === "__none__") {
+          payload.presetId = null;
+        } else if (
+          tavernLaunchPresetMode.value &&
+          tavernLaunchPresetMode.value !== "__default__"
+        ) {
+          payload.presetId = tavernLaunchPresetMode.value;
+        }
         if (tavernLaunchScriptsMode.value === "on") {
           payload.enableCardScripts = true;
         } else if (tavernLaunchScriptsMode.value === "off") {
@@ -1275,6 +1366,9 @@ export const CardLibraryView = {
       };
       if (novelStyleCardId.value) {
         payload.styleCardId = novelStyleCardId.value;
+      }
+      if (novelLaunchPresetId.value && novelLaunchPresetId.value !== "__none__") {
+        payload.presetId = novelLaunchPresetId.value;
       }
       return payload;
     }
@@ -1391,6 +1485,7 @@ export const CardLibraryView = {
       openStudioTab,
       openSettingsLibrary,
       openWorldbookLibraryTab,
+      openPresetLibraryTab,
       openNovelReaderTab,
       worldbooks,
       cardWorldbookDefaults,
@@ -1398,10 +1493,17 @@ export const CardLibraryView = {
       currentCardDefaultWorldbook,
       defaultWorldbookDraft,
       savingDefaultWorldbook,
+      presets,
+      cardPresetDefaults,
+      currentCardDefaultPresetId,
+      currentCardDefaultPreset,
+      defaultPresetDraft,
+      savingDefaultPreset,
       cardScriptsDefault,
       savingCardScriptsDefault,
       saveCardScriptsDefault,
       saveCardDefaultWorldbook,
+      saveCardDefaultPreset,
       embeddedInspectorOpen,
       embeddedBook,
       embeddedLoading,
@@ -1475,6 +1577,7 @@ export const CardLibraryView = {
       tavernLaunchDesc,
       tavernLaunchGreetingIndex,
       tavernLaunchWorldbookMode,
+      tavernLaunchPresetMode,
       tavernLaunchScriptsMode,
       tavernLaunchStoryChoices,
       novelCastIds,
@@ -1490,6 +1593,7 @@ export const CardLibraryView = {
       novelPlayerPersona,
       novelNarratorCardId,
       novelStyleCardId,
+      novelLaunchPresetId,
       defaultNarrator,
       defaultNarratorRulesExpanded,
       copyingDefaultNarrator,
@@ -1536,6 +1640,15 @@ export const CardLibraryView = {
             @click="openWorldbookLibraryTab"
           >
             {{ t('openWorldbookLibraryBtn') }}
+          </ActionButton>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            icon="i-carbon-sliders"
+            data-testid="kt-rp-open-presets-tab-btn"
+            @click="openPresetLibraryTab"
+          >
+            {{ t('openPresetLibraryBtn') }}
           </ActionButton>
           <ActionButton
             v-if="props.mode === 'settings'"
@@ -2179,6 +2292,51 @@ export const CardLibraryView = {
                     @click="saveCardDefaultWorldbook"
                   >
                     {{ t('cardDefaultWorldbookSaveBtn') }}
+                  </ActionButton>
+                </div>
+              </div>
+
+              <div
+                class="ktrp-card-box"
+                data-testid="kt-rp-card-default-preset"
+              >
+                <div class="ktrp-row-between">
+                  <div>
+                    <h4>{{ t('cardDefaultPresetTitle') }}</h4>
+                    <p class="ktrp-muted">{{ t('cardDefaultPresetHint') }}</p>
+                  </div>
+                  <span
+                    v-if="currentCardDefaultPreset"
+                    class="ktrp-chip ktrp-chip--accent"
+                    data-testid="kt-rp-card-default-preset-current"
+                  >
+                    {{ currentCardDefaultPreset.name }}
+                  </span>
+                </div>
+                <div class="ktrp-row-between">
+                  <select
+                    v-model="defaultPresetDraft"
+                    class="ktrp-select"
+                    :disabled="busy || savingDefaultPreset"
+                    data-testid="kt-rp-card-default-preset-select"
+                  >
+                    <option value="">{{ t('cardDefaultPresetNone') }}</option>
+                    <option
+                      v-for="preset in presets"
+                      :key="preset.id"
+                      :value="preset.id"
+                    >
+                      {{ preset.builtIn ? t('presetBuiltInOptionLabel', { name: preset.name }) : preset.name }}
+                    </option>
+                  </select>
+                  <ActionButton
+                    size="sm"
+                    variant="primary"
+                    :disabled="busy || savingDefaultPreset"
+                    data-testid="kt-rp-card-default-preset-save-btn"
+                    @click="saveCardDefaultPreset"
+                  >
+                    {{ t('cardDefaultPresetSaveBtn') }}
                   </ActionButton>
                 </div>
               </div>
@@ -3014,6 +3172,29 @@ export const CardLibraryView = {
                     </select>
                   </div>
                   <div class="ktrp-field-block">
+                    <label class="ktrp-label" for="ktrp-studio-preset-select">
+                      {{ t('sessionPresetLaunchLabel') }}
+                    </label>
+                    <select
+                      id="ktrp-studio-preset-select"
+                      v-model="tavernLaunchPresetMode"
+                      class="ktrp-select"
+                      data-testid="kt-rp-studio-preset-select"
+                    >
+                      <option value="__default__">
+                        {{
+                          currentCardDefaultPreset
+                            ? t('sessionPresetFollowDefault', { name: currentCardDefaultPreset.name })
+                            : t('sessionPresetFollowDefaultNone')
+                        }}
+                      </option>
+                      <option value="__none__">{{ t('sessionPresetExplicitNone') }}</option>
+                      <option v-for="preset in presets" :key="preset.id" :value="preset.id">
+                        {{ preset.builtIn ? t('presetBuiltInOptionLabel', { name: preset.name }) : preset.name }}
+                      </option>
+                    </select>
+                  </div>
+                  <div class="ktrp-field-block">
                     <label class="ktrp-label" for="ktrp-studio-scripts-select">
                       {{ t('sessionScriptsLaunchLabel') }}
                     </label>
@@ -3191,6 +3372,25 @@ export const CardLibraryView = {
                 </option>
               </select>
             </div>
+          </div>
+
+          <div class="ktrp-field-block">
+            <label class="ktrp-label" for="ktrp-novel-preset-select">{{ t('novelPresetLaunchLabel') }}</label>
+            <select
+              id="ktrp-novel-preset-select"
+              v-model="novelLaunchPresetId"
+              class="ktrp-select"
+              data-testid="kt-rp-novel-preset-select"
+            >
+              <option value="__none__">{{ t('novelPresetNoneOption') }}</option>
+              <option
+                v-for="preset in presets"
+                :key="'novel-preset-' + preset.id"
+                :value="preset.id"
+              >
+                {{ preset.builtIn ? t('presetBuiltInOptionLabel', { name: preset.name }) : preset.name }}
+              </option>
+            </select>
           </div>
 
           <div

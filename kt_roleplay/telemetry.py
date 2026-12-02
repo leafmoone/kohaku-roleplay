@@ -64,7 +64,7 @@ def mvu_summary(play):
     }
 
 
-def snapshot(mode, head, previous, messages, lore, mvu, segments, text):
+def snapshot(mode, head, previous, messages, lore, mvu, segments, text, *, preset_info=None):
     def cost(s):
         return estimate_message_tokens(UserMessage(s)) if s else 0
 
@@ -80,6 +80,7 @@ def snapshot(mode, head, previous, messages, lore, mvu, segments, text):
     breakdown = {
         "staticHead": cost(head),
         "history": history,
+        "presetTail": 0,
         **{key: cost(value) for key, value in segments.items()},
     }
     return {
@@ -97,4 +98,5 @@ def snapshot(mode, head, previous, messages, lore, mvu, segments, text):
         },
         "lore": lore.view(),
         "mvu": mvu,
+        "preset": preset_info,
     }

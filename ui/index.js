@@ -5,6 +5,7 @@ import { ChoiceBlock } from "./src/ChoiceBlock.js";
 import { DiceBlock } from "./src/DiceBlock.js";
 import { NovelBookPanel } from "./src/NovelBookPanel.js";
 import { NovelReaderView } from "./src/NovelReaderView.js";
+import { PresetLibraryView } from "./src/PresetLibraryView.js";
 import { RoleplayDockPanel } from "./src/RoleplayDockPanel.js";
 import { RoleplayMiniPanel } from "./src/RoleplayMiniPanel.js";
 import { WorldbookLibraryView } from "./src/WorldbookLibraryView.js";
@@ -32,6 +33,12 @@ const WorldbookLibraryTab = {
   name: "RoleplayWorldbooksTab",
   components: { WorldbookLibraryView },
   template: `<div class="ktrp-tab-shell"><WorldbookLibraryView /></div>`,
+};
+
+const PresetLibraryTab = {
+  name: "RoleplayPresetsTab",
+  components: { PresetLibraryView },
+  template: `<div class="ktrp-tab-shell"><PresetLibraryView /></div>`,
 };
 
 const NovelReaderTab = {
@@ -62,6 +69,7 @@ export default defineExtension((kt) => {
   kt.registerSettingsSection("library", SettingsLibrary);
   kt.registerTab("studio", StudioLibraryTab);
   kt.registerTab("worldbooks", WorldbookLibraryTab);
+  kt.registerTab("presets", PresetLibraryTab);
   kt.registerTab("novel-reader", NovelReaderTab);
   kt.registerPanel("novel-book", NovelBookSurface);
   kt.registerPanel("roleplay", RoleplaySurface);

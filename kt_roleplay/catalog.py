@@ -39,6 +39,17 @@ from .opening_page_library import (
 )
 from .paths import library_dir
 from .portrait_library import PortraitCopy, portrait_draft, save_portraits_copy
+from .preset_library import (
+    PresetNotFound,
+    export_preset,
+    import_preset,
+    list_presets,
+    preset_detail,
+    preview_preset,
+    remove_preset,
+    set_default_preset,
+)
+from .presets import BUILTIN_IMMERSIVE_ID, MAX_PRESET_BYTES
 from .script_dependencies import script_dependencies
 from .tavern_artifacts import inspect_tavern_artifacts
 from .tavern_extension_manifest import inspect_tavern_extension
@@ -76,6 +87,14 @@ def _worldbook_upload(args: dict[str, object]) -> tuple[bytes, str]:
     return base64.b64decode(source, validate=True), name
 
 
+def _preset_upload(args: dict[str, object]) -> tuple[bytes, str, bool]:
+    source, name, clean = args.get('data'), args.get('name'), args.get('cleanOnly', False)
+    if (set(args) - {'data', 'name', 'cleanOnly'} or not isinstance(name, str) or type(clean) is not bool
+            or not isinstance(source, str) or len(source) > 4 * ((MAX_PRESET_BYTES + 2) // 3) or not source.isascii()):
+        raise OwnerArgumentError('Expected a named Base64 JSON preset (4 MiB maximum) and optional boolean cleanOnly')
+    return base64.b64decode(source, validate=True), name, clean
+
+
 def _card_upload(args: dict[str, object]) -> bytes:
     source = args.get("data")
     if not isinstance(source, str) or not source.isascii() or len(source) > 4 * ((MAX_ARCHIVE_BYTES + 2) // 3):
@@ -101,7 +120,9 @@ class CardCatalog(UIOwnerMixin):
         single_user(context)
         directory = library_dir()
         books, defaults = await asyncio.to_thread(list_worldbooks, directory)
-        return {"cards": await asyncio.to_thread(list_cards, directory), "maxCardBytes": MAX_CARD_BYTES,
+        presets, card_presets = await asyncio.to_thread(list_presets, directory)
+        return {'presets': presets, 'cardPresetDefaults': card_presets, 'maxPresetBytes': MAX_PRESET_BYTES,
+                'defaultPresetId': BUILTIN_IMMERSIVE_ID, "cards": await asyncio.to_thread(list_cards, directory), "maxCardBytes": MAX_CARD_BYTES,
                 "maxArchiveBytes": MAX_ARCHIVE_BYTES, "worldbooks": books, "cardWorldbookDefaults": defaults,
                 "maxWorldbookBytes": MAX_WORLDBOOK_BYTES, "defaultNarrator": default_narrator_view(),
                 "cardScriptsDefault": await asyncio.to_thread(card_scripts_default, directory)}
@@ -124,6 +145,33 @@ class CardCatalog(UIOwnerMixin):
                 await asyncio.to_thread(set_card_scripts_default, directory, enabled)
                 state = await self.ui_state(context)
                 self.ui_emit("state", state)
+                return state
+            if action == 'preview_preset':
+                return await asyncio.to_thread(preview_preset, *_preset_upload(args))
+            if action == 'import_preset':
+                preset = await asyncio.to_thread(import_preset, directory, *_preset_upload(args))
+                self.ui_emit('state', await self.ui_state(context))
+                return preset
+            if action in ('preset_detail', 'export_preset', 'remove_preset'):
+                if set(args) != {'id'}:
+                    raise OwnerArgumentError('Choose one preset id')
+                key = _id(args)
+                if action == 'preset_detail':
+                    return await asyncio.to_thread(preset_detail, directory, key)
+                if action == 'export_preset':
+                    return await asyncio.to_thread(export_preset, directory, key)
+                await asyncio.to_thread(remove_preset, directory, key)
+                state = await self.ui_state(context)
+                self.ui_emit('state', state)
+                return state
+            if action == 'set_default_preset':
+                card, key = args.get('cardId'), args.get('presetId')
+                if (set(args) != {'cardId', 'presetId'} or not isinstance(card, str) or not card
+                        or key is not None and (not isinstance(key, str) or not key)):
+                    raise OwnerArgumentError('Expected a card id and a preset id or null')
+                await asyncio.to_thread(set_default_preset, directory, card, key)
+                state = await self.ui_state(context)
+                self.ui_emit('state', state)
                 return state
             if action == "preview_worldbook":
                 return await asyncio.to_thread(preview_worldbook, *_worldbook_upload(args))
@@ -239,6 +287,6 @@ class CardCatalog(UIOwnerMixin):
         except ValidationError as exc:
             issue = exc.errors(include_input=False)[0]
             raise OwnerArgumentError(f"Invalid card edit at {issue['loc']}: {issue['msg']}") from exc
-        except (CardError, CardNotFound, WorldbookNotFound, binascii.Error) as exc:
+        except (CardError, CardNotFound, PresetNotFound, WorldbookNotFound, binascii.Error) as exc:
             raise OwnerArgumentError(f"Card {action} failed: {exc}") from exc
         raise OwnerArgumentError(f"Unknown roleplay library action: {action!r}")
