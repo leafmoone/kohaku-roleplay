@@ -1,14 +1,33 @@
+import { defineAsyncComponent } from "vue";
 import { defineExtension } from "@kohakuterrarium/ui-sdk";
 
-import { CardLibraryView } from "./src/CardLibraryView.js";
-import { ChoiceBlock } from "./src/ChoiceBlock.js";
-import { DiceBlock } from "./src/DiceBlock.js";
-import { NovelBookPanel } from "./src/NovelBookPanel.js";
-import { NovelReaderView } from "./src/NovelReaderView.js";
-import { PresetLibraryView } from "./src/PresetLibraryView.js";
-import { RoleplayDockPanel } from "./src/RoleplayDockPanel.js";
-import { RoleplayMiniPanel } from "./src/RoleplayMiniPanel.js";
-import { WorldbookLibraryView } from "./src/WorldbookLibraryView.js";
+const CardLibraryView = defineAsyncComponent(() =>
+  import("./src/CardLibraryView.js").then((mod) => mod.CardLibraryView),
+);
+const ChoiceBlock = defineAsyncComponent(() =>
+  import("./src/ChoiceBlock.js").then((mod) => mod.ChoiceBlock),
+);
+const DiceBlock = defineAsyncComponent(() =>
+  import("./src/DiceBlock.js").then((mod) => mod.DiceBlock),
+);
+const NovelBookPanel = defineAsyncComponent(() =>
+  import("./src/NovelBookPanel.js").then((mod) => mod.NovelBookPanel),
+);
+const NovelReaderView = defineAsyncComponent(() =>
+  import("./src/NovelReaderView.js").then((mod) => mod.NovelReaderView),
+);
+const PresetLibraryView = defineAsyncComponent(() =>
+  import("./src/PresetLibraryView.js").then((mod) => mod.PresetLibraryView),
+);
+const RoleplayDockPanel = defineAsyncComponent(() =>
+  import("./src/RoleplayDockPanel.js").then((mod) => mod.RoleplayDockPanel),
+);
+const RoleplayMiniPanel = defineAsyncComponent(() =>
+  import("./src/RoleplayMiniPanel.js").then((mod) => mod.RoleplayMiniPanel),
+);
+const WorldbookLibraryView = defineAsyncComponent(() =>
+  import("./src/WorldbookLibraryView.js").then((mod) => mod.WorldbookLibraryView),
+);
 
 const SettingsLibrary = {
   name: "RoleplaySettingsLibrary",
