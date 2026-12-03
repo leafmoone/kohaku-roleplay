@@ -80,6 +80,7 @@ class TavernSession(Arguments):
     greeting: str
     greetingIndex: int = 0
     openingSent: bool = False
+    openingId: str | None = None
     enableStoryChoices: bool = True
     hasPortrait: bool = False
     portrait_rules: list[PortraitRule] = Field(default_factory=list)

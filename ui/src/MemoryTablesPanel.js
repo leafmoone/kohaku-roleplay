@@ -222,6 +222,7 @@ export const MemoryTablesPanel = {
     archiveRow: { type: Function, required: true },
     onLibraryMutated: { type: Function, default: null },
     disabled: { type: Boolean, default: false },
+    runtimeActive: { type: Boolean, default: true },
   },
   setup(props) {
     const t = useRoleplayText();
@@ -440,7 +441,7 @@ export const MemoryTablesPanel = {
       return tbl.rows.filter((r) => Boolean(r.archived)).length;
     });
 
-    const controlsLocked = computed(() => Boolean(props.disabled || actionBusy.value));
+    const controlsLocked = computed(() => Boolean(props.disabled || actionBusy.value || !props.runtimeActive));
     const archiveLocked = computed(() =>
       Boolean(
         archiveInFlight.value ||
@@ -782,7 +783,7 @@ export const MemoryTablesPanel = {
     }
 
     async function handleRetryFork() {
-      if (controlsLocked.value) return;
+      if (controlsLocked.value || !props.runtimeActive) return;
       try {
         await runMutation(
           () => props.retryFork({ expectedRevision: currentRevision.value }),
@@ -793,7 +794,29 @@ export const MemoryTablesPanel = {
       }
     }
 
+    watch(
+      () => props.runtimeActive,
+      (isActive) => {
+        if (isActive) return;
+        addingRow.value = false;
+        addRowScopeKey.value = "";
+        addRowTableId.value = "";
+        addRowBaseRevision.value = null;
+        addRowColumnIds.value = [];
+        editingRowId.value = "";
+        editRowScopeKey.value = "";
+        editRowTableId.value = "";
+        editRowBaseRevision.value = null;
+        editRowColumnIds.value = [];
+        cancelSchemaForm();
+        if (archiveTargetRow.value && !archiveLocked.value) {
+          forceClearArchiveForm();
+        }
+      },
+    );
+
     function openCreateTableForm() {
+      if (controlsLocked.value) return;
       schemaMode.value = "create";
       schemaScopeKey.value = String(props.scopeKey || "");
       schemaTableId.value = "";
@@ -807,7 +830,7 @@ export const MemoryTablesPanel = {
 
     function openEditTableForm() {
       const tbl = activeTable.value;
-      if (!tbl) return;
+      if (!tbl || controlsLocked.value) return;
       schemaMode.value = "edit";
       schemaScopeKey.value = String(props.scopeKey || "");
       schemaTableId.value = tbl.id;
@@ -943,7 +966,7 @@ export const MemoryTablesPanel = {
 
     function openAddRowForm() {
       const tbl = activeTable.value;
-      if (!tbl) return;
+      if (!tbl || controlsLocked.value) return;
       const cells = {};
       const colIds = [];
       for (const col of tbl.columns || []) {
@@ -1117,6 +1140,7 @@ export const MemoryTablesPanel = {
       if (restorePendingArchiveForCurrentScope()) {
         return;
       }
+      if (controlsLocked.value) return;
 
       const curScope = String(props.scopeKey || "");
       const baseRev = currentRevision.value;
@@ -1596,7 +1620,7 @@ export const MemoryTablesPanel = {
           <ActionButton
             v-if="canRetryFork"
             size="sm"
-            :disabled="controlsLocked"
+            :disabled="controlsLocked || !runtimeActive"
             data-testid="kt-rp-mem-retry-fork-btn"
             @click="handleRetryFork"
           >

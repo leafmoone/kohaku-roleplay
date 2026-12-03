@@ -188,7 +188,7 @@ async def finish_novel(host, ticket, *, retry=False, pre_reserved=False):
     binding, db, epoch, turn, variant, prose, revision = ticket
 
     def current():
-        if host.binding is not binding or binding.session_store is not db or host._prompt_epoch is not epoch:
+        if not host._runtime_active or host.binding is not binding or binding.session_store is not db or host._prompt_epoch is not epoch:
             return False
         scene = host.story()
         return (
@@ -199,7 +199,7 @@ async def finish_novel(host, ticket, *, retry=False, pre_reserved=False):
             and not active_revision(binding)
         )
 
-    marker = (turn, variant)
+    marker = (epoch, turn, variant)
     async with host._scripts.lock:
         if not current():
             if retry:

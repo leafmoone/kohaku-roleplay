@@ -208,7 +208,10 @@ async def call_mvu(host, action, args):
         return mvu_view(host, _session(host), full=True)
     if action == "set_mvu_settings":
         _fork_supported(host)
+    binding = host.binding
     async with host._scripts.lock:
+        if not host._runtime_active or host.binding is not binding:
+            raise OwnerArgumentError('The tavern changed; reopen the MVU tree')
         play = _session(host)
         mvu = play.mvu
         assert mvu is not None
@@ -237,7 +240,6 @@ async def call_mvu(host, action, args):
             return host.ui_state()
         if action == "retry_mvu_fork":
             _check_args(args, ("expectedRevision",))
-            binding = host.binding
             store, scope = binding.session_store, host._web_panel_scope
             controller = binding.controller
             message = (
@@ -322,7 +324,8 @@ def _retryable(host, play):
 
 def _current(host, binding, store, controller, message, turn):
     if (
-        host.binding is not binding
+        not host._runtime_active
+        or host.binding is not binding
         or binding.session_store is not store
         or binding.controller is not controller
         or controller._interrupted

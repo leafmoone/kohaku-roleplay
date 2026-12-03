@@ -61,17 +61,23 @@ def search_cards(directory: Path, query: str, in_cast: set[str]) -> list[dict[st
 
 async def add_cast_node(engine, root, binding, member: CastMember, story: Story):
     actor, graph_id = member.actor, root.graph_id
+    director = root.agent.plugins.get_plugin('roleplay')
+    ticket = director.require_runtime()
+    if ticket[0] is not binding:
+        raise SceneError('The director changed before adding a cast member')
     recipe = write_recipe(library_dir() / "recipes", npc_spec(actor))
     npc = None
     channel_created = False
     try:
         npc = await engine.add_creature(recipe, graph=graph_id, parent_creature_id=root.creature_id, io="none", name=actor)
+        director.require_runtime(ticket)
         child = npc.agent.plugins.get_plugin("roleplay")
         if child is None or child.mode != "npc" or child.binding is None or child.binding.session_store is not binding.session_store:
             raise SceneError("The new NPC did not join this novel's persistent session")
         initialize_npc(child.binding, member, story)
         await engine.add_channel(graph_id, actor, description="Private NPC observation")
         channel_created = True
+        director.require_runtime(ticket)
         for node, channel, direction in ((root, actor, "send"), (root, actor, "listen"), (npc, actor, "listen"),
                                          (npc, "report_to_root", "send")):
             wire_creature_on_engine(engine, graph_id, node.creature_id, channel, direction, enabled=True)
@@ -86,6 +92,7 @@ async def add_cast_node(engine, root, binding, member: CastMember, story: Story)
 
 
 async def spawn_member(host, context: ToolContext, member: CastMember, book: WorldbookSnapshot | None) -> CastMember:
+    ticket = host.require_runtime()
     host.require_open_scene()
     group = resolve_group_context(context)
     root, engine = group.caller, group.engine
@@ -101,7 +108,9 @@ async def spawn_member(host, context: ToolContext, member: CastMember, book: Wor
     }})
     npc, recipe = await add_cast_node(engine, root, binding, member, story)
     try:
+        host.require_runtime(ticket)
         await engine.checkpoint_graph(graph_id)
+        host.require_runtime(ticket)
         host.require_open_scene()
         latest = host.story()
         story = latest.model_copy(update={"cast": [*latest.cast, actor], "sheets": {**latest.sheets, actor: story.sheets[actor]}})
@@ -152,7 +161,9 @@ class SpawnCast(CastTool):
     async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         request = Spawn.model_validate(args)
+        ticket = self.host.require_runtime()
         card = await to_thread(get_card, library_dir(), request.card_id)
+        self.host.require_runtime(ticket)
         member = member_from_card("", request.card_id, card, request.initial_note)
         book = None
         if self.host.novel.settings(self.host.binding).includeCardLore and card.lore is not None:
@@ -171,7 +182,9 @@ class CreateCast(CastTool):
         request = Create.model_validate(args)
         card = CardFields(name=request.name, description=request.description, personality=request.personality,
                           scenario="", first_mes="", mes_example=request.voice_examples)
+        ticket = self.host.require_runtime()
         card_id = await to_thread(save_new_card, library_dir(), card) if request.save_to_library else ""
+        self.host.require_runtime(ticket)
         member = await spawn_member(self.host, context, CastMember(actor="", cardId=card_id, card=card,
                                    hasPortrait=False, initial_note=request.initial_note), None)
         return ToolResult(output=json.dumps({"actor": member.actor, "name": member.card.name, "cardId": member.cardId}, ensure_ascii=False))

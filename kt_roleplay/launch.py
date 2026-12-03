@@ -203,6 +203,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
             raise OwnerArgumentError("Director was not loaded on the novel root")
         if plugin.binding is None or plugin.binding.session_store is None:
             raise OwnerArgumentError("Director has no persistent session")
+        ticket = plugin.require_runtime()
         plugin.check_isolation(root.agent)
         group = resolve_group_context(root.agent.executor._build_tool_context())
         engine = group.engine
@@ -223,16 +224,17 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
         story = Story(cast=[m.actor for m in members], sheets=sheets, playerMode=body.playerMode,
                       latest_prose=prologue, chapters=chapters)
         for member in members:
-            _, recipe = await add_cast_node(engine, root, plugin.binding, member, story)
+            _, recipe = await add_cast_node(engine, root, ticket[0], member, story)
             recipes.append(recipe)
         await engine.checkpoint_graph(sid)
+        binding, _, _ = plugin.require_runtime(ticket)
         rename_session(service, sid, settings.title)
-        plugin.binding.set_state("cast", [member.model_dump() for member in members])
+        binding.set_state("cast", [member.model_dump() for member in members])
         settings = settings.model_copy(update={"initialActors": story.cast})
-        plugin.binding.set_state("novelSettings", settings.model_dump())
-        plugin.binding.set_state("narrator", narrator.model_dump() if narrator else None)
-        plugin.binding.set_state("novelWorldbooks", [book.model_dump() for book in books])
-        plugin.novel.save_preset(plugin.binding, preset, preset.revision if preset else 0)
+        binding.set_state("novelSettings", settings.model_dump())
+        binding.set_state("narrator", narrator.model_dump() if narrator else None)
+        binding.set_state("novelWorldbooks", [book.model_dump() for book in books])
+        plugin.novel.save_preset(binding, preset, preset.revision if preset else 0)
         plugin.save_story(story)
         if chapters:
             await plugin.publish_opening(prologue)

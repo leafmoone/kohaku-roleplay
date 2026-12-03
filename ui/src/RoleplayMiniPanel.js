@@ -14,7 +14,9 @@ import { MvuStatusBar, isPlainObject } from "./MvuStatusBar.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PresetControls } from "./PresetControls.js";
 import {
+  extractExplicitPresetRevision,
   findPrivilegedRootCreature,
+  isRoleplayRuntimeActive,
   normalizeActorMemory,
   normalizeSheet,
   normalizeStateFields,
@@ -335,7 +337,12 @@ export const RoleplayMiniPanel = {
     let stateFetchSeq = 0;
     let stateMutationSeq = 0;
     let confirmedStateSeq = 0;
+    let livePushSeq = 0;
+    let liveOrMutSeq = 0;
+    let latestLiveOrMutState = null;
     let reconcilingOwnerState = false;
+    let guardedRefreshDepth = 0;
+    let overflowRefreshQueued = false;
 
     const focusScopeKey = computed(() =>
       JSON.stringify([session.value?.id || "", creature.value?.id || creature.value?.name || ""]),
@@ -374,10 +381,44 @@ export const RoleplayMiniPanel = {
       return true;
     }
 
+    function commitLiveOrMutationState(candidate, allowInactiveReset) {
+      if (commitOwnerState(candidate, allowInactiveReset)) {
+        liveOrMutSeq += 1;
+        latestLiveOrMutState = authoritativeState.value;
+        return true;
+      }
+      return false;
+    }
+
+    function commitMutationStateReply(candidate, allowInactiveReset, pushSnap) {
+      if (unmounted || livePushSeq !== pushSnap) return false;
+      return commitLiveOrMutationState(candidate, allowInactiveReset);
+    }
+
+    function scheduleGuardedRecoveryRefresh() {
+      if (overflowRefreshQueued || guardedRefreshDepth > 0 || unmounted) return;
+      const pushSnap = livePushSeq;
+      const epochSnap = focusEpoch;
+      overflowRefreshQueued = true;
+      queueMicrotask(() => {
+        overflowRefreshQueued = false;
+        if (
+          unmounted ||
+          guardedRefreshDepth > 0 ||
+          livePushSeq !== pushSnap ||
+          epochSnap !== focusEpoch
+        ) {
+          return;
+        }
+        void refreshSessionState();
+      });
+    }
+
     if (typeof owner.on === "function") {
       owner.on("state", (liveState) => {
         if (!unmounted) {
-          commitOwnerState(liveState, true);
+          livePushSeq += 1;
+          commitLiveOrMutationState(liveState, true);
         }
       });
     }
@@ -385,12 +426,57 @@ export const RoleplayMiniPanel = {
     watch(
       () => owner.state.value,
       (nextVal) => {
-        if (reconcilingOwnerState) return;
+        if (reconcilingOwnerState || unmounted) return;
         if (!nextVal || typeof nextVal !== "object") {
+          if (livePushSeq > 0 && authoritativeState.value && owner.status.value === "ready") {
+            if (owner.state.value !== authoritativeState.value) {
+              reconcilingOwnerState = true;
+              try {
+                owner.state.value = authoritativeState.value;
+              } finally {
+                reconcilingOwnerState = false;
+              }
+            }
+            return;
+          }
           authoritativeState.value = null;
           confirmedStateSeq += 1;
           stateFetchSeq += 1;
           return;
+        }
+        // Discard unguarded SDK auto-refresh (initial mount / overflow) writes when this
+        // scope has already received a WS state push. When the discarded snapshot diverges in
+        // runtimeActive / active / mode / presetRevision, schedule a guarded refreshSessionState()
+        // so missed WS wakeups via overflow recover without letting stale GETs flicker state.
+        if (livePushSeq > 0 && authoritativeState.value) {
+          const cur = authoritativeState.value;
+          const curRev = extractExplicitPresetRevision(cur);
+          const nextRev = extractExplicitPresetRevision(nextVal);
+          const runtimeConflicts =
+            isRoleplayRuntimeActive(nextVal) !== isRoleplayRuntimeActive(cur);
+          const activeConflicts = Boolean(nextVal.active) !== Boolean(cur.active);
+          const modeConflicts = nextVal.mode !== cur.mode;
+          const revConflicts = (curRev ?? null) !== (nextRev ?? null);
+          const isSameModeStaleOrEqualRev =
+            !modeConflicts &&
+            (curRev === null || nextRev === null || nextRev <= curRev);
+          if (runtimeConflicts || isSameModeStaleOrEqualRev || activeConflicts || modeConflicts) {
+            if (owner.state.value !== cur) {
+              reconcilingOwnerState = true;
+              try {
+                owner.state.value = cur;
+              } finally {
+                reconcilingOwnerState = false;
+              }
+            }
+            if (
+              (runtimeConflicts || activeConflicts || modeConflicts || revConflicts) &&
+              guardedRefreshDepth === 0
+            ) {
+              scheduleGuardedRecoveryRefresh();
+            }
+            return;
+          }
         }
         commitOwnerState(nextVal, false);
       },
@@ -407,6 +493,7 @@ export const RoleplayMiniPanel = {
       return "persona";
     });
     const active = computed(() => Boolean(state.value.active));
+    const runtimeActive = computed(() => isRoleplayRuntimeActive(state.value));
     const isActiveTavern = computed(
       () => owner.status.value === "ready" && mode.value === "tavern" && active.value,
     );
@@ -648,6 +735,10 @@ export const RoleplayMiniPanel = {
         stateFetchSeq += 1;
         stateMutationSeq += 1;
         confirmedStateSeq += 1;
+        livePushSeq = 0;
+        overflowRefreshQueued = false;
+        liveOrMutSeq += 1;
+        latestLiveOrMutState = null;
         authoritativeState.value = null;
         reconcilingOwnerState = true;
         try {
@@ -673,17 +764,20 @@ export const RoleplayMiniPanel = {
     onUnmounted(() => {
       unmounted = true;
       focusEpoch += 1;
+      livePushSeq += 1;
+      overflowRefreshQueued = false;
       summaryExpanded.value = false;
       presetDrawerOpen.value = false;
       clearActionFeedback();
     });
 
     async function invokeCardScriptButton(scriptId, buttonName) {
-      if (unmounted || scriptBusy.value || !scriptId || !buttonName) return;
+      if (unmounted || scriptBusy.value || !runtimeActive.value || !scriptId || !buttonName) return;
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++scriptMutationSeq;
+      const pushSnap = livePushSeq;
       scriptBusy.value = true;
       scriptError.value = "";
       scriptSuccessNotice.value = "";
@@ -702,7 +796,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         scriptSuccessNotice.value = t("cardScriptsButtonInvokedToast", { button: buttonName });
       } catch (err) {
@@ -724,7 +818,7 @@ export const RoleplayMiniPanel = {
     }
 
     async function chooseNativeOption(panelId, index) {
-      if (unmounted || choiceSending.value || !panelId) return;
+      if (unmounted || choiceSending.value || !runtimeActive.value || !panelId) return;
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const scopeSnap = tavernScopeKey.value;
@@ -757,10 +851,11 @@ export const RoleplayMiniPanel = {
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const seq = ++resumeMutationSeq;
+      const pushSnap = livePushSeq;
       resumingScene.value = true;
       resumeError.value = "";
       try {
-        await owner.call("resume_scene", { scene: sceneNum });
+        const nextView = await owner.call("resume_scene", { scene: sceneNum });
         if (
           unmounted ||
           epochSnap !== focusEpoch ||
@@ -769,7 +864,11 @@ export const RoleplayMiniPanel = {
         ) {
           return;
         }
-        await refreshSessionState();
+        if (nextView && typeof nextView === "object" && typeof nextView.mode === "string") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        } else if (livePushSeq === pushSnap) {
+          await refreshSessionState();
+        }
         if (
           unmounted ||
           epochSnap !== focusEpoch ||
@@ -796,10 +895,11 @@ export const RoleplayMiniPanel = {
     }
 
     async function uploadActorPortrait(payload) {
-      if (unmounted || novelActionBusy.value || !isActiveNovel.value) return;
+      if (unmounted || novelActionBusy.value || !isActiveNovel.value || !runtimeActive.value) return;
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const seq = ++novelActionSeq;
+      const pushSnap = livePushSeq;
       novelActionBusy.value = true;
       novelActionError.value = "";
       try {
@@ -818,7 +918,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         notify(t("sheetPortraitUploadedToast"), "success");
       } catch (err) {
@@ -838,10 +938,19 @@ export const RoleplayMiniPanel = {
     }
 
     async function saveCastMemberToLibrary(actorId) {
-      if (unmounted || novelActionBusy.value || !isActiveNovel.value || !actorId) return;
+      if (
+        unmounted ||
+        novelActionBusy.value ||
+        !isActiveNovel.value ||
+        !runtimeActive.value ||
+        !actorId
+      ) {
+        return;
+      }
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const seq = ++novelActionSeq;
+      const pushSnap = livePushSeq;
       novelActionBusy.value = true;
       novelActionError.value = "";
       try {
@@ -855,7 +964,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         notify(t("sheetSavedToLibraryToast"), "success");
       } catch (err) {
@@ -885,6 +994,7 @@ export const RoleplayMiniPanel = {
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const seq = ++storyChoicesSeq;
+      const pushSnap = livePushSeq;
       storyChoicesBusy.value = true;
       try {
         const nextView = await owner.call("set_story_choices", {
@@ -899,7 +1009,7 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
       } catch (err) {
         if (
@@ -936,6 +1046,10 @@ export const RoleplayMiniPanel = {
 
     async function performDiceRoll(sendToChat) {
       if (unmounted || diceBusy.value || (!isActiveTavern.value && !isActiveNovel.value)) return;
+      if (sendToChat && !runtimeActive.value) {
+        diceError.value = t("diceSendDormantHint");
+        return;
+      }
       const expr = String(diceExpression.value || "").trim();
       if (!expr) {
         diceError.value = t("diceExprRequired");
@@ -1010,6 +1124,7 @@ export const RoleplayMiniPanel = {
       const epochSnap = focusEpoch;
       const focusSnap = focusScopeKey.value;
       const seq = ++miniObjectiveSeq;
+      const pushSnap = livePushSeq;
       miniObjectiveBusy.value = true;
       try {
         const res = await owner.call("upsert_objective", {
@@ -1027,9 +1142,9 @@ export const RoleplayMiniPanel = {
           return;
         }
         if (res && res.state && typeof res.state === "object") {
-          commitOwnerState(res.state, false);
+          commitMutationStateReply(res.state, false, pushSnap);
         } else if (res && typeof res === "object" && typeof res.mode === "string") {
-          commitOwnerState(res, false);
+          commitMutationStateReply(res, false, pushSnap);
         }
       } catch (err) {
         if (
@@ -1056,6 +1171,7 @@ export const RoleplayMiniPanel = {
       const scopeSnap = tavernScopeKey.value;
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call(action, args);
       if (
         unmounted ||
@@ -1077,7 +1193,7 @@ export const RoleplayMiniPanel = {
       ) {
         const isCurrentGen =
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
-        commitOwnerState(candidate, isCurrentGen);
+        commitMutationStateReply(candidate, isCurrentGen, pushSnap);
       }
       return res;
     }
@@ -1088,20 +1204,44 @@ export const RoleplayMiniPanel = {
       const focusSnap = focusScopeKey.value;
       const seq = ++stateFetchSeq;
       const confirmedSnap = confirmedStateSeq;
-      const res = await owner.refresh();
-      if (
-        unmounted ||
-        epochSnap !== focusEpoch ||
-        focusScopeKey.value !== focusSnap ||
-        seq !== stateFetchSeq ||
-        confirmedSnap !== confirmedStateSeq
-      ) {
-        return null;
+      const pushSnap = livePushSeq;
+      const liveMutSnap = liveOrMutSeq;
+      guardedRefreshDepth += 1;
+      try {
+        const res = await owner.refresh();
+        if (
+          unmounted ||
+          epochSnap !== focusEpoch ||
+          focusScopeKey.value !== focusSnap
+        ) {
+          return null;
+        }
+        if (livePushSeq !== pushSnap) {
+          return null;
+        }
+        if (liveOrMutSeq !== liveMutSnap && latestLiveOrMutState) {
+          const resRev = extractExplicitPresetRevision(res);
+          const liveRev = extractExplicitPresetRevision(latestLiveOrMutState);
+          const refreshHasNewerRev =
+            latestLiveOrMutState.active !== false &&
+            resRev !== null &&
+            liveRev !== null &&
+            resRev > liveRev;
+          if (!refreshHasNewerRev && authoritativeState.value !== latestLiveOrMutState) {
+            commitOwnerState(latestLiveOrMutState, true);
+          }
+          return null;
+        }
+        if (seq !== stateFetchSeq || confirmedSnap !== confirmedStateSeq) {
+          return null;
+        }
+        if (res && typeof res === "object") {
+          commitOwnerState(res, true);
+        }
+        return res;
+      } finally {
+        guardedRefreshDepth = Math.max(0, guardedRefreshDepth - 1);
       }
-      if (res && typeof res === "object") {
-        commitOwnerState(res, true);
-      }
-      return res;
     }
 
     function openNovelReader() {
@@ -1137,6 +1277,7 @@ export const RoleplayMiniPanel = {
       state,
       mode,
       active,
+      runtimeActive,
       isActiveTavern,
       isActiveNovel,
       isActiveNpc,
@@ -1310,7 +1451,23 @@ export const RoleplayMiniPanel = {
         {{ t('loading') }}
       </p>
 
-      <template v-else-if="isActiveTavern">
+      <template v-else>
+        <div
+          v-if="!runtimeActive"
+          class="ktrp-banner ktrp-banner--warn ktrp-dormant-banner ktrp-mini-section"
+          role="status"
+          data-testid="kt-rp-dormant-banner"
+        >
+          <div class="ktrp-inline-actions">
+            <span class="ktrp-chip ktrp-chip--warn" data-testid="kt-rp-dormant-badge">
+              {{ t('dormantBadge') }}
+            </span>
+            <strong class="ktrp-warn-title">{{ t('dormantBannerTitle') }}</strong>
+          </div>
+          <p class="ktrp-muted">{{ t('dormantBannerBody') }}</p>
+        </div>
+
+        <template v-if="isActiveTavern">
         <MvuStatusBar
           v-if="hasPublicMvuStatus"
           class="ktrp-mini-section"
@@ -1455,6 +1612,7 @@ export const RoleplayMiniPanel = {
           :scope-key="tavernScopeKey"
           :mvu-public-signature="mvuPublicSignature"
           :web-panel-meta="state.webPanel"
+          :runtime-active="runtimeActive"
           :player-name="state.player?.name || 'Player'"
           :character-name="state.name || ''"
         />
@@ -1492,7 +1650,7 @@ export const RoleplayMiniPanel = {
                 v-for="(btnName, btnIdx) in group.buttons"
                 :key="btnName"
                 size="sm"
-                :disabled="scriptBusy"
+                :disabled="scriptBusy || !runtimeActive"
                 :data-testid="'kt-rp-mini-script-btn-' + group.id + '-' + btnIdx"
                 :data-script-id="group.id"
                 :data-button-name="btnName"
@@ -1524,7 +1682,7 @@ export const RoleplayMiniPanel = {
                 v-for="(opt, idx) in panel.options"
                 :key="idx"
                 size="sm"
-                :disabled="choiceSending"
+                :disabled="choiceSending || !runtimeActive"
                 :data-testid="'kt-rp-mini-choice-btn-' + panel.id + '-' + idx"
                 @click="chooseNativeOption(panel.id, idx)"
               >
@@ -1639,6 +1797,7 @@ export const RoleplayMiniPanel = {
             :allow-upload-portrait="!selectedNovelTab.isPlayer"
             :allow-save-to-library="!selectedNovelTab.isPlayer && Boolean(selectedNovelTab.data.ephemeral && !selectedNovelTab.data.cardId)"
             :busy="novelActionBusy || resumingScene"
+            :runtime-active="runtimeActive"
             :on-upload-portrait="uploadActorPortrait"
             :on-save-to-library="saveCastMemberToLibrary"
             compact
@@ -1676,6 +1835,7 @@ export const RoleplayMiniPanel = {
         <div class="ktrp-mini-head" data-testid="kt-rp-mini-inactive">
           <p class="ktrp-muted">{{ t('miniPanelInactiveHint') }}</p>
         </div>
+      </template>
       </template>
 
       <!-- Quick Host-Verified Dice Roller (Tavern + Novel Director) -->
@@ -1784,13 +1944,21 @@ export const RoleplayMiniPanel = {
             <ActionButton
               size="sm"
               variant="primary"
-              :disabled="diceBusy"
+              :disabled="diceBusy || !runtimeActive"
               data-testid="kt-rp-dice-roll-send-btn"
               @click="performDiceRoll(true)"
             >
               {{ t('diceRollSendBtn') }}
             </ActionButton>
           </div>
+
+          <p
+            v-if="!runtimeActive"
+            class="ktrp-muted"
+            data-testid="kt-rp-dice-send-dormant-hint"
+          >
+            {{ t('diceSendDormantHint') }}
+          </p>
 
           <p v-if="diceError" class="ktrp-error-inline" role="alert" data-testid="kt-rp-dice-error">
             {{ diceError }}

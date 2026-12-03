@@ -7,6 +7,7 @@ from uuid import uuid4
 from kohakuterrarium.llm.base import fork_llm
 from kohakuterrarium.llm.message import SystemMessage, UserMessage
 from kohakuterrarium.terrarium.tools.context import (
+    GroupToolError,
     resolve_group_context,
     resolve_group_target,
 )
@@ -31,6 +32,7 @@ LEDGER = "novelRevision"
 VARIANT_INPUTS = "novelRevisionVariantInputs"
 BASELINE = "novelRevisionBaseline"
 RUN = "novelRevisionRun"
+ORIGIN = 'novelRevisionOrigin'
 PLAYER_INPUT = "novelLastPlayerInput"
 REVISION_ACTIONS = {"suggest_span_rewrite", "apply_span_edit", "rewrite_latest_scene", "select_scene_variant"}
 
@@ -57,6 +59,7 @@ class VariantInput(StoryModel):
 
 
 class ActiveRevision(StoryModel):
+    runId: str = ''
     mode: Literal["director_rewrite", "full_rerun"]
     instruction: str
     owner_note: AuthorNote | None = None
@@ -138,7 +141,7 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
     inputs = {item.id: stored_inputs[item.id] for item in variants if item.id in stored_inputs}
     inputs[variant.id] = VariantInput(dispatchedScene=before.pending, lastPlayerInput=ledger.lastPlayerInput).model_dump()
     ledger = ledger.model_copy(update={"variants": variants, "activeIndex": len(variants) - 1, "dispatchedScene": before.pending})
-    return {LEDGER: ledger.model_dump(), VARIANT_INPUTS: inputs, RUN: None, BASELINE: None, 'memoryBeforeScene':None}
+    return {LEDGER: ledger.model_dump(), VARIANT_INPUTS: inputs, RUN: None, ORIGIN: None, BASELINE: None, 'memoryBeforeScene':None}
 
 
 def _active_variant_id(ledger: RevisionLedger | None) -> str | None:
@@ -295,7 +298,8 @@ def _edit(host, story: Story, chapter: Chapter, clean: str, request: SpanEdit) -
 
 
 async def _rewrite(host, ledger: RevisionLedger, request: Rewrite) -> dict[str, object]:
-    root = host.binding.host_agent
+    binding = host.binding
+    root = binding.host_agent
     if not root.is_running or root.paused:
         raise SceneError("Start or unpause the director before rewriting a scene")
     original = ledger
@@ -316,18 +320,75 @@ async def _rewrite(host, ledger: RevisionLedger, request: Rewrite) -> dict[str, 
         prompt += f"\nPlayer input:\n{ledger.lastPlayerInput}"
     if instruction:
         prompt += f"\nDirector guidance:\n{instruction}"
-    meta = {LEDGER: ledger.model_dump(), RUN: run.model_dump(), BASELINE: None}
+    run = run.model_copy(update={'runId': uuid4().hex})
+    store = binding.session_store
+
+    def cancel_this_run() -> bool:
+        if (host.binding is not binding or binding.session_store is not store or store is None
+                or getattr(store, '_closed', False) or root.plugins.get_plugin('roleplay') is not host):
+            return False
+        active = active_revision(binding)
+        if active is None or active.runId != run.runId:
+            return False
+        # The KT inbox can outlive stop/start. Remove only our own unclaimed input.
+        root.cancel_pending(run.runId)
+        return _restore_unfinished(host, original)
+
+    origin = {'runId': run.runId, 'scene': original.sceneNumber, 'variantId': _active_variant_id(original),
+              'lastPlayerInput': original.lastPlayerInput}
+    meta = {LEDGER: ledger.model_dump(), RUN: run.model_dump(), ORIGIN: origin, BASELINE: None}
     sync_story_to_cast(host, target, reset, metadata=meta)
     host.can_open_scene = target.pending is None
-    _emit(host)
+    host._cancel_rewrite = cancel_this_run
+    queued = False
     try:
-        ran = await root.inject_input(prompt, source="web")
+        _emit(host)
+        ran = await root.inject_input(prompt, source="web", pending_id=run.runId)
+        queued = ran is False
+        if queued and host._cancel_rewrite is cancel_this_run:
+            host._queued_rewrite_id = run.runId
+            host._watch_queued_rewrite()
     except BaseException:
-        _restore_unfinished(host, original)
+        cancel_this_run()
         raise
-    if ran and _restore_unfinished(host, original):
+    finally:
+        if not queued and host._cancel_rewrite is cancel_this_run:
+            host._cancel_rewrite = None
+    if host.binding is not binding:
+        raise SceneError('The director changed while rewriting the scene; reopen the reader')
+    if ran and cancel_this_run():
         raise SceneError("The rewrite produced no committed scene; the previous variant was restored")
     return _emit(host)
+
+
+def reconcile_interrupted_rewrite(host) -> bool:
+    """On a new runtime only, recover an identified abandoned run after graph attachment."""
+    binding = host.binding
+    if binding is None or binding.session_store is None:
+        return False
+    run = active_revision(binding)
+    if run is None or host._cancel_rewrite is not None or (run.mode == 'full_rerun' and host.story().pending is not None):
+        return True
+    if any((item.event.context or {}).get('pending_id') == run.runId for item in (getattr(binding.host_agent, '_active_event_run', None) or ())):
+        return False
+    origin = binding.get_state(ORIGIN)
+    ledger = ledger_for(binding)
+    if not (isinstance(origin, dict) and run.runId and origin.get('runId') == run.runId and ledger is not None
+            and origin.get('scene') == ledger.sceneNumber and origin.get('variantId') and origin['variantId'] == _active_variant_id(ledger)
+            and isinstance(origin.get('lastPlayerInput'), str)):
+        return True
+    # Manifest adoption can start the director before its cast exists. Defer, never restore only half the cast.
+    try:
+        group = resolve_group_context(binding.host_agent.executor._build_tool_context())
+        for actor in ledger.variants[ledger.activeIndex].story.cast:
+            child = resolve_group_target(group, actor).agent.plugins.get_plugin('roleplay')
+            if not child or not child.binding or child.binding.session_store is not binding.session_store:
+                return False
+    except GroupToolError:
+        return False
+    binding.host_agent.cancel_pending(run.runId)
+    _restore_unfinished(host, ledger.model_copy(update={'lastPlayerInput': origin['lastPlayerInput']}))
+    return True
 
 
 def _restore_unfinished(host, ledger: RevisionLedger) -> bool:
@@ -346,7 +407,7 @@ def _restore_unfinished(host, ledger: RevisionLedger) -> bool:
     restored = selected.story.model_copy(update=overrides)
     variants[ledger.activeIndex] = selected.model_copy(update={'story': restored})
     ledger = ledger.model_copy(update={'variants':variants})
-    sync_story_to_cast(host, restored, metadata={LEDGER: ledger.model_dump(), RUN: None, BASELINE: None})
+    sync_story_to_cast(host, restored, metadata={LEDGER: ledger.model_dump(), RUN: None, ORIGIN: None, BASELINE: None})
     host.can_open_scene = False
     _emit(host)
     return True

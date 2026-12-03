@@ -12,7 +12,9 @@ import {
   DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   buildOffsetParagraphs,
   exportNovelMarkdown,
+  extractExplicitPresetRevision,
   findPrivilegedRootCreature,
+  isRoleplayRuntimeActive,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
   preserveFresherPresetSlice,
@@ -218,7 +220,14 @@ export const NovelReaderView = {
     let stateFetchSeq = 0;
     let stateMutationSeq = 0;
     let confirmedStateSeq = 0;
+    let livePushSeq = 0;
+    let directLiveOrMutSeq = 0;
+    let latestDirectLiveOrMutState = null;
+    let bridgedLivePushSeq = 0;
+    let bridgedLiveOrMutSeq = 0;
     let reconcilingDirectState = false;
+    let guardedRefreshDepth = 0;
+    let overflowRefreshQueued = false;
     let actionSeq = 0;
     let worldbookSeq = 0;
     let revisionSeq = 0;
@@ -292,10 +301,71 @@ export const NovelReaderView = {
       return true;
     }
 
+    function commitDirectLiveOrMutationState(nextState, allowInactiveReset) {
+      if (commitDirectNovelState(nextState, allowInactiveReset)) {
+        directLiveOrMutSeq += 1;
+        latestDirectLiveOrMutState = directAuthoritativeState.value;
+        return true;
+      }
+      return false;
+    }
+
+    function commitDirectMutationStateReply(nextState, allowInactiveReset, pushSnap) {
+      if (unmounted || livePushSeq !== pushSnap) return false;
+      return commitDirectLiveOrMutationState(nextState, allowInactiveReset);
+    }
+
+    function scheduleDirectRecoveryRefresh() {
+      if (
+        overflowRefreshQueued ||
+        guardedRefreshDepth > 0 ||
+        unmounted ||
+        !isDirectNovelOwner.value
+      ) {
+        return;
+      }
+      const pushSnap = livePushSeq;
+      const sidSnap = currentScopeSessionId.value;
+      overflowRefreshQueued = true;
+      queueMicrotask(() => {
+        overflowRefreshQueued = false;
+        if (
+          unmounted ||
+          guardedRefreshDepth > 0 ||
+          !isDirectNovelOwner.value ||
+          livePushSeq !== pushSnap ||
+          currentScopeSessionId.value !== sidSnap
+        ) {
+          return;
+        }
+        void refreshDirectorSession();
+      });
+    }
+
+    watch(
+      currentScopeSessionId,
+      (nextSid, prevSid) => {
+        if (nextSid === prevSid) return;
+        livePushSeq = 0;
+        overflowRefreshQueued = false;
+        directLiveOrMutSeq += 1;
+        latestDirectLiveOrMutState = null;
+        confirmedStateSeq += 1;
+        stateFetchSeq += 1;
+        stateMutationSeq += 1;
+        directAuthoritativeState.value =
+          !targetOverrideMismatch.value && owner.state.value?.mode === "novel"
+            ? owner.state.value
+            : null;
+      },
+      { flush: "sync" },
+    );
+
     if (typeof owner.on === "function") {
       owner.on("state", (liveState) => {
         if (!unmounted && !targetOverrideMismatch.value && liveState?.mode === "novel") {
-          commitDirectNovelState(liveState, true);
+          livePushSeq += 1;
+          commitDirectLiveOrMutationState(liveState, true);
         }
       });
     }
@@ -303,14 +373,60 @@ export const NovelReaderView = {
     watch(
       () => owner.state.value,
       (nextVal) => {
-        if (reconcilingDirectState) return;
+        if (reconcilingDirectState || unmounted) return;
         if (!nextVal || typeof nextVal !== "object") {
+          if (livePushSeq > 0 && directAuthoritativeState.value && owner.status.value === "ready") {
+            if (owner.state.value !== directAuthoritativeState.value) {
+              reconcilingDirectState = true;
+              try {
+                owner.state.value = directAuthoritativeState.value;
+              } finally {
+                reconcilingDirectState = false;
+              }
+            }
+            return;
+          }
           directAuthoritativeState.value = null;
           confirmedStateSeq += 1;
           stateFetchSeq += 1;
+          directLiveOrMutSeq += 1;
+          latestDirectLiveOrMutState = null;
           return;
         }
         if (!targetOverrideMismatch.value && nextVal.mode === "novel") {
+          // Discard unguarded SDK auto-refresh (initial mount / overflow) writes when this
+          // direct scope has already received a WS state push. When the discarded snapshot
+          // diverges in runtimeActive / active / presetRevision, schedule a guarded
+          // refreshDirectorSession() so missed WS wakeups via overflow recover cleanly.
+          if (livePushSeq > 0 && directAuthoritativeState.value) {
+            const cur = directAuthoritativeState.value;
+            const curRev = extractExplicitPresetRevision(cur);
+            const nextRev = extractExplicitPresetRevision(nextVal);
+            const runtimeConflicts =
+              isRoleplayRuntimeActive(nextVal) !== isRoleplayRuntimeActive(cur);
+            const activeConflicts = Boolean(nextVal.active) !== Boolean(cur.active);
+            const revConflicts = (curRev ?? null) !== (nextRev ?? null);
+            const isSameModeStaleOrEqualRev =
+              cur.mode === nextVal.mode &&
+              (curRev === null || nextRev === null || nextRev <= curRev);
+            if (runtimeConflicts || isSameModeStaleOrEqualRev || activeConflicts) {
+              if (owner.state.value !== cur) {
+                reconcilingDirectState = true;
+                try {
+                  owner.state.value = cur;
+                } finally {
+                  reconcilingDirectState = false;
+                }
+              }
+              if (
+                (runtimeConflicts || activeConflicts || revConflicts) &&
+                guardedRefreshDepth === 0
+              ) {
+                scheduleDirectRecoveryRefresh();
+              }
+              return;
+            }
+          }
           commitDirectNovelState(nextVal, false);
         }
       },
@@ -319,6 +435,7 @@ export const NovelReaderView = {
     const sessionPresetRevision = computed(() => resolveSessionPresetRevision(activeRawState.value));
 
     const novelView = computed(() => projectNovelView(activeRawState.value));
+    const runtimeActive = computed(() => isRoleplayRuntimeActive(activeRawState.value));
     const chapters = computed(() => novelView.value.chapters);
     const revision = computed(() => novelView.value.revision);
     const latestChapter = computed(() =>
@@ -484,6 +601,13 @@ export const NovelReaderView = {
       }
     });
 
+    watch(runtimeActive, (isActive) => {
+      if (!isActive) {
+        rewriteDrawerOpen.value = false;
+        clearSelectionStudio();
+      }
+    });
+
     function chapterParagraphs(chapter) {
       return buildOffsetParagraphs(chapter.cleanProse || chapter.prose || "");
     }
@@ -521,7 +645,7 @@ export const NovelReaderView = {
     }
 
     function lockSelectionSpan(chapterNumber, start, end) {
-      if (composerLocked.value) return false;
+      if (composerLocked.value || !runtimeActive.value) return false;
       const chapter = chapters.value.find((c) => c.number === chapterNumber);
       if (!chapter) return false;
       const cleanProse = chapter.cleanProse || chapter.prose || "";
@@ -543,7 +667,7 @@ export const NovelReaderView = {
     }
 
     function handleStageSelection() {
-      if (composerLocked.value || !stageEl.value) return;
+      if (composerLocked.value || !runtimeActive.value || !stageEl.value) return;
       const sel =
         typeof window !== "undefined" && typeof window.getSelection === "function"
           ? window.getSelection()
@@ -707,10 +831,16 @@ export const NovelReaderView = {
     }
 
     async function handleSuggestSpan(payload) {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       return await callNovelOwner("suggest_span_rewrite", payload);
     }
 
     async function handleApplySpanEdit(payload) {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const epochSnap = readerVariantEpoch;
       const scopeSnap = currentReaderScopeKey();
       const lockSnap = selectionLock.value;
@@ -741,6 +871,7 @@ export const NovelReaderView = {
     function toggleRewriteDrawer() {
       const rev = revision.value;
       if (!rev || composerLocked.value || mutatingRevision.value) return;
+      if (!rewriteDrawerOpen.value && !runtimeActive.value) return;
       if (!rewriteDrawerOpen.value) {
         rewriteError.value = "";
         rewriteMode.value = rev.canDirectorRewrite ? "director_only" : "full_rerun";
@@ -757,6 +888,7 @@ export const NovelReaderView = {
         !rev ||
         composerLocked.value ||
         mutatingRevision.value ||
+        !runtimeActive.value ||
         index < 0 ||
         index >= rev.variantCount ||
         index === rev.activeIndex
@@ -788,7 +920,7 @@ export const NovelReaderView = {
 
     async function submitSceneRewrite() {
       const rev = revision.value;
-      if (unmounted || !rev || composerLocked.value || mutatingRevision.value) return;
+      if (unmounted || !rev || composerLocked.value || mutatingRevision.value || !runtimeActive.value) return;
       const modeVal = rewriteMode.value === "full_rerun" ? "full_rerun" : "director_only";
       const seq = ++revisionSeq;
       mutatingRevision.value = true;
@@ -943,6 +1075,7 @@ export const NovelReaderView = {
       bridgedScopeSessionId = targetSid || "";
       bridgedScopeCreatureId = canonicalCid;
       confirmedStateSeq += 1;
+      stateFetchSeq += 1;
       bridgedState.value = sameScope
         ? preserveFresherPresetSlice(
             bridgedState.value,
@@ -983,18 +1116,22 @@ export const NovelReaderView = {
       }
       const seq = ++stateFetchSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = bridgedLivePushSeq;
       try {
         const nextState = await fetchBridgedRootState(sid, cid);
         if (
           unmounted ||
           seq !== stateFetchSeq ||
           confirmedSnap !== confirmedStateSeq ||
+          bridgedLivePushSeq !== pushSnap ||
           activeSessionId.value !== sid
         ) {
           return;
         }
         if (nextState?.mode === "novel") {
-          applyBridgedNovelState(nextState, sid, cid, false, true);
+          if (applyBridgedNovelState(nextState, sid, cid, false, true)) {
+            bridgedLiveOrMutSeq += 1;
+          }
           bridgeError.value = "";
         }
       } catch (err) {
@@ -1060,7 +1197,9 @@ export const NovelReaderView = {
         }
         if (msg?.type === "event" && msg.event === "state" && msg.data?.mode === "novel") {
           stateFetchSeq += 1;
+          bridgedLivePushSeq += 1;
           if (applyBridgedNovelState(msg.data, sessionId, creatureId, false, true)) {
+            bridgedLiveOrMutSeq += 1;
             bridgeError.value = "";
           }
         } else if (msg?.type === "overflow") {
@@ -1104,6 +1243,10 @@ export const NovelReaderView = {
         const initialCidSnap = String(props.initialCreatureId || "");
         const targetSid = String(initialSidSnap || activeSessionId.value || "");
         const targetCid = String(initialCidSnap || activeCreatureId.value || "");
+        const preDiscoverLiveSeq = bridgedLiveOrMutSeq;
+        const preDiscoverPushSeq = bridgedLivePushSeq;
+        const preDiscoverConfirmed = confirmedStateSeq;
+        const preDiscoverFetchSeq = stateFetchSeq;
 
         if (targetSid && targetCid) {
           try {
@@ -1127,7 +1270,17 @@ export const NovelReaderView = {
                 activeCreatureId.value !== resolvedCid;
               activeSessionId.value = targetSid;
               activeCreatureId.value = resolvedCid;
-              applyBridgedNovelState(directState, targetSid, resolvedCid, directChanged, false);
+              if (
+                directChanged ||
+                (bridgedLivePushSeq === preDiscoverPushSeq &&
+                  bridgedLiveOrMutSeq === preDiscoverLiveSeq &&
+                  confirmedStateSeq === preDiscoverConfirmed &&
+                  stateFetchSeq === preDiscoverFetchSeq)
+              ) {
+                if (applyBridgedNovelState(directState, targetSid, resolvedCid, directChanged, false)) {
+                  bridgedLiveOrMutSeq += 1;
+                }
+              }
               connectOwnerSocket(targetSid, resolvedCid);
             }
           } catch {
@@ -1136,6 +1289,10 @@ export const NovelReaderView = {
           }
         }
 
+        const preProbeLiveSeq = bridgedLiveOrMutSeq;
+        const preProbePushSeq = bridgedLivePushSeq;
+        const preProbeConfirmed = confirmedStateSeq;
+        const preProbeFetchSeq = stateFetchSeq;
         try {
           const resp = await kt.api.request({
             method: "GET",
@@ -1199,7 +1356,17 @@ export const NovelReaderView = {
             activeCreatureId.value !== chosen.creatureId;
           activeSessionId.value = chosen.sessionId;
           activeCreatureId.value = chosen.creatureId;
-          applyBridgedNovelState(chosen.state, chosen.sessionId, chosen.creatureId, changed, false);
+          if (
+            changed ||
+            (bridgedLivePushSeq === preProbePushSeq &&
+              bridgedLiveOrMutSeq === preProbeLiveSeq &&
+              confirmedStateSeq === preProbeConfirmed &&
+              stateFetchSeq === preProbeFetchSeq)
+          ) {
+            if (applyBridgedNovelState(chosen.state, chosen.sessionId, chosen.creatureId, changed, false)) {
+              bridgedLiveOrMutSeq += 1;
+            }
+          }
           if (changed || !ownerSocket) {
             connectOwnerSocket(chosen.sessionId, chosen.creatureId);
           }
@@ -1230,6 +1397,7 @@ export const NovelReaderView = {
       stateFetchSeq += 1;
       stateMutationSeq += 1;
       confirmedStateSeq += 1;
+      bridgedLivePushSeq = 0;
       bridgedScopeSessionId = "";
       bridgedScopeCreatureId = "";
       bridgedState.value = null;
@@ -1266,6 +1434,8 @@ export const NovelReaderView = {
       };
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const directPushSnap = livePushSeq;
+      const bridgedPushSnap = bridgedLivePushSeq;
       if (isDirectNovelOwner.value) {
         const directSid = currentScopeSessionId.value;
         const directCid =
@@ -1288,7 +1458,7 @@ export const NovelReaderView = {
         ) {
           const isCurrentGen =
             mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
-          commitDirectNovelState(res, isCurrentGen);
+          commitDirectMutationStateReply(res, isCurrentGen, directPushSnap);
         }
         return res;
       }
@@ -1324,7 +1494,12 @@ export const NovelReaderView = {
         const isCurrentGen =
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
         stateFetchSeq += 1;
-        applyBridgedNovelState(result, sid, cid, false, isCurrentGen);
+        if (
+          bridgedLivePushSeq === bridgedPushSnap &&
+          applyBridgedNovelState(result, sid, cid, false, isCurrentGen)
+        ) {
+          bridgedLiveOrMutSeq += 1;
+        }
       }
       return result;
     }
@@ -1344,19 +1519,40 @@ export const NovelReaderView = {
       if (isDirectNovelOwner.value) {
         const seq = ++stateFetchSeq;
         const confirmedSnap = confirmedStateSeq;
-        const res = await owner.refresh();
-        if (
-          unmounted ||
-          !isDirectNovelOwner.value ||
-          seq !== stateFetchSeq ||
-          confirmedSnap !== confirmedStateSeq
-        ) {
-          return null;
+        const pushSnap = livePushSeq;
+        const liveMutSnap = directLiveOrMutSeq;
+        guardedRefreshDepth += 1;
+        try {
+          const res = await owner.refresh();
+          if (unmounted || !isDirectNovelOwner.value) {
+            return null;
+          }
+          if (livePushSeq !== pushSnap) {
+            return directAuthoritativeState.value;
+          }
+          if (directLiveOrMutSeq !== liveMutSnap && latestDirectLiveOrMutState) {
+            const resRev = extractExplicitPresetRevision(res);
+            const liveRev = extractExplicitPresetRevision(latestDirectLiveOrMutState);
+            const refreshHasNewerRev =
+              latestDirectLiveOrMutState.active !== false &&
+              resRev !== null &&
+              liveRev !== null &&
+              resRev > liveRev;
+            if (!refreshHasNewerRev && directAuthoritativeState.value !== latestDirectLiveOrMutState) {
+              commitDirectNovelState(latestDirectLiveOrMutState, true);
+            }
+            return directAuthoritativeState.value;
+          }
+          if (seq !== stateFetchSeq || confirmedSnap !== confirmedStateSeq) {
+            return null;
+          }
+          if (res && typeof res === "object" && res.mode === "novel") {
+            commitDirectNovelState(res, true);
+          }
+          return directAuthoritativeState.value;
+        } finally {
+          guardedRefreshDepth = Math.max(0, guardedRefreshDepth - 1);
         }
-        if (res && typeof res === "object" && res.mode === "novel") {
-          commitDirectNovelState(res, true);
-        }
-        return directAuthoritativeState.value;
       }
       if (activeSessionId.value) {
         await refreshBridgedState();
@@ -1465,6 +1661,9 @@ export const NovelReaderView = {
 
     onUnmounted(() => {
       unmounted = true;
+      livePushSeq += 1;
+      bridgedLivePushSeq += 1;
+      overflowRefreshQueued = false;
       closeSocket();
       stopPolling();
       if (typeof window !== "undefined") {
@@ -1474,7 +1673,9 @@ export const NovelReaderView = {
 
     async function submitNovelText(rawText) {
       const text = String(rawText ?? "").trim();
-      if (unmounted || !text || sendingInput.value || composerLocked.value) return;
+      if (unmounted || !text || sendingInput.value || composerLocked.value || !runtimeActive.value) {
+        return;
+      }
       const seq = ++actionSeq;
       const clearedComposer = text === composerDraft.value.trim();
       sendingInput.value = true;
@@ -1497,7 +1698,13 @@ export const NovelReaderView = {
     }
 
     async function chooseOption(option) {
-      if (!enableStoryChoices.value || !option?.text || sendingInput.value || composerLocked.value) {
+      if (
+        !enableStoryChoices.value ||
+        !option?.text ||
+        sendingInput.value ||
+        composerLocked.value ||
+        !runtimeActive.value
+      ) {
         return;
       }
       await submitNovelText(option.text);
@@ -1510,7 +1717,13 @@ export const NovelReaderView = {
     }
 
     function prefillChoice(option) {
-      if (!enableStoryChoices.value || !option?.text || sendingInput.value || composerLocked.value) {
+      if (
+        !enableStoryChoices.value ||
+        !option?.text ||
+        sendingInput.value ||
+        composerLocked.value ||
+        !runtimeActive.value
+      ) {
         return;
       }
       composerDraft.value = option.text;
@@ -1562,7 +1775,7 @@ export const NovelReaderView = {
     }
 
     function triggerChapterCgUpload(chapterNumber) {
-      if (uploadingCg.value || sendingInput.value) return;
+      if (uploadingCg.value || sendingInput.value || !runtimeActive.value) return;
       actionError.value = "";
       uploadTargetChapter.value = chapterNumber;
       cgInput.value?.click();
@@ -1573,7 +1786,7 @@ export const NovelReaderView = {
       if (event.target) event.target.value = "";
       const targetNum = uploadTargetChapter.value;
       uploadTargetChapter.value = null;
-      if (!file || targetNum === null || uploadingCg.value) return;
+      if (!file || targetNum === null || uploadingCg.value || !runtimeActive.value) return;
 
       const check = validateMediaImageFile(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
       if (!check.ok) {
@@ -1667,7 +1880,7 @@ export const NovelReaderView = {
 
     function refreshAll() {
       if (isDirectNovelOwner.value) {
-        void owner.refresh();
+        void refreshDirectorSession();
       } else {
         void discoverNovelSessions();
       }
@@ -1692,6 +1905,7 @@ export const NovelReaderView = {
       isPackageOwner,
       novelState: activeRawState,
       novelView,
+      runtimeActive,
       chapters,
       activeChapterNumber,
       activeChapterIndex,
@@ -1966,6 +2180,21 @@ export const NovelReaderView = {
         </div>
       </header>
 
+      <div
+        v-if="novelState && !runtimeActive"
+        class="ktrp-banner ktrp-banner--warn ktrp-dormant-banner ktrp-reader-dormant-banner"
+        role="status"
+        data-testid="kt-rp-dormant-banner"
+      >
+        <div class="ktrp-inline-actions">
+          <span class="ktrp-chip ktrp-chip--warn" data-testid="kt-rp-dormant-badge">
+            {{ t('dormantBadge') }}
+          </span>
+          <strong class="ktrp-warn-title">{{ t('dormantBannerTitle') }}</strong>
+        </div>
+        <p class="ktrp-muted">{{ t('dormantBannerBody') }}</p>
+      </div>
+
       <!-- Connection / Loading States -->
       <div
         v-if="!isDirectNovelOwner && !isPackageOwner && (owner.status.value === 'error' || owner.status.value === 'absent')"
@@ -2208,7 +2437,7 @@ export const NovelReaderView = {
             accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
             hidden
             tabindex="-1"
-            :disabled="uploadingCg"
+            :disabled="uploadingCg || !runtimeActive"
             data-testid="kt-rp-reader-upload-cg-input"
             @change="handleCgFileChange"
           />
@@ -2257,7 +2486,7 @@ export const NovelReaderView = {
                           type="button"
                           class="ktrp-reader-seg-btn"
                           :aria-label="t('variantPrevLabel')"
-                          :disabled="composerLocked || mutatingRevision || revision.activeIndex <= 0"
+                          :disabled="composerLocked || mutatingRevision || !runtimeActive || revision.activeIndex <= 0"
                           data-testid="kt-rp-variant-prev"
                           @click="selectSceneVariant(revision.activeIndex - 1)"
                         >
@@ -2271,7 +2500,7 @@ export const NovelReaderView = {
                           type="button"
                           class="ktrp-reader-seg-btn"
                           :aria-label="t('variantNextLabel')"
-                          :disabled="composerLocked || mutatingRevision || revision.activeIndex >= revision.variantCount - 1"
+                          :disabled="composerLocked || mutatingRevision || !runtimeActive || revision.activeIndex >= revision.variantCount - 1"
                           data-testid="kt-rp-variant-next"
                           @click="selectSceneVariant(revision.activeIndex + 1)"
                         >
@@ -2283,7 +2512,7 @@ export const NovelReaderView = {
                         v-if="isRevisionChapter(ch)"
                         size="sm"
                         :variant="rewriteDrawerOpen ? 'primary' : 'ghost'"
-                        :disabled="composerLocked || mutatingRevision || (!revision.canDirectorRewrite && !revision.canFullRerun)"
+                        :disabled="composerLocked || mutatingRevision || !runtimeActive || (!revision.canDirectorRewrite && !revision.canFullRerun)"
                         data-testid="kt-rp-scene-rewrite-toggle"
                         @click="toggleRewriteDrawer"
                       >
@@ -2293,7 +2522,7 @@ export const NovelReaderView = {
                       <ActionButton
                         size="sm"
                         variant="ghost"
-                        :disabled="uploadingCg || sendingInput"
+                        :disabled="uploadingCg || sendingInput || !runtimeActive"
                         :data-testid="
                           ch.number === activeChapterNumber
                             ? 'kt-rp-reader-upload-cg'
@@ -2317,7 +2546,7 @@ export const NovelReaderView = {
                         id="ktrp-rewrite-mode"
                         v-model="rewriteMode"
                         class="ktrp-select"
-                        :disabled="mutatingRevision"
+                        :disabled="mutatingRevision || !runtimeActive"
                         data-testid="kt-rp-rewrite-mode"
                       >
                         <option value="director_only" :disabled="!revision.canDirectorRewrite">
@@ -2346,7 +2575,7 @@ export const NovelReaderView = {
                         v-model="rewritePlayerInput"
                         rows="2"
                         class="ktrp-textarea"
-                        :disabled="mutatingRevision"
+                        :disabled="mutatingRevision || !runtimeActive"
                         :placeholder="t('sceneRewritePlayerInputPlaceholder')"
                         data-testid="kt-rp-rewrite-player-input"
                       />
@@ -2361,7 +2590,7 @@ export const NovelReaderView = {
                         v-model="rewriteInstruction"
                         rows="2"
                         class="ktrp-textarea"
-                        :disabled="mutatingRevision"
+                        :disabled="mutatingRevision || !runtimeActive"
                         :placeholder="t('sceneRewriteInstructionPlaceholder')"
                         data-testid="kt-rp-rewrite-instruction"
                       />
@@ -2380,7 +2609,7 @@ export const NovelReaderView = {
                       <ActionButton
                         size="sm"
                         variant="primary"
-                        :disabled="composerLocked || mutatingRevision"
+                        :disabled="composerLocked || mutatingRevision || !runtimeActive"
                         data-testid="kt-rp-rewrite-submit"
                         @click="submitSceneRewrite"
                       >
@@ -2435,7 +2664,7 @@ export const NovelReaderView = {
                       data-testid="kt-rp-reader-selection-mark"
                     >{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></p>
                     <button
-                      v-if="!composerLocked"
+                      v-if="!composerLocked && runtimeActive"
                       type="button"
                       class="ktrp-para-quick-select"
                       data-testid="kt-rp-para-quick-select"
@@ -2562,7 +2791,7 @@ export const NovelReaderView = {
                   <div class="ktrp-branch-actions">
                     <ActionButton
                       size="sm"
-                      :disabled="sendingInput || composerLocked"
+                      :disabled="sendingInput || composerLocked || !runtimeActive"
                       data-testid="kt-rp-reader-choice-btn"
                       :data-choice-index="idx"
                       @click="chooseOption(opt)"
@@ -2572,7 +2801,7 @@ export const NovelReaderView = {
                     <ActionButton
                       size="sm"
                       variant="ghost"
-                      :disabled="sendingInput || composerLocked"
+                      :disabled="sendingInput || composerLocked || !runtimeActive"
                       data-testid="kt-rp-reader-choice-edit-btn"
                       :data-choice-index="idx"
                       @click.stop="prefillChoice(opt)"
@@ -2584,21 +2813,29 @@ export const NovelReaderView = {
               </div>
             </div>
 
+            <p
+              v-if="!runtimeActive"
+              class="ktrp-muted"
+              data-testid="kt-rp-reader-composer-dormant-hint"
+            >
+              {{ t('novelReaderDormantComposerHint') }}
+            </p>
+
             <div class="ktrp-reader-input-row">
               <textarea
                 ref="composerInputEl"
                 v-model="composerDraft"
                 rows="2"
                 class="ktrp-textarea ktrp-reader-textarea"
-                :disabled="sendingInput || composerLocked"
-                :placeholder="composerPlaceholder"
+                :disabled="sendingInput || composerLocked || !runtimeActive"
+                :placeholder="!runtimeActive ? t('novelReaderInputDormantPlaceholder') : composerPlaceholder"
                 data-testid="kt-rp-reader-input"
                 @keydown.ctrl.enter.prevent="submitNovelText(composerDraft)"
                 @keydown.meta.enter.prevent="submitNovelText(composerDraft)"
               />
               <ActionButton
                 variant="primary"
-                :disabled="sendingInput || composerLocked || !composerDraft.trim()"
+                :disabled="sendingInput || composerLocked || !runtimeActive || !composerDraft.trim()"
                 data-testid="kt-rp-reader-send-btn"
                 @click="submitNovelText(composerDraft)"
               >
@@ -2612,7 +2849,7 @@ export const NovelReaderView = {
         <SelectionStudioPanel
           v-if="selectionLock"
           :selection-lock="selectionLock"
-          :locked="composerLocked || mutatingRevision"
+          :locked="composerLocked || mutatingRevision || !runtimeActive"
           :on-suggest="handleSuggestSpan"
           :on-apply="handleApplySpanEdit"
           @preview="updateSelectionPreview"

@@ -58,6 +58,7 @@ export const MvuPanel = {
     setMvuSettings: { type: Function, default: null },
     retryMvuFork: { type: Function, default: null },
     disabled: { type: Boolean, default: false },
+    runtimeActive: { type: Boolean, default: true },
   },
   setup(props) {
     const t = useRoleplayText();
@@ -163,7 +164,7 @@ export const MvuPanel = {
 
     const topLevelCount = computed(() => Object.keys(displayTree.value || {}).length);
     const diffIndex = computed(() => buildDiffIndex(effectiveLastDiff.value));
-    const controlsLocked = computed(() => Boolean(props.disabled || actionBusy.value));
+    const controlsLocked = computed(() => Boolean(props.disabled || actionBusy.value || !props.runtimeActive));
 
     const canEditTree = computed(
       () => typeof props.editValue === "function" && isPlainObject(displayTree.value),
@@ -430,7 +431,9 @@ export const MvuPanel = {
     };
 
     async function handleRetryFork() {
-      if (controlsLocked.value || typeof props.retryMvuFork !== "function") return;
+      if (controlsLocked.value || !props.runtimeActive || typeof props.retryMvuFork !== "function") {
+        return;
+      }
       actionBusy.value = true;
       actionError.value = "";
       actionStatus.value = "";
@@ -620,7 +623,7 @@ export const MvuPanel = {
         <ActionButton
           v-if="canRetryFork"
           size="sm"
-          :disabled="controlsLocked"
+          :disabled="controlsLocked || !runtimeActive"
           data-testid="kt-rp-mvu-retry-fork-btn"
           @click="handleRetryFork"
         >

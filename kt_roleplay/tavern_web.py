@@ -31,6 +31,8 @@ async def call_web_panel(plugin: RoleplayPlugin, action: str, args: dict[str, ob
         if args:
             raise OwnerArgumentError('The opening web panel does not take arguments')
         panel = {**play.web_panel.model_dump(), 'panelScope': scope}
+        if not plugin._runtime_active:
+            panel['readOnly'] = True
         if legacy := play.legacy_opening_web:
             panel['legacyOpening'] = plugin._opening_web_message(play, legacy.values)
             panel['legacyMarker'] = legacy.marker

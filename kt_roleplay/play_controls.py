@@ -237,7 +237,9 @@ class RollDice(DirectTool):
 
     async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         host = self.host
+        host.require_runtime()
         root = director_for(host)
+        root.require_runtime()
         controls(root)
         if host.mode == "npc":
             if not active_cue(host, root):
@@ -281,6 +283,7 @@ class UpdateObjective(DirectTool):
 
     async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         host = self.host
+        host.require_runtime()
         state = controls(host)
         if host.mode == "novel" and self.tool_id not in host._novel_phase_tools():
             raise OwnerArgumentError("Wait for a director writing turn")
@@ -328,7 +331,8 @@ async def call_control(host, action, args):
         binding = root.binding
         store = binding.session_store
         busy = req.sendToChat and (
-            not agent
+            not root._runtime_active
+            or not agent
             or not agent.is_running
             or agent.paused
             or agent.is_processing
@@ -371,7 +375,7 @@ async def call_control(host, action, args):
                 delivery = "unknown"
             finally:
                 root._dice_in_flight.discard(r.rollId)
-            if root.binding is not binding or binding.session_store is not store:
+            if not root._runtime_active or root.binding is not binding or binding.session_store is not store:
                 raise OwnerArgumentError(
                     "The session changed after dispatch; do not resend this roll"
                 )

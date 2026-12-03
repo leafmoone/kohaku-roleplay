@@ -1164,6 +1164,7 @@ export function projectNovelView(state) {
 
   return {
     active: Boolean(src.active),
+    runtimeActive: src.runtimeActive !== false,
     title: typeof src.title === "string" && src.title.trim() ? src.title.trim() : "",
     rootCreatureId: typeof src.rootCreatureId === "string" ? src.rootCreatureId : "",
     rootName: typeof src.rootName === "string" ? src.rootName : "",
@@ -1765,6 +1766,16 @@ export function resolveSessionPresetRevision(state) {
 }
 
 /**
+ * Determine whether the roleplay runtime is active.
+ * Only an explicit `runtimeActive === false` is treated as dormant;
+ * undefined/missing defaults to `true` for backward compatibility.
+ */
+export function isRoleplayRuntimeActive(state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return true;
+  return state.runtimeActive !== false;
+}
+
+/**
  * Return false when nextState belongs to the same active mode as curState
  * and carries a strictly lower session presetRevision (prevents out-of-order rollback).
  * Strict by default; pass allowInactiveReset=true only for confirmed current-generation
@@ -1821,7 +1832,13 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       merged.providerCapabilities = curState.providerCapabilities;
     }
   } else {
-    if (merged.isolation === undefined && curState.isolation !== undefined) {
+    const isTransitionToDormant =
+      nextState.runtimeActive === false && curState.runtimeActive !== false;
+    if (isTransitionToDormant) {
+      if (merged.isolation === undefined && curState.isolation !== undefined) {
+        merged.isolation = null;
+      }
+    } else if (merged.isolation === undefined && curState.isolation !== undefined) {
       merged.isolation = curState.isolation;
     }
     if (

@@ -1,7 +1,6 @@
 """Scene tools narrow KT broadcasts to typed, per-character story exchanges."""
 
 import json
-from asyncio import gather
 from typing import Protocol
 
 from kohakuterrarium.core.channel import AgentChannel
@@ -39,6 +38,7 @@ log = get_logger(__name__)
 
 
 class SceneHost(Protocol):
+    def require_runtime(self, ticket=None): ...
     def watch_reports(self, context: ToolContext) -> None: ...
     def story(self) -> Story: ...
     def save_story(self, story: Story) -> None: ...
@@ -154,6 +154,7 @@ class DispatchScene(SceneTool):
         self.host = host
 
     async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
+        ticket = self.host.require_runtime()
         self.host.require_open_scene()
         cues = Dispatch.model_validate(args).cues
         group = resolve_group_context(context)
@@ -162,11 +163,14 @@ class DispatchScene(SceneTool):
         story = begin_scene(before, cues)
         for actor in cues:
             await ensure_actor_running(group, actor)
+            self.host.require_runtime(ticket)
         deliveries = {actor: prepare_cue(context, group, story, actor) for actor in cues}
         assert story.pending is not None
         output = json.dumps({"scene": story.pending.number, "waiting": list(cues)})
         self.host.open_dispatched_scene(before, story, output)
-        await gather(*(send_story_message(context, actor, cue) for actor, cue in deliveries.items()))
+        for actor, cue in deliveries.items():
+            self.host.require_runtime(ticket)
+            await send_story_message(context, actor, cue)
         return ToolResult(output=output)
 
 
@@ -184,9 +188,11 @@ class ReportScene(SceneTool):
         root = resolve_story_director(group)
         _listeners(context, "report_to_root", {root.creature_id})
         director = root.agent.plugins.get_plugin("roleplay")
+        actor_plugin = group.caller.agent.plugins.get_plugin('roleplay')
+        sender = actor_plugin.require_runtime()
+        receiver = director.require_runtime()
         director.watch_reports(context)
         current = director.story()
-        actor_plugin = group.caller.agent.plugins.get_plugin("roleplay")
         attempt = actor_plugin.binding.get_state("cueAttempt") or ""
         if current.pending is None or current.pending.attempt != attempt:
             raise SceneError("This NPC proposal belongs to an inactive scene attempt")
@@ -195,7 +201,13 @@ class ReportScene(SceneTool):
             director.save_story(checked)
             if checked.pending is not None and checked.pending.reports.keys() == checked.pending.cues.keys():
                 await ensure_creature_running(group, root, "Director")
+                actor_plugin.require_runtime(sender)
+                director.require_runtime(receiver)
                 await send_story_message(context, "report_to_root", {**report.model_dump(), "attempt": attempt})
+        actor_plugin.require_runtime(sender)
+        director.require_runtime(receiver)
+        if actor_plugin.binding.get_state('cueScene') != report.scene or (actor_plugin.binding.get_state('cueAttempt') or '') != attempt:
+            raise SceneError('The NPC cue changed while delivering its report')
         actor_plugin.binding.set_state("reportedScene", report.scene)
         actor_plugin.ui_emit("state", actor_plugin.ui_state())
         output = f"Your report for scene {report.scene} was received. Finish this turn; report again only for a new scene."

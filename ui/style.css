@@ -3561,3 +3561,20 @@ html.dark .ktrp-role-badge.is-assistant {
   flex-direction: column;
   gap: 0.32rem;
 }
+
+.ktrp-dormant-banner {
+  gap: 0.35rem;
+  border-color: color-mix(in srgb, var(--kt-color-amber, #d4920a) 45%, var(--color-border));
+}
+
+.ktrp-reader-dormant-banner {
+  flex-shrink: 0;
+  margin: 0.55rem 0.85rem 0;
+  background: var(--ktrp-reader-surface, var(--color-surface-alt));
+  border-color: color-mix(in srgb, var(--kt-color-amber, #d4920a) 45%, var(--ktrp-reader-border, var(--color-border)));
+  color: var(--ktrp-reader-text, var(--color-text));
+}
+
+.ktrp-reader-dormant-banner .ktrp-muted {
+  color: var(--ktrp-reader-muted, var(--color-text-muted));
+}

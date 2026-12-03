@@ -957,5 +957,15 @@
   "telemetryPresetRegexMatches": "正则: 命中 {count} 处",
   "telemetryPresetPrefillApplied": "已应用续写 (Prefill)",
   "telemetryPresetSystemRoleHonored": "System 角色: 已放行",
-  "telemetryPresetSystemRoleDemoted": "System 角色: 已降级为 User"
+  "telemetryPresetSystemRoleDemoted": "System 角色: 已降级为 User",
+  "dormantBadge": "历史停机态",
+  "dormantBannerTitle": "当前生物处于历史恢复停机态",
+  "dormantBannerBody": "已恢复的剧情、角色、MVU 状态与记忆表等历史记录可正常查看，预设、笔记、世界书、作者注、目标与公开固定项仍可编辑；实时推演、卡内脚本、网页交互、分支切换以及 MVU／记忆表写入需先在 KT 中启动／唤醒该生物（或发送一条聊天消息）后执行。",
+  "dormantActionBlocked": "请先在 KT 中启动或唤醒该生物，再执行实时交互动作。",
+  "tavernStartDormantHint": "请先在 KT 中启动该生物，再开始酒馆开局。",
+  "diceSendDormantHint": "离线掷骰可正常使用；发送到聊天需先在 KT 中唤醒该生物。",
+  "novelReaderInputDormantPlaceholder": "导演当前处于停机态；请先在 KT 中启动／唤醒（或点击待命场景的“继续推进”）后再提交输入。",
+  "novelReaderDormantComposerHint": "章节阅读、目录切章、预设与故事选项开关仍可正常操作；提交输入、切换剧情分支、改写正文、上传媒体或整幕重写需先唤醒导演（存在待命场景时可直接点击“继续推进”唤醒）。",
+  "cardWebPanelReadOnlyBadge": "只读预览",
+  "cardWebReadOnlyActionBlocked": "生物处于停机休眠态，作者网页面板当前为只读预览；请在 KT 中唤醒后再执行脚本或插件交互。"
 }

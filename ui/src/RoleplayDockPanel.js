@@ -12,8 +12,10 @@ import {
 
 import {
   collectGreetings,
+  extractExplicitPresetRevision,
   extractSafePersonaDraft,
   findPrivilegedRootCreature,
+  isRoleplayRuntimeActive,
   normalizeStateFields,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
@@ -178,6 +180,7 @@ export const RoleplayDockPanel = {
       return "persona";
     });
     const active = computed(() => Boolean(state.value.active));
+    const runtimeActive = computed(() => isRoleplayRuntimeActive(state.value));
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
     const greetings = computed(() => collectGreetings(selectedDetail.value?.fields));
     const selectedCardSummary = computed(
@@ -239,12 +242,19 @@ export const RoleplayDockPanel = {
     let stateFetchSeq = 0;
     let stateMutationSeq = 0;
     let confirmedStateSeq = 0;
+    let livePushSeq = 0;
+    let liveOrMutSeq = 0;
+    let latestLiveOrMutState = null;
     let reconcilingOwnerState = false;
+    let guardedRefreshDepth = 0;
+    let overflowRefreshQueued = false;
 
     onUnmounted(() => {
       unmounted = true;
       stateFetchSeq += 1;
       stateMutationSeq += 1;
+      livePushSeq += 1;
+      overflowRefreshQueued = false;
     });
 
     function commitOwnerState(candidate, allowInactiveReset) {
@@ -277,21 +287,101 @@ export const RoleplayDockPanel = {
       return true;
     }
 
+    function commitLiveOrMutationState(candidate, allowInactiveReset) {
+      if (commitOwnerState(candidate, allowInactiveReset)) {
+        liveOrMutSeq += 1;
+        latestLiveOrMutState = authoritativeState.value;
+        return true;
+      }
+      return false;
+    }
+
+    function commitMutationStateReply(candidate, allowInactiveReset, pushSnap) {
+      if (unmounted || livePushSeq !== pushSnap) return false;
+      return commitLiveOrMutationState(candidate, allowInactiveReset);
+    }
+
+    function scheduleGuardedRecoveryRefresh() {
+      if (overflowRefreshQueued || guardedRefreshDepth > 0 || unmounted) return;
+      const pushSnap = livePushSeq;
+      const baseSnap = baseScopeKey.value;
+      overflowRefreshQueued = true;
+      queueMicrotask(() => {
+        overflowRefreshQueued = false;
+        if (
+          unmounted ||
+          guardedRefreshDepth > 0 ||
+          livePushSeq !== pushSnap ||
+          baseScopeKey.value !== baseSnap
+        ) {
+          return;
+        }
+        void refreshSessionState();
+      });
+    }
+
     if (typeof owner.on === "function") {
       owner.on("state", (liveState) => {
-        commitOwnerState(liveState, true);
+        if (unmounted) return;
+        livePushSeq += 1;
+        commitLiveOrMutationState(liveState, true);
       });
     }
 
     watch(
       () => owner.state.value,
       (nextVal) => {
-        if (reconcilingOwnerState) return;
+        if (reconcilingOwnerState || unmounted) return;
         if (!nextVal || typeof nextVal !== "object") {
+          if (livePushSeq > 0 && authoritativeState.value && owner.status.value === "ready") {
+            if (owner.state.value !== authoritativeState.value) {
+              reconcilingOwnerState = true;
+              try {
+                owner.state.value = authoritativeState.value;
+              } finally {
+                reconcilingOwnerState = false;
+              }
+            }
+            return;
+          }
           authoritativeState.value = null;
           confirmedStateSeq += 1;
           stateFetchSeq += 1;
           return;
+        }
+        // Discard unguarded SDK auto-refresh (initial mount / overflow) writes when this
+        // scope has already received a WS state push. When the discarded snapshot diverges in
+        // runtimeActive / active / mode / presetRevision, schedule a guarded refreshSessionState()
+        // so missed WS wakeups via overflow recover without letting stale GETs flicker state.
+        if (livePushSeq > 0 && authoritativeState.value) {
+          const cur = authoritativeState.value;
+          const curRev = extractExplicitPresetRevision(cur);
+          const nextRev = extractExplicitPresetRevision(nextVal);
+          const runtimeConflicts =
+            isRoleplayRuntimeActive(nextVal) !== isRoleplayRuntimeActive(cur);
+          const activeConflicts = Boolean(nextVal.active) !== Boolean(cur.active);
+          const modeConflicts = nextVal.mode !== cur.mode;
+          const revConflicts = (curRev ?? null) !== (nextRev ?? null);
+          const isSameModeStaleOrEqualRev =
+            !modeConflicts &&
+            (curRev === null || nextRev === null || nextRev <= curRev);
+          if (runtimeConflicts || isSameModeStaleOrEqualRev || activeConflicts || modeConflicts) {
+            if (owner.state.value !== cur) {
+              reconcilingOwnerState = true;
+              try {
+                owner.state.value = cur;
+              } finally {
+                reconcilingOwnerState = false;
+              }
+            }
+            if (
+              (runtimeConflicts || activeConflicts || modeConflicts || revConflicts) &&
+              guardedRefreshDepth === 0
+            ) {
+              scheduleGuardedRecoveryRefresh();
+            }
+            return;
+          }
         }
         commitOwnerState(nextVal, false);
       },
@@ -305,6 +395,10 @@ export const RoleplayDockPanel = {
         stateFetchSeq += 1;
         stateMutationSeq += 1;
         confirmedStateSeq += 1;
+        livePushSeq = 0;
+        overflowRefreshQueued = false;
+        liveOrMutSeq += 1;
+        latestLiveOrMutState = null;
         authoritativeState.value = null;
       },
       { flush: "sync" },
@@ -342,56 +436,75 @@ export const RoleplayDockPanel = {
     const saveMvuSelection = (ids) => owner.call("set_mvu_public", { ids });
     const fetchMvuTree = () => owner.call("get_mvu_tree", {});
     const editMvuValue = async (payload) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("edit_mvu_value", payload);
       if (res && res.state && typeof res.state === "object") {
-        commitOwnerState(
+        commitMutationStateReply(
           res.state,
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+          pushSnap,
         );
       }
       return res;
     };
     const rollbackMvu = async (payload) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("rollback_mvu", payload);
       if (res && res.state && typeof res.state === "object") {
-        commitOwnerState(
+        commitMutationStateReply(
           res.state,
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+          pushSnap,
         );
       }
       return res;
     };
     const setMvuSettings = async (payload) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const nextView = await owner.call("set_mvu_settings", payload);
       if (nextView && typeof nextView === "object") {
-        commitOwnerState(
+        commitMutationStateReply(
           nextView,
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+          pushSnap,
         );
       }
       return nextView;
     };
     const retryMvuFork = async (payload) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("retry_mvu_fork", payload);
       const isCurrentGen =
         mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
       if (res && res.state && typeof res.state === "object") {
-        commitOwnerState(res.state, isCurrentGen);
+        commitMutationStateReply(res.state, isCurrentGen, pushSnap);
       } else if (res && typeof res === "object" && typeof res.mode === "string") {
-        commitOwnerState(res, isCurrentGen);
+        commitMutationStateReply(res, isCurrentGen, pushSnap);
       }
       return res;
     };
     const fetchPromptTelemetry = () => owner.call("get_prompt_telemetry", {});
-    const applyStateReply = (res, allowInactiveReset) => {
+    const applyStateReply = (res, allowInactiveReset, pushSnap) => {
       const candidate =
         res && res.state && typeof res.state === "object"
           ? res.state
@@ -399,11 +512,12 @@ export const RoleplayDockPanel = {
             ? res
             : null;
       if (candidate) {
-        commitOwnerState(candidate, allowInactiveReset === true);
+        commitMutationStateReply(candidate, allowInactiveReset === true, pushSnap);
       }
       return res;
     };
-    const mergeMemoryStateReply = (res) => {
+    const mergeMemoryStateReply = (res, pushSnap) => {
+      if (livePushSeq !== pushSnap) return res;
       const nextState =
         res && res.state && typeof res.state === "object"
           ? res.state
@@ -411,7 +525,7 @@ export const RoleplayDockPanel = {
       const curState = authoritativeState.value;
       if (!nextState) return res;
       if (!curState || typeof curState !== "object") {
-        commitOwnerState(nextState, false);
+        commitMutationStateReply(nextState, false, pushSnap);
         return res;
       }
       const curSummary = curState.memoryTablesSummary || null;
@@ -434,35 +548,45 @@ export const RoleplayDockPanel = {
             (nextSummary.lastAttempt &&
               compareIsoTimestamps(nextSummary.lastAttempt.at, curSummary.lastAttempt.at) >= 0)));
       if (shouldMergeSummary) {
-        commitOwnerState({ ...curState, memoryTablesSummary: nextSummary }, false);
+        commitMutationStateReply(
+          { ...curState, memoryTablesSummary: nextSummary },
+          false,
+          pushSnap,
+        );
       }
       return res;
     };
     const saveAuthorNote = async (payload) => {
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("set_author_note", payload);
       return applyStateReply(
         res,
         mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        pushSnap,
       );
     };
     const upsertObjective = async (payload) => {
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("upsert_objective", payload);
       return applyStateReply(
         res,
         mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        pushSnap,
       );
     };
     const deleteObjective = async (payload) => {
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call("delete_objective", payload);
       return applyStateReply(
         res,
         mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
+        pushSnap,
       );
     };
     const callPresetAction = async (action, payload) => {
@@ -470,6 +594,7 @@ export const RoleplayDockPanel = {
       const genSnap = presetScopeGen;
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
+      const pushSnap = livePushSeq;
       const res = await owner.call(action, payload);
       if (presetScopeGen !== genSnap || presetScopeKey.value !== scopeSnap) {
         return null;
@@ -483,35 +608,66 @@ export const RoleplayDockPanel = {
       if (candidate) {
         const isCurrentGen =
           mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq;
-        commitOwnerState(candidate, isCurrentGen);
+        commitMutationStateReply(candidate, isCurrentGen, pushSnap);
       }
       return res;
     };
     const refreshSessionState = async () => {
       const scopeSnap = presetScopeKey.value;
+      const baseScopeSnap = baseScopeKey.value;
       const genSnap = presetScopeGen;
       const seq = ++stateFetchSeq;
       const confirmedSnap = confirmedStateSeq;
-      const res = await owner.refresh();
-      if (
-        presetScopeGen !== genSnap ||
-        presetScopeKey.value !== scopeSnap ||
-        seq !== stateFetchSeq ||
-        confirmedSnap !== confirmedStateSeq
-      ) {
-        return null;
+      const pushSnap = livePushSeq;
+      const liveMutSnap = liveOrMutSeq;
+      guardedRefreshDepth += 1;
+      try {
+        const res = await owner.refresh();
+        if (
+          unmounted ||
+          baseScopeKey.value !== baseScopeSnap ||
+          presetScopeGen !== genSnap ||
+          presetScopeKey.value !== scopeSnap
+        ) {
+          return null;
+        }
+        if (livePushSeq !== pushSnap) {
+          return null;
+        }
+        if (liveOrMutSeq !== liveMutSnap && latestLiveOrMutState) {
+          const resRev = extractExplicitPresetRevision(res);
+          const liveRev = extractExplicitPresetRevision(latestLiveOrMutState);
+          const refreshHasNewerRev =
+            latestLiveOrMutState.active !== false &&
+            resRev !== null &&
+            liveRev !== null &&
+            resRev > liveRev;
+          if (!refreshHasNewerRev && authoritativeState.value !== latestLiveOrMutState) {
+            commitOwnerState(latestLiveOrMutState, true);
+          }
+          return null;
+        }
+        if (seq !== stateFetchSeq || confirmedSnap !== confirmedStateSeq) {
+          return null;
+        }
+        if (res && typeof res === "object") {
+          commitOwnerState(res, true);
+        }
+        return res;
+      } finally {
+        guardedRefreshDepth = Math.max(0, guardedRefreshDepth - 1);
       }
-      if (res && typeof res === "object") {
-        commitOwnerState(res, true);
-      }
-      return res;
     };
     const callMemoryScoped = async (action, payload) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
       const genSnap = memoryScopeGen;
       const scopeSnap = memoryScopeKey.value;
+      const pushSnap = livePushSeq;
       const res = await owner.call(action, payload);
       if (memoryScopeGen !== genSnap || memoryScopeKey.value !== scopeSnap) return null;
-      return mergeMemoryStateReply(res);
+      return mergeMemoryStateReply(res, pushSnap);
     };
     const fetchMemoryTables = async () => {
       const genSnap = memoryScopeGen;
@@ -532,8 +688,12 @@ export const RoleplayDockPanel = {
       callMemoryScoped("retry_memory_fork", payload);
     const archiveMemoryRow = (payload) =>
       callMemoryScoped("archive_memory_row", payload);
-    const chooseNativeOption = (panelId, index) =>
-      owner.call("choose_panel_option", { panelId, index });
+    const chooseNativeOption = (panelId, index) => {
+      if (!runtimeActive.value) {
+        return Promise.reject(new Error(t("dormantActionBlocked")));
+      }
+      return owner.call("choose_panel_option", { panelId, index });
+    };
     const novelActorNameMap = computed(() => {
       const map = new Map();
       if (novelView.value.player) {
@@ -1032,7 +1192,7 @@ export const RoleplayDockPanel = {
     }
 
     async function startTavern() {
-      if (busy.value || !selectedCardId.value) return;
+      if (busy.value || !selectedCardId.value || !runtimeActive.value) return;
       busy.value = true;
       actionError.value = "";
       try {
@@ -1086,6 +1246,7 @@ export const RoleplayDockPanel = {
       if (busy.value) return;
       const scopeSnap = tavernScopeKey.value;
       const mutSeq = ++worldbookMutationSeq;
+      const pushSnap = livePushSeq;
       const bookId = selectedSessionWorldbookId.value
         ? selectedSessionWorldbookId.value
         : null;
@@ -1096,7 +1257,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("bind_library_worldbook", { bookId });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         if (activeWorldbookSlot.value === "attached") {
           if (bookId) {
@@ -1139,6 +1300,7 @@ export const RoleplayDockPanel = {
       }
       const scopeSnap = tavernScopeKey.value;
       const mutSeq = ++worldbookMutationSeq;
+      const pushSnap = livePushSeq;
       busy.value = true;
       try {
         const rawText = await file.text();
@@ -1149,7 +1311,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("set_worldbook", { book: parsed });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         if (activeWorldbookSlot.value === "attached") {
           await loadWorldbookSlot("attached", true);
@@ -1170,6 +1332,7 @@ export const RoleplayDockPanel = {
       if (busy.value) return;
       const scopeSnap = tavernScopeKey.value;
       const mutSeq = ++worldbookMutationSeq;
+      const pushSnap = livePushSeq;
       busy.value = true;
       worldbookError.value = "";
       actionError.value = "";
@@ -1177,7 +1340,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("bind_library_worldbook", { bookId: null });
         if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         selectedSessionWorldbookId.value = "";
         if (activeWorldbookSlot.value === "attached") {
@@ -1241,9 +1404,10 @@ export const RoleplayDockPanel = {
     }
 
     async function setSessionCardScripts(enabled) {
-      if (busy.value || scriptBusy.value) return;
+      if (busy.value || scriptBusy.value || !runtimeActive.value) return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++scriptMutationSeq;
+      const pushSnap = livePushSeq;
       scriptBusy.value = true;
       scriptError.value = "";
       scriptSuccessNotice.value = "";
@@ -1252,7 +1416,7 @@ export const RoleplayDockPanel = {
         const nextView = await owner.call("set_card_scripts", { enabled: Boolean(enabled) });
         if (seq !== scriptMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         notify(
           enabled ? t("cardScriptsEnabledToast") : t("cardScriptsDisabledToast"),
@@ -1270,9 +1434,10 @@ export const RoleplayDockPanel = {
     }
 
     async function invokeCardScriptButton(scriptId, buttonName) {
-      if (busy.value || scriptBusy.value || !scriptId || !buttonName) return;
+      if (busy.value || scriptBusy.value || !runtimeActive.value || !scriptId || !buttonName) return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++scriptMutationSeq;
+      const pushSnap = livePushSeq;
       const btnKey = `${scriptId}\u0000${buttonName}`;
       scriptBusy.value = true;
       invokingScriptButtonKey.value = btnKey;
@@ -1286,7 +1451,7 @@ export const RoleplayDockPanel = {
         });
         if (seq !== scriptMutationSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         scriptSuccessNotice.value = t("cardScriptsButtonInvokedToast", { button: buttonName });
       } catch (err) {
@@ -1332,6 +1497,7 @@ export const RoleplayDockPanel = {
       if (!summary || busy.value || headerPinsBusy.value) return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++headerPinsSeq;
+      const pushSnap = livePushSeq;
       const optionIds = new Set(summary.options.map((o) => o.id));
       const ids = headerPinsDraft.value
         .filter((id) => optionIds.has(id))
@@ -1345,7 +1511,7 @@ export const RoleplayDockPanel = {
         if (seq !== headerPinsSeq || tavernScopeKey.value !== scopeSnap) return;
         headerPinsDirty.value = false;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
         headerPinsSaved.value = true;
       } catch (err) {
@@ -1363,11 +1529,16 @@ export const RoleplayDockPanel = {
     async function resumePendingScene() {
       const pending = novelView.value.pendingScene;
       if (!pending || busy.value || resumingScene.value) return;
+      const pushSnap = livePushSeq;
       resumingScene.value = true;
       resumeError.value = "";
       try {
-        await owner.call("resume_scene", { scene: pending.number });
-        await refreshSessionState();
+        const nextView = await owner.call("resume_scene", { scene: pending.number });
+        if (nextView && typeof nextView === "object" && typeof nextView.mode === "string") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        } else if (livePushSeq === pushSnap) {
+          await refreshSessionState();
+        }
         notify(t("novelResumeSentToast", { number: pending.number }), "info");
       } catch (err) {
         resumeError.value = err?.message || String(err);
@@ -1381,6 +1552,7 @@ export const RoleplayDockPanel = {
       if (mode.value !== "tavern" && mode.value !== "novel") return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++storyChoicesSeq;
+      const pushSnap = livePushSeq;
       storyChoicesBusy.value = true;
       actionError.value = "";
       try {
@@ -1389,7 +1561,7 @@ export const RoleplayDockPanel = {
         });
         if (seq !== storyChoicesSeq || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
-          commitOwnerState(nextView, false);
+          commitMutationStateReply(nextView, false, pushSnap);
         }
       } catch (err) {
         if (seq === storyChoicesSeq && tavernScopeKey.value === scopeSnap) {
@@ -1453,6 +1625,7 @@ export const RoleplayDockPanel = {
       state,
       mode,
       active,
+      runtimeActive,
       cards,
       cardsLoading,
       cardsError,
@@ -1631,6 +1804,21 @@ export const RoleplayDockPanel = {
         >
           <span>{{ actionError }}</span>
           <ActionButton size="sm" @click="actionError = ''">{{ t('retry') }}</ActionButton>
+        </div>
+
+        <div
+          v-if="!runtimeActive"
+          class="ktrp-banner ktrp-banner--warn ktrp-dormant-banner"
+          role="status"
+          data-testid="kt-rp-dormant-banner"
+        >
+          <div class="ktrp-inline-actions">
+            <span class="ktrp-chip ktrp-chip--warn" data-testid="kt-rp-dormant-badge">
+              {{ t('dormantBadge') }}
+            </span>
+            <strong class="ktrp-warn-title">{{ t('dormantBannerTitle') }}</strong>
+          </div>
+          <p class="ktrp-muted">{{ t('dormantBannerBody') }}</p>
         </div>
 
         <!-- NPC MODE: Perspective-isolated actor node; no card library or persona controls -->
@@ -1831,6 +2019,7 @@ export const RoleplayDockPanel = {
               :archive-row="archiveMemoryRow"
               :on-library-mutated="loadCatalogWorldbooks"
               :disabled="busy"
+              :runtime-active="runtimeActive"
             />
 
             <TelemetryPanel
@@ -1949,7 +2138,7 @@ export const RoleplayDockPanel = {
                     v-for="(btnName, btnIdx) in group.buttons"
                     :key="btnName"
                     size="sm"
-                    :disabled="busy || scriptBusy"
+                    :disabled="busy || scriptBusy || !runtimeActive"
                     :data-testid="'kt-rp-card-script-btn-' + group.id + '-' + btnIdx"
                     :data-script-id="group.id"
                     :data-button-name="btnName"
@@ -1970,6 +2159,7 @@ export const RoleplayDockPanel = {
             :mvu-public-signature="mvuPublicSignature"
             :web-panel-meta="state.webPanel || null"
             :web-panel-issue="state.webPanelIssue || ''"
+            :runtime-active="runtimeActive"
             :player-name="state.player?.name || 'Player'"
             :character-name="state.name || ''"
           />
@@ -1989,7 +2179,7 @@ export const RoleplayDockPanel = {
             :panels="state.nativePanels || []"
             :invalid-count="state.invalidNativePanels || 0"
             :choose-option="chooseNativeOption"
-            :disabled="busy"
+            :disabled="busy || !runtimeActive"
           />
 
           <MvuPanel
@@ -2003,6 +2193,7 @@ export const RoleplayDockPanel = {
             :set-mvu-settings="setMvuSettings"
             :retry-mvu-fork="retryMvuFork"
             :disabled="busy"
+            :runtime-active="runtimeActive"
           />
 
           <PresetControls
@@ -2040,6 +2231,7 @@ export const RoleplayDockPanel = {
             :archive-row="archiveMemoryRow"
             :on-library-mutated="loadCatalogWorldbooks"
             :disabled="busy"
+            :runtime-active="runtimeActive"
           />
 
           <TelemetryPanel
@@ -2096,7 +2288,7 @@ export const RoleplayDockPanel = {
                 <ActionButton
                   size="sm"
                   :variant="sessionCardScripts.enabled ? 'danger' : 'primary'"
-                  :disabled="busy || scriptBusy || (!sessionCardScripts.enabled && !sessionCardScripts.canEnable)"
+                  :disabled="busy || scriptBusy || !runtimeActive || (!sessionCardScripts.enabled && !sessionCardScripts.canEnable)"
                   data-testid="kt-rp-card-scripts-toggle-btn"
                   @click="setSessionCardScripts(!sessionCardScripts.enabled)"
                 >
@@ -2900,10 +3092,18 @@ export const RoleplayDockPanel = {
               </select>
             </div>
 
+            <p
+              v-if="!runtimeActive"
+              class="ktrp-muted"
+              data-testid="kt-rp-tavern-start-dormant-hint"
+            >
+              {{ t('tavernStartDormantHint') }}
+            </p>
+
             <div class="ktrp-row-end">
               <ActionButton
                 variant="primary"
-                :disabled="busy || !selectedCardId || detailLoading"
+                :disabled="busy || !selectedCardId || detailLoading || !runtimeActive"
                 data-testid="kt-rp-tavern-start-btn"
                 @click="startTavern"
               >

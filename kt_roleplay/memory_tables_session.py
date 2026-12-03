@@ -76,6 +76,7 @@ class UpdateMemoryTable(DirectTool):
 
     async def _execute(self, args, **kwargs):
         host = self.host
+        host.require_runtime()
         batch = ToolBatch.model_validate(args)
         original = controls(host)
         binding = host.binding
@@ -85,7 +86,8 @@ class UpdateMemoryTable(DirectTool):
         version = variant_id(binding) if isinstance(original, Story) else None
         async with host._scripts.lock:
             if (
-                host.binding is not binding
+                not host._runtime_active
+                or host.binding is not binding
                 or binding.session_store is not db
                 or host._prompt_epoch is not epoch
                 or host._script_turn_index() != clock

@@ -65,11 +65,14 @@ function buildAuthorPreheatScript(bootData) {
     bootData.legacyMvuRead.mode === "kt-message-stat-data-v1"
       ? { mode: "kt-message-stat-data-v1" }
       : null;
-  const mvuCounterCap = mvuReadCap
-    ? normalizeCounterGrant(bootData.legacyMvuCounter, singleMessage)
-    : null;
+  const mvuCounterCap =
+    !bootData.readOnly && mvuReadCap
+      ? normalizeCounterGrant(bootData.legacyMvuCounter, singleMessage)
+      : null;
+  const panelReadOnly = Boolean(bootData.readOnly);
   const sanitizedBoot = {
     isLegacyOpening: Boolean(bootData.isLegacyOpening),
+    readOnly: panelReadOnly,
     playerName: typeof bootData.playerName === "string" ? bootData.playerName : "Player",
     characterName: typeof bootData.characterName === "string" ? bootData.characterName : "",
     selectedLegacyMessage: singleMessage,
@@ -294,6 +297,7 @@ if (BOOT.isLegacyOpening && BOOT.selectedLegacyMessage) {
 
     const rawCounterGrant = BOOT.legacyMvuCounter;
     const hasValidCounterGrant =
+      !BOOT.readOnly &&
       activeId === 0 &&
       Boolean(rawCounterGrant) &&
       typeof rawCounterGrant === "object" &&
@@ -485,16 +489,23 @@ function callBridge(action, payload) {
 
 const ktrpApi = Object.freeze({
   mode: BOOT.isLegacyOpening ? "legacy-opening-readonly" : "charx-web-panel",
-  readOnly: Boolean(BOOT.isLegacyOpening),
+  readOnly: Boolean(BOOT.isLegacyOpening || BOOT.readOnly),
   getState: function() {
     return callBridge("card_web_state", {});
   },
   applyGameplay: function(actions) {
+    if (BOOT.readOnly) {
+      return Promise.reject(new Error("This card web panel is read-only while the creature is stopped"));
+    }
     const list = Array.isArray(actions) ? actions : (actions && Array.isArray(actions.actions) ? actions.actions : []);
     return callBridge("card_web_gameplay", { actions: list });
   },
   requestPlugin: function(method, url, body) {
-    const payload = { method: String(method || "GET").toUpperCase(), url: String(url || "") };
+    if (BOOT.readOnly) {
+      return Promise.reject(new Error("Plugin requests are disabled while the creature is stopped or view is read-only"));
+    }
+    const upperMethod = String(method || "GET").toUpperCase();
+    const payload = { method: upperMethod, url: String(url || "") };
     if (body !== undefined) payload.body = body;
     return callBridge("card_web_plugin_request", payload);
   }
@@ -635,6 +646,7 @@ export const CardWebPanel = {
     mvuPublicSignature: { type: String, default: "[]" },
     webPanelMeta: { type: Object, default: null },
     webPanelIssue: { type: String, default: "" },
+    runtimeActive: { type: Boolean, default: true },
     playerName: { type: String, default: "Player" },
     characterName: { type: String, default: "" },
   },
@@ -649,6 +661,7 @@ export const CardWebPanel = {
     const activePanelScope = ref("");
     const activeTitle = ref("");
     const activeSource = ref("");
+    const activeReadOnly = ref(false);
     const activeSnapshotTarget = ref("latest");
     const userPinnedOpening = ref(false);
     const activeSelectedMessageId = ref(null);
@@ -660,6 +673,15 @@ export const CardWebPanel = {
     const outerFrameRef = ref(null);
 
     let mountSeq = 0;
+    let loadSeq = 0;
+    let unmounted = false;
+
+    const isReadOnly = computed(
+      () =>
+        props.runtimeActive === false ||
+        Boolean(props.webPanelMeta?.readOnly) ||
+        activeReadOnly.value,
+    );
 
     const isLegacyOpening = computed(
       () =>
@@ -696,6 +718,7 @@ export const CardWebPanel = {
       activePanelScope.value = "";
       if (!keepPayloadCache) {
         cachedPanelPayload.value = null;
+        activeReadOnly.value = false;
       }
       activeSelectedMessageId.value = null;
       activeCounterGrant.value = null;
@@ -708,6 +731,7 @@ export const CardWebPanel = {
 
     function destroyActiveFrame() {
       mountSeq += 1;
+      loadSeq += 1;
       clearLoadedPayloadAndSnapshotState(null);
       loading.value = false;
     }
@@ -759,8 +783,12 @@ export const CardWebPanel = {
         payload.legacyMvuRead.mode === "kt-message-stat-data-v1"
           ? { mode: "kt-message-stat-data-v1" }
           : null;
+      const payloadReadOnly = Boolean(payload.readOnly);
+      const effectiveReadOnly = Boolean(
+        payloadReadOnly || props.runtimeActive === false || props.webPanelMeta?.readOnly,
+      );
       const legacyMvuCounter =
-        legacyMvuRead && resolvedTarget === "opening"
+        !effectiveReadOnly && legacyMvuRead && resolvedTarget === "opening"
           ? normalizeCounterGrant(payload.legacyMvuCounter, singleSelectedMessage)
           : null;
 
@@ -773,10 +801,12 @@ export const CardWebPanel = {
       activeMountToken.value = token;
       activeTitle.value = String(payload.title || props.webPanelMeta?.title || "");
       activeSource.value = isLegacy ? "legacyOpening" : "charx";
+      activeReadOnly.value = payloadReadOnly;
 
       outerSrcdoc.value = buildOuterSandboxSrcdoc(payload.html, {
         mountToken: token,
         isLegacyOpening: isLegacy,
+        readOnly: effectiveReadOnly,
         playerName: props.playerName || "Player",
         characterName: props.characterName || "",
         selectedLegacyMessage: singleSelectedMessage,
@@ -803,14 +833,15 @@ export const CardWebPanel = {
     }
 
     async function openOrReloadPanel(preferredTarget) {
-      if (!props.webPanelMeta || !props.owner) return;
+      if (unmounted || !props.webPanelMeta || !props.owner) return;
       const targetChoice =
         preferredTarget === "opening" || preferredTarget === "latest"
           ? preferredTarget
           : "latest";
       const scopeSnap = props.scopeKey;
       const mvuSigSnap = props.mvuPublicSignature;
-      const seq = ++mountSeq;
+      const seq = ++loadSeq;
+      mountSeq += 1;
 
       // Immediately invalidate any previous frame, snapshot controls, and in-flight requests
       clearLoadedPayloadAndSnapshotState({ keepPayloadCache: true });
@@ -821,7 +852,8 @@ export const CardWebPanel = {
       try {
         const res = await props.owner.call("card_web_panel", {});
         if (
-          seq !== mountSeq ||
+          unmounted ||
+          seq !== loadSeq ||
           props.scopeKey !== scopeSnap ||
           props.mvuPublicSignature !== mvuSigSnap ||
           !isOpen.value
@@ -835,7 +867,8 @@ export const CardWebPanel = {
         mountFromPayload(res, targetChoice);
       } catch (err) {
         if (
-          seq === mountSeq &&
+          !unmounted &&
+          seq === loadSeq &&
           props.scopeKey === scopeSnap &&
           props.mvuPublicSignature === mvuSigSnap
         ) {
@@ -843,7 +876,7 @@ export const CardWebPanel = {
           error.value = err?.message || String(err);
         }
       } finally {
-        if (seq === mountSeq || cachedPanelPayload.value) {
+        if (!unmounted && seq === loadSeq) {
           loading.value = false;
         }
       }
@@ -901,6 +934,17 @@ export const CardWebPanel = {
       ) {
         replyToOuter(false, null, "Unsupported card web action");
         return;
+      }
+
+      if (isReadOnly.value) {
+        if (
+          action === "card_web_gameplay" ||
+          action === "card_web_mvu_counter" ||
+          action === "card_web_plugin_request"
+        ) {
+          replyToOuter(false, null, t("cardWebReadOnlyActionBlocked"));
+          return;
+        }
       }
 
       if (action === "card_web_mvu_counter") {
@@ -1065,18 +1109,38 @@ export const CardWebPanel = {
     }
 
     onBeforeUnmount(() => {
+      unmounted = true;
       if (typeof window !== "undefined") {
         window.removeEventListener("message", handleWindowMessage);
       }
       destroyActiveFrame();
     });
 
-    // Tear down immediately when session/creature/card scope changes, MVU public selection changes, or webPanel disappears
+    // Tear down on scope/MVU/visibility change, or destroy & reload when runtimeActive / readOnly flips
     watch(
-      () => [props.scopeKey, props.mvuPublicSignature, Boolean(props.webPanelMeta)],
-      ([nextScope, nextMvuSig, hasPanel], [prevScope, prevMvuSig]) => {
+      () => [
+        props.scopeKey,
+        props.mvuPublicSignature,
+        Boolean(props.webPanelMeta),
+        props.runtimeActive,
+        Boolean(props.webPanelMeta?.readOnly),
+      ],
+      (
+        [nextScope, nextMvuSig, hasPanel, nextActive, nextMetaReadOnly],
+        [prevScope, prevMvuSig, _prevHasPanel, prevActive, prevMetaReadOnly],
+      ) => {
         if (nextScope !== prevScope || nextMvuSig !== prevMvuSig || !hasPanel) {
           closePanel();
+          return;
+        }
+        if (nextActive !== prevActive || nextMetaReadOnly !== prevMetaReadOnly) {
+          const wasOpen = isOpen.value;
+          const target = userPinnedOpening.value ? "opening" : "latest";
+          destroyActiveFrame();
+          error.value = "";
+          if (wasOpen) {
+            void openOrReloadPanel(target);
+          }
         }
       },
     );
@@ -1109,6 +1173,7 @@ export const CardWebPanel = {
       activeMountToken,
       activeTitle,
       activeSnapshotTarget,
+      isReadOnly,
       canSwitchLegacySnapshot,
       outerSrcdoc,
       outerFrameRef,
@@ -1129,6 +1194,13 @@ export const CardWebPanel = {
           <strong class="ktrp-box-head" data-testid="kt-rp-web-panel-title">
             {{ activeTitle || webPanelMeta?.title || t('cardWebPanelDefaultTitle') }}
           </strong>
+          <span
+            v-if="isReadOnly"
+            class="ktrp-chip ktrp-chip--warn"
+            data-testid="kt-rp-web-panel-readonly-badge"
+          >
+            {{ t('cardWebPanelReadOnlyBadge') }}
+          </span>
         </div>
 
         <div v-if="webPanelMeta" class="ktrp-inline-actions">

@@ -98,20 +98,23 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         card_id = save_new_card(library_dir(), member.card)
         update_member(host, member.model_copy(update={"cardId": card_id}))
     else:
-        version = None
+        ticket = host.require_runtime()
+        version = variant_id(binding)
         upload = MediaUpload.model_validate(args)
         if upload.target == "actor":
             cast_member(host, upload.actor or "")
         else:
             if active_revision(binding) or not any(chapter.number == upload.number for chapter in story_chapters(host.story())):
                 raise SceneError("The chapter is unavailable during the current rewrite")
-            version = variant_id(binding)
-        key, url, name = await to_thread(upload_image, binding.session_store, upload.dataUrl, upload.name)
+        key, url, name = await to_thread(upload_image, ticket[1], upload.dataUrl, upload.name)
+        host.require_runtime(ticket)
+        if variant_id(binding) != version:
+            raise SceneError('The active variant changed during upload; reopen the reader')
         if upload.target == "actor":
             current = cast_member(host, upload.actor or "")
             update_member(host, current.model_copy(update={"customPortraitUrl": url}))
         else:
-            if active_revision(binding) or variant_id(binding) != version:
+            if active_revision(binding):
                 raise SceneError("The active variant changed during upload; select the chapter again")
             assert upload.number is not None
             save_chapter(host, host.story(), upload.number, {"imageUrl": url})

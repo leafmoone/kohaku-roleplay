@@ -5,6 +5,7 @@ import logging
 from asyncio import Lock, Task, create_task, current_task, to_thread
 from collections.abc import Callable
 from contextvars import ContextVar
+from copy import copy
 from typing import Literal
 from uuid import uuid4
 
@@ -114,6 +115,7 @@ from .novel_revision import (
     PLAYER_INPUT,
     active_revision,
     committed_revision,
+    reconcile_interrupted_rewrite,
     revision_view,
     variant_id,
 )
@@ -238,7 +240,11 @@ class RoleplayPlugin(BasePlugin):
         mode = options.get("mode", "persona")
         self.mode = TypeAdapter(Literal["persona", "tavern", "novel", "npc"]).validate_python(mode)
         self.novel = NovelBinding(self.mode == "npc") if self.mode in ("novel", "npc") else None
-        self.binding: PluginContext | None = None
+        self._active_binding: PluginContext | None = None
+        self._dormant_binding: PluginContext | None = None
+        self._bound_store = None
+        self._opening_id: str | None = None
+        self._publishing_opening = False
         self._scripts = ScriptSession(self)
         self._web_panel_scope = ''
         self._legacy_reply_capture: LegacyReplyCapture | None = None
@@ -249,12 +255,16 @@ class RoleplayPlugin(BasePlugin):
         self._committed_choices: ChoicePrompt | None = None
         self._committed_image: ImagePart | None = None
         self._restore_feedback: Callable[[], None] | None = None
+        self._cancel_rewrite: Callable[[], bool] | None = None
+        self._queued_rewrite_id: str | None = None
+        self._rewrite_completion = None
+        self._check_restored_rewrite = False
         self._runtime_active = False
         self._isolation: dict | None = None
         self._isolation_notes: list[str] = []
         self._mcp_prompt_dirty = False
         self._request_options: ContextVar = ContextVar('roleplay_sampling', default=None)
-        self._restore_sampling: Callable[[], None] | None = None
+        self._guarded_chat = None
         self._prompt_telemetry: dict | None = None
         self._previous_head: str | None = None
         self._note_ticket: tuple | None = None
@@ -264,6 +274,40 @@ class RoleplayPlugin(BasePlugin):
         self._memory_archive_lock = Lock()
         self._novel_memory_forks: set[tuple] = set()
         self._memory_tasks: set[Task] = set()
+
+    @property
+    def binding(self) -> PluginContext | None:
+        ctx = self._active_binding or self._dormant_binding
+        if ctx is None:
+            return None
+        store = ctx.session_store
+        manager = getattr(ctx.host_agent, 'plugins', None)
+        if (manager is None or manager.get_plugin(self.name) is not self or getattr(store, '_closed', False)
+                or (self._bound_store is not None and store is not self._bound_store)
+                or (self._active_binding is None and store is None)):
+            self.binding = None
+            return None
+        # Manifest resume can attach its store after on_load. Pin the first real store until unload.
+        self._bound_store = store
+        return ctx
+
+    @binding.setter
+    def binding(self, context: PluginContext | None) -> None:
+        self._active_binding = context
+        self._dormant_binding = None
+        self._bound_store = context.session_store if context is not None else None
+        if context is None:
+            self._runtime_active = False
+
+    def require_runtime(self, ticket=None):
+        """Runtime work cannot use the dormant owner's saved-state access."""
+        binding = self._active_binding
+        if not self._runtime_active or binding is None or self.binding is not binding:
+            raise PluginBlockError('The roleplay runtime is stopped')
+        store = binding.session_store
+        if ticket is not None and (binding is not ticket[0] or store is not ticket[1] or self._prompt_epoch is not ticket[2]):
+            raise PluginBlockError('The roleplay runtime changed during this operation')
+        return binding, store, self._prompt_epoch
 
     def _clear_request_state(self):
         self._prompt_epoch = object()
@@ -334,26 +378,70 @@ class RoleplayPlugin(BasePlugin):
         return None
 
     async def on_agent_start(self) -> None:
-        if self.mode in PURE_MODES and self.binding and self.binding.host_agent:
+        binding, epoch = self._active_binding, self._prompt_epoch
+        if self._runtime_active and self.mode in PURE_MODES and binding and binding.host_agent:
+            self._install_request_guard(binding)
+            clean = False
             try:
-                self._mcp_prompt_dirty |= not await disconnect_instance_mcp(self.binding.host_agent)
+                clean = await disconnect_instance_mcp(binding.host_agent)
             finally:
-                self.check_isolation(self.binding.host_agent)
+                if self.binding is binding and self._prompt_epoch is epoch:
+                    self._mcp_prompt_dirty |= not clean
+                    self.check_isolation(binding.host_agent)
+        if self._runtime_active and self.binding is binding and self._prompt_epoch is epoch:
+            self._reconcile_rewrite()
+            self._emit_lifecycle_state()
+
+    def _reconcile_rewrite(self) -> None:
+        if self._check_restored_rewrite and self._runtime_active and self.binding is not None:
+            self._check_restored_rewrite = not reconcile_interrupted_rewrite(self)
+
+    def _owns_rewrite_turn(self, root) -> bool:
+        return not self._queued_rewrite_id or any((item.event.context or {}).get('pending_id') == self._queued_rewrite_id
+                   for item in (getattr(root, '_active_event_run', None) or ()))
+
+    def _watch_queued_rewrite(self) -> None:
+        cancel = self._cancel_rewrite
+        if not cancel or not self._queued_rewrite_id or not self.binding:
+            return
+        root = self.binding.host_agent
+        done = getattr(root, '_turn_completion', None)
+        if done is None or done is self._rewrite_completion or not self._owns_rewrite_turn(root):
+            return
+        self._rewrite_completion = done
+        def settle(_):
+            if self._cancel_rewrite is cancel and self._rewrite_completion is done:
+                cancel()
+                self._clear_rewrite_callback()
+        done.add_done_callback(settle)
+
+    def _clear_rewrite_callback(self) -> None:
+        self._cancel_rewrite = None
+        self._queued_rewrite_id = None
+        self._rewrite_completion = None
+
+    def _emit_lifecycle_state(self) -> None:
+        if self.__dict__.get('_ui_publisher') is None:
+            return
+        binding = self.binding
+        if (binding and binding.session_store is not None and not getattr(binding.session_store, '_closed', False)
+                and getattr(binding.host_agent, 'executor', None) is not None):
+            self.ui_emit('state', self.ui_state())
 
     async def on_agent_stop(self) -> None:
+        self._runtime_active = False
         self._clear_request_state()
         self._isolation = None
 
-    async def on_load(self, context: PluginContext) -> None:
-        self._detach_runtime_hooks()
-        self.binding = context
-        self._runtime_active = True
-        self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
-        agent = context.host_agent
-        controller = context.controller
-        if self.mode in PURE_MODES and controller is not None:
-            original_chat = controller._chat_with_recovery
-            original_inline = controller._execute_command_inline
+    def _install_request_guard(self, context: PluginContext) -> None:
+        agent, controller = context.host_agent, context.controller
+        if self.mode in PURE_MODES and controller is not None and controller._chat_with_recovery is not self._guarded_chat:
+            # A stopped creature's controller still serves in-flight coroutines. Never uncover
+            # its bare transport during unload; on the next load replace, rather than stack, our guard.
+            chat_method = controller._chat_with_recovery
+            original_chat = getattr(chat_method, '_rp_original_chat', chat_method)
+            inline_method = controller._execute_command_inline
+            original_inline = getattr(inline_method, '_rp_original_inline', inline_method)
 
             async def no_inline_command(event):
                 # Degraded text-mode requests may narrate, but never execute model-authored host commands.
@@ -361,12 +449,15 @@ class RoleplayPlugin(BasePlugin):
 
             def chat(messages, **kwargs):
                 ticket = self._request_options.get()
-                if ticket and ticket[0] is self._prompt_epoch and ticket[1] is controller.llm and ticket[2] is current_task():
-                    self._request_options.set(None)
-                    overrides = dict(ticket[3])
-                    if 'extra_body' in overrides:
-                        overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
-                    kwargs.update(overrides)
+                if (not ticket or self.binding is not context or context.controller is not controller
+                        or ticket[1] is not controller.llm or ticket[2] is not current_task()):
+                    raise PluginBlockError('No current roleplay request is authorized for this transport')
+                self.require_runtime(ticket[0])
+                self._request_options.set(None)
+                overrides = dict(ticket[3])
+                if 'extra_body' in overrides:
+                    overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
+                kwargs.update(overrides)
                 # Filter again at dispatch: a failed visibility hook must never advertise MCP or other host tools.
                 try:
                     allowed = self.get_tool_visibility(context)
@@ -386,14 +477,19 @@ class RoleplayPlugin(BasePlugin):
                 if overrides:
                     kwargs['extra_body'] = overrides
                 return original_chat(messages, **kwargs)
-            controller._chat_with_recovery = chat
+            vars(chat)['_rp_original_chat'] = original_chat
+            vars(no_inline_command)['_rp_original_inline'] = original_inline
+            controller._chat_with_recovery = self._guarded_chat = chat
             controller._execute_command_inline = no_inline_command
-            def restore_sampling():
-                if controller._execute_command_inline is no_inline_command:
-                    controller._execute_command_inline = original_inline
-                if controller._chat_with_recovery is chat:
-                    controller._chat_with_recovery = original_chat
-            self._restore_sampling = restore_sampling
+
+    async def on_load(self, context: PluginContext) -> None:
+        self._detach_runtime_hooks()
+        self.binding = context
+        self._check_restored_rewrite = self.mode == 'novel'
+        self._runtime_active = True
+        self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
+        agent = context.host_agent
+        self._install_request_guard(context)
         if self.mode == 'tavern' and agent is not None:
             self._legacy_reply_capture = LegacyReplyCapture(self._capture_legacy_reply)
             agent.output_router.add_secondary(self._legacy_reply_capture)
@@ -405,6 +501,8 @@ class RoleplayPlugin(BasePlugin):
             # KT 2.2.2 appends native results before draining input and queuing
             # feedback. Keep that settlement; defer queued player turns only
             # when a successful scene tool ends the model continuation.
+            if not self._runtime_active or self.binding is not context or context.controller is not controller:
+                return False
             if agent._collect_and_push_feedback is not finish_feedback:
                 return await original(controller, handles, handle_order, native_tool_call_ids, native_mode)
             drain, push = agent._drain_mid_turn_pending_inputs, controller.push_event
@@ -441,6 +539,8 @@ class RoleplayPlugin(BasePlugin):
                     agent._drain_mid_turn_pending_inputs = drain
                 if controller.push_event is push_feedback:
                     controller.push_event = push
+            if not self._runtime_active or self.binding is not context or context.controller is not controller:
+                return False
             if agent._collect_and_push_feedback is not finish_feedback:
                 if withheld is not None:
                     await push(withheld)
@@ -454,6 +554,8 @@ class RoleplayPlugin(BasePlugin):
                 if choices and "kt_roleplay.choices" in attached_renderers(agent) and self.novel.settings(self.binding).enableStoryChoices:
                     chat_text += "\n\n" + format_choice_fence(choices)
                 await self._publish_assistant(controller, chat_text, image=self._committed_image)
+                if not self._runtime_active or self.binding is not context or context.controller is not controller:
+                    return False
                 self._committed_prose = None
                 self._committed_choices = None
                 self._committed_image = None
@@ -467,6 +569,7 @@ class RoleplayPlugin(BasePlugin):
         self._restore_feedback = restore
 
     def mark_scene_feedback(self, tool_name: str, output: str) -> None:
+        self.require_runtime()
         self._scene_feedback = (tool_name, output)
 
     @staticmethod
@@ -484,6 +587,10 @@ class RoleplayPlugin(BasePlugin):
         return False
 
     async def on_event(self, event) -> None:
+        if not self._runtime_active:
+            return
+        if self.mode == 'novel':
+            self._watch_queued_rewrite()
         if self.mode == "tavern" and event.type == "user_input" and not (event.context or {}).get("rerun"):
             # The host journals a fresh turn before this hook. Migrate old receipts
             # through its predecessor, not through the new input being processed.
@@ -492,6 +599,7 @@ class RoleplayPlugin(BasePlugin):
                 or (self.mode == "npc" and event.type == "channel_message")):
             self._scene_feedback = None
         if self.mode == "novel" and event.type == "user_input" and self.binding and self.binding.session_store is not None:
+            self._reconcile_rewrite()
             self.can_open_scene = self.story().pending is None
             if self.can_open_scene and active_revision(self.binding) is None:
                 self.binding.set_state(PLAYER_INPUT, _text({"content": event.content}))
@@ -536,7 +644,10 @@ class RoleplayPlugin(BasePlugin):
         if self.report_watch and self.report_watch[0] is channel:
             return
         self._unwatch_reports()
+        epoch = self._prompt_epoch
         def accept(channel_name, message):
+            if not self._runtime_active or self._prompt_epoch is not epoch:
+                return
             old = self.story()
             story = ingest_report(group, old, message)
             if story is not old:
@@ -563,6 +674,8 @@ class RoleplayPlugin(BasePlugin):
         self._save(play.model_copy(update={"script_state": state}).model_dump())
 
     def _capture_legacy_reply(self, text: str) -> None:
+        if not self._runtime_active:
+            return
         agent = self.binding.host_agent if self.binding else None
         turn = self._script_turn_index()
         if agent is None or not agent.is_processing or turn is None or turn == 0:
@@ -585,10 +698,12 @@ class RoleplayPlugin(BasePlugin):
     def _detach_runtime_hooks(self) -> None:
         self._clear_request_state()
         self._runtime_active = False
+        self.can_open_scene = False
         self._isolation = None
-        if self._restore_sampling:
-            self._restore_sampling()
-            self._restore_sampling = None
+        self._isolation_notes = []
+        self._guarded_chat = None
+        if not self._publishing_opening:
+            self._opening_id = None
         if self._legacy_reply_capture is not None:
             self._legacy_reply_capture.detach()
             if self.binding and self.binding.host_agent:
@@ -615,11 +730,26 @@ class RoleplayPlugin(BasePlugin):
         self._detach_runtime_hooks()
 
     async def on_unload(self) -> None:
+        context = self.binding
         self._detach_runtime_hooks()
-        self.binding = None
+        try:
+            if self._cancel_rewrite:
+                self._cancel_rewrite()
+        finally:
+            self._clear_rewrite_callback()
+            self.binding = None
+            # KT can stop a restored creature while its graph still owns the open store.
+            # A fresh identity invalidates in-flight writes from the previous runtime.
+            store = context.session_store if context is not None else None
+            if context is not None and store is not None and not getattr(store, '_closed', False):
+                self._dormant_binding = copy(context)
+                self._bound_store = store
+                if self.mode == 'tavern':
+                    self._web_panel_scope = uuid4().hex
+        self._emit_lifecycle_state()
 
     def presentation_contribution(self, context: PluginContext) -> str | None:
-        if self.mode != "tavern" or not (self._record() or {}).get("enableStoryChoices", True):
+        if not self._runtime_active or self.mode != "tavern" or not (self._record() or {}).get("enableStoryChoices", True):
             return None
         if "kt_roleplay.choices" not in attached_renderers(context.host_agent):
             return None
@@ -630,6 +760,8 @@ class RoleplayPlugin(BasePlugin):
                 "Do not choose or act for {{user}} in the prose. Free text remains available.")
 
     def get_tool_visibility(self, context: PluginContext) -> ToolVisibility | None:
+        if not self._runtime_active and self.mode in PURE_MODES:
+            return ToolVisibility(allowed_tools=frozenset(), allowed_subagents=frozenset())
         if self.mode == "tavern":
             record = self._record()
             allowed = {"rp_set_card_state"} if record and record.get("state_fields") else set()
@@ -650,6 +782,8 @@ class RoleplayPlugin(BasePlugin):
             return None
         if self.mode == "npc":
             return ToolVisibility(allowed_tools=frozenset({'rp_report_scene'}) | (self._novel_phase_tools() & {'rp_roll_dice'}), allowed_subagents=frozenset())
+        if self._queued_rewrite_id:
+            return ToolVisibility(allowed_tools=self._novel_phase_tools(), allowed_subagents=frozenset())
         return ToolVisibility(
             allowed_tools=frozenset(
                 {
@@ -666,7 +800,7 @@ class RoleplayPlugin(BasePlugin):
         )
 
     def _novel_phase_tools(self) -> frozenset[str]:
-        if not (self.binding and self.binding.session_store is not None):
+        if not self._runtime_active or not (self.binding and self.binding.session_store is not None):
             return frozenset()
         if self.mode == "npc":
             cue = self.binding.get_state("cueScene")
@@ -679,6 +813,8 @@ class RoleplayPlugin(BasePlugin):
                 if active_cue(self, director_for(self)):
                     available.add("rp_roll_dice")
                 return frozenset(available)
+            return frozenset()
+        if not self._owns_rewrite_turn(self.binding.host_agent):
             return frozenset()
         scene = self.story().pending
         if scene is None and self.can_open_scene:
@@ -701,6 +837,7 @@ class RoleplayPlugin(BasePlugin):
     async def pre_tool_execute(self, args: dict, **kwargs: object) -> dict | None:
         if self.mode not in PURE_MODES:
             return None
+        self.require_runtime()
         try:
             context = self.binding
             agent = context.host_agent if context else None
@@ -721,6 +858,7 @@ class RoleplayPlugin(BasePlugin):
 
     async def pre_tool_dispatch(self, call, context: PluginContext):
         if self.mode in PURE_MODES:
+            self.require_runtime()
             try:
                 if not owned_rp_tool(context.host_agent, call.name, self._pack_owners()):
                     raise PluginBlockError('This tool is not owned by the RP creature')
@@ -764,9 +902,10 @@ class RoleplayPlugin(BasePlugin):
         return []
 
     def gameplay_settings(self, package: str) -> dict[str, JsonValue] | None:
-        return pack_settings(self._record(), package) if self.mode == 'tavern' else None
+        return pack_settings(self._record(), package) if self._runtime_active and self.mode == 'tavern' else None
 
     def script_record(self) -> tuple[dict, TavernSession]:
+        self.require_runtime()
         if self.mode != "tavern" or (record := self._record()) is None:
             raise CardScriptError("Card scripts are only available in an active tavern")
         if self._script_turn_index() is None:
@@ -777,6 +916,7 @@ class RoleplayPlugin(BasePlugin):
         await self._scripts.fire("tool", script_id=script_id, args=args)
 
     def apply_card_changes(self, changes: list[FieldUpdate]) -> None:
+        self.require_runtime()
         if self.mode != "tavern" or self._record() is None:
             raise SceneError("Bind a card in a tavern session before changing state")
         play = TavernSession.model_validate(self._record())
@@ -788,6 +928,7 @@ class RoleplayPlugin(BasePlugin):
         self.ui_emit("state", self.ui_state())
 
     def apply_gameplay_actions(self, actions: list[Action]) -> None:
+        self.require_runtime()
         if self.mode != "tavern" or (record := self._record()) is None:
             raise SceneError("Bind a tavern card before applying a gameplay action")
         play = TavernSession.model_validate(record)
@@ -805,16 +946,20 @@ class RoleplayPlugin(BasePlugin):
         return await self._update_mvu(update)
 
     async def _update_mvu(self, update: str | list[MvuChange]) -> bool:
+        ticket = self.require_runtime()
         async with self._scripts.lock:
+            self.require_runtime(ticket)
             return await self._settle_mvu(update, 'tool')
 
     async def _settle_mvu(self, update: str | list[MvuChange], source: str, *, still_current: Callable[[], bool] | None = None) -> bool:
         """Settle a batch and report whether the saved MVU values changed."""
+        ticket = self.require_runtime()
         if self.mode != "tavern" or (record := self._record()) is None:
             raise SceneError("Bind a card in a tavern session before changing variables")
         play = TavernSession.model_validate(record)
         turn = self._script_turn_index()
         settled = await self._prepare_mvu_update(play, record, update, source)
+        self.require_runtime(ticket)
         if self._script_turn_index() != turn or (still_current is not None and not still_current()):
             raise SceneError('The reply changed before its update could be committed')
         before = play.mvu.values if play.mvu is not None else None
@@ -856,7 +1001,7 @@ class RoleplayPlugin(BasePlugin):
     def _opening_counter_value(self, play: TavernSession) -> int | None:
         legacy = play.legacy_opening_web
         agent = self.binding.host_agent if self.binding else None
-        if (not agent or agent.is_processing or self._script_turn_index() != 0 or not play.openingSent
+        if (not self._runtime_active or not agent or agent.is_processing or self._script_turn_index() != 0 or not play.openingSent
                 or not play.web_panel_ready or not play.mvu or not legacy or not legacy.mvu_read_enabled
                 or not legacy.counter or legacy.counter.public_id() not in play.mvu_public):
             return None
@@ -901,10 +1046,12 @@ class RoleplayPlugin(BasePlugin):
         return self.novel.story(self.binding)
 
     def require_open_scene(self) -> None:
+        self.require_runtime()
         if self.mode != "novel" or not self.can_open_scene or self.story().pending is not None:
             raise SceneError("A fresh director turn with no pending scene is required")
 
     def save_story(self, story: Story) -> None:
+        self.require_runtime()
         if self.mode != "novel" or self.binding is None:
             raise ValueError("Only the director may adjudicate")
         self.can_open_scene = False
@@ -912,9 +1059,12 @@ class RoleplayPlugin(BasePlugin):
         self.ui_emit("state", self.ui_state())
 
     def open_dispatched_scene(self, before: Story, story: Story, output: str) -> None:
+        self.require_runtime()
         binding = self.binding
         if binding is None or (store := binding.session_store) is None:
             raise SceneError("Dispatch requires a persistent novel session")
+        if not self._owns_rewrite_turn(binding.host_agent):
+            raise SceneError('This turn does not own the queued scene rewrite')
         rewrite = active_revision(binding)
         if rewrite and rewrite.mode == "director_rewrite":
             raise SceneError("Director-only rewrites cannot dispatch NPCs")
@@ -930,10 +1080,13 @@ class RoleplayPlugin(BasePlugin):
 
     def save_adjudication(self, context: ToolContext, before: Story, story: Story, outcome: Outcome) -> None:
         """Commit the world and addressed NPC memories without waking a creature."""
+        self.require_runtime()
         group = resolve_group_context(context)
         director = self.binding
         if self.novel is None or self.mode != "novel" or director is None or director.host_agent is not group.caller.agent:
             raise SceneError("Only the bound director can commit an adjudication")
+        if not self._owns_rewrite_turn(director.host_agent):
+            raise SceneError('This turn does not own the queued scene rewrite')
         store = director.session_store
         if store is None:
             raise SceneError("A persistent novel session is required")
@@ -974,6 +1127,7 @@ class RoleplayPlugin(BasePlugin):
         story = story.model_copy(update={"objectives": latest.objectives, "memory_tables": memory})
         values = {"novel": story.model_dump(), **committed_revision(director, before, story)}
         store.state.put_many([*((director._state_key(key), value) for key, value in values.items()), *rows])
+        self._clear_rewrite_callback()
         self._note_ticket = None
         for plugin in updated_plugins:
             plugin.ui_emit("state", plugin.ui_state())
@@ -1003,6 +1157,7 @@ class RoleplayPlugin(BasePlugin):
 
     def ui_state(self) -> dict[str, object]:
         view = self._roleplay_view()
+        view['runtimeActive'] = self._runtime_active and self.binding is not None
         if self.mode in PURE_MODES:
             view.update(isolation=self._isolation, isolationDegradations=list(self._isolation_notes), providerCapabilities=self._capabilities().model_dump())
         return view
@@ -1034,7 +1189,7 @@ class RoleplayPlugin(BasePlugin):
                 "media": media_summary(play.media), "mediaIssues": play.media_issues,
                 'legacyPlugins': play.legacy_plugins}
         if play.web_panel and play.web_panel_ready:
-            panel_view: dict[str, object] = {'title': play.web_panel.title}
+            panel_view: dict[str, object] = {'title': play.web_panel.title, 'readOnly': not self._runtime_active}
             if play.legacy_opening_web is not None:
                 panel_view['source'] = 'legacyOpening'
                 if play.legacy_reply_web is not None:
@@ -1043,8 +1198,9 @@ class RoleplayPlugin(BasePlugin):
         elif play.web_panel_issue is not None:
             view['webPanelIssue'] = play.web_panel_issue
         if play.scripts:
-            host_ok = self._script_turn_index() is not None
-            issues = play.script_state.issues if host_ok else {**play.script_state.issues, "$host": SCRIPT_CLOCK_UNAVAILABLE}
+            clock_available = self._script_turn_index() is not None
+            host_ok = self._runtime_active and clock_available
+            issues = play.script_state.issues if clock_available else {**play.script_state.issues, "$host": SCRIPT_CLOCK_UNAVAILABLE}
             runnable = {s.id for s in approved(play.scripts, play.script_state)} if host_ok else set()
             views = [s.view() if s.id not in runnable else {
                 **s.view(), 'buttons': visible_script_buttons(s, play.script_state.appended_buttons.get(s.id, [])),
@@ -1107,7 +1263,10 @@ class RoleplayPlugin(BasePlugin):
         record = self._record()
         if not record or call.pluginId not in record.get('legacy_plugins', []):
             raise OwnerArgumentError(f'Legacy plugin {call.pluginId} is not enabled in this tavern')
+        binding = self.binding
         providers = await to_thread(configured_plugins, library_dir())
+        if self.binding is not binding or not self._runtime_active:
+            raise OwnerArgumentError('The tavern changed before the plugin request; open the panel again')
         current = self._record()
         if panel_scope is not None and panel_scope != self._web_panel_scope:
             raise OwnerArgumentError('The card web panel session changed; open the panel again')
@@ -1151,11 +1310,36 @@ class RoleplayPlugin(BasePlugin):
         else:
             self._save({**record, 'preset': updated.model_dump() if updated else None, 'preset_revision': next_revision})
 
+    async def _choose_panel_option(self, record, args):
+        self.require_runtime()
+        choice = PanelSelection.model_validate(args)
+        play = TavernSession.model_validate(record)
+        panel = next((p for p in play.native_panels if isinstance(p, ChoicePanel) and p.id == choice.panelId), None)
+        if panel is None or choice.index >= len(panel.options):
+            raise OwnerArgumentError('This action is not available for the current card')
+        agent = self.binding.host_agent if self.binding else None
+        if agent is None or not agent.is_running or agent.paused or agent.is_processing:
+            raise OwnerArgumentError('Start or unpause the tavern and wait for it to become idle before sending an action')
+        await agent.inject_input([{'type': 'text', 'text': panel.options[choice.index].text}], source='web')
+        return self.ui_state()
+
     async def ui_call(self, action: str, args: dict[str, object], context, *,
                       prepared_worldbook: WorldbookSnapshot | None = None, prepared_preset: SessionPreset | None = None) -> dict[str, object] | None:
         if context is not None and context.multi_user:
             raise OwnerForbiddenError("Roleplay currently supports single-user KT hosts only")
+        binding = self.binding
+        # A stopped graph may expose saved state, not a model turn, script, or external panel action.
+        if not self._runtime_active and action not in {
+            'start_tavern', 'resume_scene', 'cards', 'detail', 'portrait', 'media', 'novel_worldbook_detail',
+            'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices',
+            'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
+            'card_web_panel', 'card_web_state', 'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
+            'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
+            'set_header_pins', 'set_mvu_public', 'apply_persona', 'remove_persona', 'legacy_plugin_options',
+        }:
+            raise OwnerArgumentError('Start this creature in KT before using this action')
         try:
+            self._reconcile_rewrite()
             if self.mode in ('tavern', 'novel') and action == 'list_library_presets':
                 if args:
                     raise OwnerArgumentError('Listing presets takes no arguments')
@@ -1224,7 +1408,7 @@ class RoleplayPlugin(BasePlugin):
                     providers = await to_thread(configured_plugins, library_dir())
                     if any(name not in providers for name in requested):
                         raise OwnerArgumentError('Only plugins configured by the KT operator can be enabled')
-                    if self._record() != record:
+                    if not self._runtime_active or self.binding is not binding or self._record() != record:
                         raise OwnerArgumentError('The tavern changed while setting plugins; try again')
                 self._save(play.model_copy(update={'legacy_plugins': requested}).model_dump())
                 view = self.ui_state()
@@ -1243,7 +1427,7 @@ class RoleplayPlugin(BasePlugin):
                             s.enabled and not s.module and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES)
                             for s in play.scripts):
                         scripts = await to_thread(link_card_scripts, library_dir(), play.cardId, play.scripts)
-                        if self._record() != record:
+                        if not self._runtime_active or self.binding is not binding or self._record() != record:
                             raise OwnerArgumentError("The tavern changed while linking modules; try again")
                         if scripts != play.scripts:
                             unchanged = {old.id for old, new in zip(play.scripts, scripts) if old == new}
@@ -1302,17 +1486,7 @@ class RoleplayPlugin(BasePlugin):
                 self.ui_emit("state", view)
                 return view
             if action == "choose_panel_option" and self.mode == "tavern" and (record := self._record()) is not None:
-                choice = PanelSelection.model_validate(args)
-                play = TavernSession.model_validate(record)
-                panel = next((p for p in play.native_panels if isinstance(p, ChoicePanel) and p.id == choice.panelId), None)
-                if panel is None or choice.index >= len(panel.options):
-                    raise OwnerArgumentError("This action is not available for the current card")
-                agent = self.binding.host_agent if self.binding else None
-                if agent is None or agent.is_processing:
-                    raise OwnerArgumentError("Wait for the tavern to become idle before sending an action")
-                text = panel.options[choice.index].text
-                await agent.inject_input([{"type": "text", "text": text}], source="web")
-                return self.ui_state()
+                return await self._choose_panel_option(record, args)
             if action == "media" and self.mode == "tavern" and self._record() is not None:
                 play = TavernSession.model_validate(self._record())
                 key = args.get("key")
@@ -1345,16 +1519,20 @@ class RoleplayPlugin(BasePlugin):
             elif action == "start_tavern" and self.mode == "tavern":
                 if self._record() is not None:
                     raise OwnerArgumentError("This session already has an opening; start a new session for another game")
-                if self.binding is None:
+                if binding is None or binding.session_store is None:
                     raise OwnerArgumentError("Start a persistent session before setting an opening")
-                agent = self.binding.host_agent
-                if agent is not None and agent.is_processing:
+                agent = binding.host_agent
+                if not self._runtime_active or agent is None or not agent.is_running or agent.paused:
+                    raise OwnerArgumentError('Start this creature in KT before setting its opening, or unpause it if paused')
+                if agent.is_processing:
                     raise OwnerArgumentError("Wait for the session to become idle before setting its opening")
                 choice = Play.model_validate(args)
-                scope = self._web_panel_scope
+                ticket = self.require_runtime()
 
                 def check_opening_target() -> None:
-                    if scope != self._web_panel_scope or self._record() is not None or (agent is not None and agent.is_processing):
+                    self.require_runtime(ticket)
+                    if (self._opening_id is not None or self._record() is not None
+                            or not agent.is_running or agent.paused or agent.is_processing):
                         raise OwnerArgumentError('The session changed before its opening could be set')
 
                 card = await to_thread(get_card, library_dir(), choice.cardId, with_scripts=True)
@@ -1375,20 +1553,8 @@ class RoleplayPlugin(BasePlugin):
                     if key:
                         prepared_preset = await to_thread(preset_for_session, library_dir(), key)
                 check_opening_target()
-                self._save(play.model_copy(update={'preset': prepared_preset, 'preset_revision': prepared_preset.revision if prepared_preset else 0}).model_dump())
-                if enable_scripts:
-                    await self._scripts.fire("opening", sequence=0)
-                changes: dict[str,object] = {'web_panel_ready': True} if play.web_panel is not None else {}
-                if play.greeting:
-                    if legacy_state := play.legacy_opening_web:
-                        opening_play = TavernSession.model_validate(self._record())
-                        if opening_play.mvu is not None:
-                            changes['legacy_opening_web'] = legacy_state.model_copy(update={'values': opening_play.mvu.values})
-                    await self.publish_opening(play.greeting)
-                    changes['openingSent'] = True
-                if changes:
-                    latest = TavernSession.model_validate(self._record())
-                    self._save(latest.model_copy(update=changes).model_dump())
+                play = play.model_copy(update={'preset': prepared_preset, 'preset_revision': prepared_preset.revision if prepared_preset else 0})
+                await self._complete_opening(play, enable_scripts, ticket)
             elif action in ("set_worldbook", "bind_library_worldbook") and self.mode == "tavern" and (record := self._record()) is not None:
                 book_ref = None
                 if action == "set_worldbook":
@@ -1410,20 +1576,50 @@ class RoleplayPlugin(BasePlugin):
                 self._save(existing.model_copy(update=Notes.model_validate(args).model_dump()).model_dump())
             else:
                 raise OwnerArgumentError(f"Action {action!r} is not available in the current {self.mode} session")
-        except (ValidationError, CardError, CardNotFound, PresetNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, LegacyPluginError, SettlementRejected) as exc:
+        except (ValidationError, CardError, CardNotFound, PresetNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, LegacyPluginError, SettlementRejected, PluginBlockError) as exc:
             raise OwnerArgumentError(f"Invalid roleplay request: {exc}") from exc
         view = self.ui_state()
         self.ui_emit("state", view)
         return view
 
-    async def _tavern_scene_image(self) -> ImagePart | None:
+    async def _complete_opening(self, play: TavernSession, enable_scripts: bool, ticket) -> None:
+        # Stage locally: no saved card, script receipt, or panel is published before the opening commits.
+        opening_id = self._opening_id = uuid4().hex
+        try:
+            if enable_scripts:
+                staged = await self._scripts.fire('opening', sequence=0, opening=play)
+                if not isinstance(staged, TavernSession):
+                    raise CardScriptError('The opening script did not finish preparing this tavern')
+                play = staged
+            self.require_runtime(ticket)
+            changes = {'openingId': opening_id, 'openingSent': bool(play.greeting), 'web_panel_ready': True}
+            if play.greeting and play.legacy_opening_web and play.mvu:
+                changes['legacy_opening_web'] = play.legacy_opening_web.model_copy(update={'values': play.mvu.values})
+            play = play.model_copy(update=changes)
+            self._check_unpublished_opening(play, ticket)
+            if play.greeting:
+                await self.publish_opening(play.greeting, opening=play)
+            else:
+                self._save(play.model_dump())
+        finally:
+            if self._opening_id == opening_id:
+                self._opening_id = None
+
+    def _check_unpublished_opening(self, play: TavernSession, ticket) -> None:
+        binding, _, _ = self.require_runtime(ticket)
+        agent = binding.host_agent
+        if (agent is None or self._opening_id != play.openingId or self._record() is not None or not agent.is_running
+                or agent.paused or agent.is_processing):
+            raise OwnerArgumentError('The session changed before its opening could be published')
+
+    async def _tavern_scene_image(self, opening: TavernSession | None = None) -> ImagePart | None:
         binding = self.binding
         store = binding.session_store if binding is not None else None
         record = self._record() if self.mode == "tavern" and store is not None else None
-        if binding is None or store is None or not record or not record.get("scene_media_rules"):
+        if binding is None or store is None or (opening is None and (not record or not record.get('scene_media_rules'))):
             return None
-        play = TavernSession.model_validate(record)
-        if (scene := scene_image(play)) is None:
+        play = opening or TavernSession.model_validate(record)
+        if not play.scene_media_rules or (scene := scene_image(play)) is None:
             return None
         try:
             image = await to_thread(save_scene_image, library_dir(), play.cardId, scene, store)
@@ -1434,18 +1630,16 @@ class RoleplayPlugin(BasePlugin):
             return image
         return None
 
-    async def publish_opening(self, text: str) -> None:
+    async def publish_opening(self, text: str, *, opening: TavernSession | None = None) -> None:
         binding = self.binding
-        if binding is None or binding.controller is None:
+        if not self._runtime_active or binding is None or binding.controller is None:
             raise OwnerArgumentError("Publishing requires a live controller")
         controller, agent, store = binding.controller, binding.host_agent, binding.session_store
+        ticket = self.require_runtime()
         history = getattr(agent, "_session_output", None)
-        image = await self._tavern_scene_image()
-        if self.binding is not binding or binding.controller is not controller or binding.session_store is not store:
+        image = await self._tavern_scene_image(opening)
+        if not self._runtime_active or self.binding is not binding or binding.controller is not controller or binding.session_store is not store:
             raise OwnerArgumentError("The session changed before publishing its opening")
-        if history is None:
-            await self._publish_assistant(controller, text, image=image)
-            return
 
         # KT 2.2.2 treats every live text frame as model streaming, and a
         # synthetic processing_end would also activate Studio's summary hook.
@@ -1453,14 +1647,44 @@ class RoleplayPlugin(BasePlugin):
         from kohakuterrarium.studio.attach._event_stream import StreamOutput
 
         await binding.emit(OutputEvent(type="assistant_round_start"))
-        message = controller.conversation.append("assistant", text)
-        await history.emit(OutputEvent(type="text", content=text))
+        if not self._runtime_active or self.binding is not binding:
+            raise OwnerArgumentError('The session changed before publishing its message')
+        sink = history or binding
+        if opening is not None:
+            self._check_unpublished_opening(opening, ticket)
+            if history is None or store is None:
+                raise OwnerArgumentError('Publishing a tavern opening requires persistent history')
+            self._publishing_opening = True
+            try:
+                await history.emit(OutputEvent(type='text', content=text))
+                # Acknowledging an accepted history write belongs to its store, even if the runtime just stopped.
+                owner = self.binding
+                if (not owner or owner.host_agent is not agent or owner.agent_name != binding.agent_name
+                        or owner.session_store is not store or self._record() is not None):
+                    raise OwnerArgumentError('The opening was delivered but its original session is no longer available')
+                self._save(opening.model_dump())
+                message = controller.conversation.append('assistant', text, metadata={'roleplayOpeningId': opening.openingId})
+            finally:
+                self._publishing_opening = False
+        else:
+            message = controller.conversation.append('assistant', text)
+            await sink.emit(OutputEvent(type='text', content=text))
+        self.require_runtime(ticket)
         if image is not None:
             # Like the opening text, persist it and let the idle refresh load
             # the whole row rather than synthesize a live model turn.
-            await history.emit(attach_scene_image(message, image))
-        await binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
+            await sink.emit(attach_scene_image(message, image))
+            self.require_runtime(ticket)
+        wire = message.to_dict()
+        if opening is not None:
+            # KT's provider-oriented to_dict omits internal metadata. Keep the receipt in the journal only.
+            wire['metadata'] = {'roleplayOpeningId': opening.openingId}
+        await binding.emit(OutputEvent(type='assistant_message', payload={'message': wire}))
+        self.require_runtime(ticket)
+        if history is None:
+            return
         await history.drain()
+        self.require_runtime(ticket)
         if agent is not None and not agent.is_processing:
             for output in agent.output_router._secondary_outputs:
                 if isinstance(output, StreamOutput):
@@ -1468,13 +1692,18 @@ class RoleplayPlugin(BasePlugin):
 
     async def _publish_assistant(self, controller, text: str, *, image: ImagePart | None = None) -> None:
         binding = self.binding
-        if binding is None:
+        if not self._runtime_active or binding is None:
             raise OwnerArgumentError("Publishing requires a live session")
+        ticket = self.require_runtime()
         await binding.emit(OutputEvent(type="assistant_round_start"))
+        if not self._runtime_active or self.binding is not binding:
+            raise OwnerArgumentError('The session changed before publishing its message')
         message = controller.conversation.append("assistant", text)
         await binding.emit(OutputEvent(type="text", content=text))
+        self.require_runtime(ticket)
         if image is not None:
             await binding.emit(attach_scene_image(message, image))
+            self.require_runtime(ticket)
         await binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
 
     def _script_turn_index(self) -> int | None:
@@ -1492,7 +1721,9 @@ class RoleplayPlugin(BasePlugin):
         return (controller, turn) if turn and controller is not None else None
 
     async def post_llm_call(self, messages: list[dict], response: str, usage: dict, **kwargs: object) -> str | None:
-        binding = self.binding
+        if not self._runtime_active:
+            return None
+        binding = self._active_binding
         if self.mode != "tavern" or binding is None or binding.controller is None or not response.strip():
             return
         controller = binding.controller
@@ -1511,12 +1742,12 @@ class RoleplayPlugin(BasePlugin):
         if (active := self._script_turn()) is not None:
             await self._scripts.fire('assistant', sequence=active[1], args={'text':response[:900]})
         record = self._record()
-        if not record or self.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
+        if not self._runtime_active or not record or self.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
             return None
         rewritten = None
         if record.get('mvu') is not None or (record.get('memory_tables') or {}).get('auto_mode') == 'fork':
             await finish_tavern(self, controller, message, response)
-            if self.binding is not binding or controller._completed_assistant_message is not message or controller._interrupted:
+            if not self._runtime_active or self.binding is not binding or controller._completed_assistant_message is not message or controller._interrupted:
                 return None
             current = (self._record() or {}).get('mvu') or {}
             if current.get('settled_turn') is not None and current['settled_turn'] == self._script_turn_index():
@@ -1528,10 +1759,10 @@ class RoleplayPlugin(BasePlugin):
                     rewritten = (response[:span[0]] + response[span[1]:]).rstrip()
         if record.get('scene_media_rules'):
             image = await self._tavern_scene_image()
-            if (image is not None and self.binding is binding and not controller._interrupted
+            if (image is not None and self._runtime_active and self.binding is binding and not controller._interrupted
                     and controller._completed_assistant_message is message):
                 await binding.emit(attach_scene_image(message, image))
-        if (self._note_ticket is not None and self.binding is binding and not controller._interrupted
+        if (self._note_ticket is not None and self._runtime_active and self.binding is binding and not controller._interrupted
                 and controller._completed_assistant_message is message):
             current_play = TavernSession.model_validate(self._record())
             if self._used_note(current_play.author_note):
@@ -1545,6 +1776,7 @@ class RoleplayPlugin(BasePlugin):
         # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
         if (
             rewritten
+            and self._runtime_active
             and isinstance(message.content, str)
             and self.binding is binding
             and controller._completed_assistant_message is message
@@ -1555,6 +1787,8 @@ class RoleplayPlugin(BasePlugin):
 
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
         if self.mode == 'persona':
+            if not self._runtime_active:
+                return None
             record = self._record()
             return mount_persona(messages, Attach.model_validate(record).persona) if record is not None else None
         try:
@@ -1566,6 +1800,13 @@ class RoleplayPlugin(BasePlugin):
             raise PluginBlockError('Could not safely assemble the roleplay request') from exc
 
     async def _story_request(self, messages: list[dict]) -> list[dict] | None:
+        ticket = self.require_runtime()
+        self._install_request_guard(ticket[0])
+        if self.mode == 'novel':
+            self._reconcile_rewrite()
+            if self._check_restored_rewrite and active_revision(ticket[0]):
+                raise PluginBlockError('Wait for the restored cast before continuing the interrupted rewrite')
+            self._watch_queued_rewrite()
         epoch = self._prompt_epoch
         llm = getattr(self.binding.host_agent, 'llm', None) if self.binding else None
         if not self.binding or not self.binding.host_agent:
@@ -1573,7 +1814,7 @@ class RoleplayPlugin(BasePlugin):
         messages, outbound_mcp = without_mcp_section(messages)
         self.check_isolation(self.binding.host_agent, outbound_mcp=outbound_mcp)
         dirty_at_start = self._mcp_prompt_dirty
-        self._request_options.set(None)
+        self._request_options.set((ticket, llm, current_task(), {}))
         world_depth = []
         trace = LoreTrace()
         record = self._record()
@@ -1593,6 +1834,7 @@ class RoleplayPlugin(BasePlugin):
                 message = history[-1]
                 if message.role == "user" and (message.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND:
                     await self._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()[:900]})
+                    self.require_runtime(ticket)
                     record = self._record()
                     play = TavernSession.model_validate(record) if record is not None else None
         if self.novel:
@@ -1814,8 +2056,8 @@ class RoleplayPlugin(BasePlugin):
                                        system_prompt_clean=not self._mcp_prompt_dirty,
                                        imported_system_restriction=self._role_restriction(preset, play, messages))
         options, applied, notes = sync_session_sampling(preset, caps, llm)
-        if options and self._restore_sampling:
-            self._request_options.set((epoch, llm, current_task(), options))
+        if options and self._guarded_chat is not None:
+            self._request_options.set((ticket, llm, current_task(), options))
         elif options:
             applied = {}
             notes.append('No request-scoped sampling adapter available.')

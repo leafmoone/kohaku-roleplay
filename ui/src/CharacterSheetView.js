@@ -53,6 +53,7 @@ export const CharacterSheetView = {
     showHeader: { type: Boolean, default: true },
     compact: { type: Boolean, default: false },
     busy: { type: Boolean, default: false },
+    runtimeActive: { type: Boolean, default: true },
     onUploadPortrait: { type: Function, default: null },
     onSaveToLibrary: { type: Function, default: null },
     testIdPrefix: { type: String, default: "kt-rp-sheet" },
@@ -132,7 +133,7 @@ export const CharacterSheetView = {
     });
 
     function triggerPortraitUpload() {
-      if (props.busy || uploading.value || !props.allowUploadPortrait) return;
+      if (props.busy || !props.runtimeActive || uploading.value || !props.allowUploadPortrait) return;
       localError.value = "";
       fileInput.value?.click();
     }
@@ -140,7 +141,7 @@ export const CharacterSheetView = {
     async function handlePortraitFileChange(event) {
       const file = event.target?.files?.[0];
       if (event.target) event.target.value = "";
-      if (!file || props.busy || uploading.value || typeof props.onUploadPortrait !== "function") {
+      if (!file || props.busy || !props.runtimeActive || uploading.value || typeof props.onUploadPortrait !== "function") {
         return;
       }
       const check = validateMediaImageFile(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
@@ -167,6 +168,7 @@ export const CharacterSheetView = {
     async function saveToLibrary() {
       if (
         props.busy ||
+        !props.runtimeActive ||
         savingToLibrary.value ||
         !props.allowSaveToLibrary ||
         !isEphemeral.value ||
@@ -250,7 +252,7 @@ export const CharacterSheetView = {
             <ActionButton
               v-if="props.allowUploadPortrait"
               size="sm"
-              :disabled="props.busy || uploading"
+              :disabled="props.busy || !props.runtimeActive || uploading"
               :data-testid="props.testIdPrefix + '-upload-portrait-btn'"
               @click="triggerPortraitUpload"
             >
@@ -263,7 +265,7 @@ export const CharacterSheetView = {
               accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
               hidden
               tabindex="-1"
-              :disabled="props.busy || uploading"
+              :disabled="props.busy || !props.runtimeActive || uploading"
               :data-testid="props.testIdPrefix + '-portrait-input'"
               @change="handlePortraitFileChange"
             />
@@ -271,7 +273,7 @@ export const CharacterSheetView = {
               v-if="props.allowSaveToLibrary && isEphemeral"
               size="sm"
               variant="primary"
-              :disabled="props.busy || savingToLibrary"
+              :disabled="props.busy || !props.runtimeActive || savingToLibrary"
               :data-testid="props.testIdPrefix + '-save-library-btn'"
               @click="saveToLibrary"
             >

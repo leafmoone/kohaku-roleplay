@@ -71,16 +71,23 @@ class ScriptSession:
         self.lock = Lock()
 
     async def fire(self, event: str, *, sequence: int | None = None, script_id: str | None = None,
-                   args: JsonValue = None) -> None:
+                   args: JsonValue = None, opening=None):
+        if opening is not None and event != 'opening':
+            raise CardScriptError('Only opening scripts can operate on an unpublished snapshot')
+        binding, store, epoch = self.host.require_runtime()
+        def current():
+            return (self.host._runtime_active and self.host._prompt_epoch is epoch and self.host.binding is binding
+                    and binding.session_store is store)
+
         async with self.lock:
-            binding = self.host.binding
-            store = binding.session_store if binding else None
-            record, play = self.host.script_record()
+            if not current():
+                raise CardScriptError('The tavern changed while waiting to run its script')
+            record, play = (opening.model_dump(), opening) if opening is not None else self.host.script_record()
             scripts = approved(play.scripts, play.script_state) if play.mvu is not None else []
             if not scripts:
                 if script_id is not None:
                     raise CardScriptError("This tavern has no approved script with initialized variables")
-                return
+                return opening
             old = upgrade_button_receipts(play.script_state)
             if sequence is not None and event != "opening" and old.clock != "turn":
                 # A late attach can miss the start hook: be conservative about replay.
@@ -90,7 +97,7 @@ class ScriptSession:
                 play = play.model_copy(update={"script_state": upgraded})
                 record = self.host._record()
             if sequence is not None and event in ('opening', 'user', 'assistant') and old.seen.get(event, -1) >= sequence:
-                return
+                return opening
             published = dict(old.appended_buttons)
             if script_id is not None:
                 scripts = [s for s in scripts if s.id == script_id and (
@@ -104,6 +111,8 @@ class ScriptSession:
             inactive = dict(old.inactive_events)
             handled = False
             for script in scripts:
+                if not current():
+                    raise CardScriptError('The tavern changed while the script ran; try again')
                 try:
                     buttons = effective_buttons(script, published.get(script.id, []))
                     used, values, listeners[script.id], skipped, added = await run_card_script(script, values, event, args, buttons)
@@ -124,8 +133,9 @@ class ScriptSession:
             if script_id is not None and not handled:
                 raise CardScriptError("The script has no compatible handler for this action")
             latest = self.host._record()
-            if (self.host.binding is not binding or not binding or binding.session_store is not store
-                    or latest is None or not same_tavern_inputs(record, latest)):
+            if opening is not None and (not current() or latest is not None):
+                raise CardScriptError('The tavern changed before the opening script finished')
+            if opening is None and (not current() or latest is None or not same_tavern_inputs(record, latest)):
                 if script_id is not None:
                     raise CardScriptError("The tavern changed while the script ran; try again")
                 return
@@ -138,5 +148,8 @@ class ScriptSession:
                     mvu = mvu.model_copy(update={'settled_turn': self.host._script_turn_index()})
             updated = old.model_copy(update={"seen": seen, "issues": errors, "mvu_listeners": listeners,
                                               'inactive_events': inactive, 'appended_buttons': published})
+            if opening is not None:
+                return play.model_copy(update={'mvu': mvu, 'script_state': updated})
+            assert latest is not None
             self.host._save({**latest, 'mvu': mvu.model_dump(), 'script_state': updated.model_dump()})
             self.host.ui_emit("state", self.host.ui_state())
