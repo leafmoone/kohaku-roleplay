@@ -17,9 +17,11 @@ from .memory_tables import MemoryTableStore
 from .mvu import MvuInit
 from .opening_page_library import CALLBACK_RUNTIME, OpeningPageIssue, OpeningPageRuntime
 from .panels import NativePanel
+from .persona_library import PersonaId
 from .portraits import PortraitRule
 from .presets import PromptRegexRule, SessionPreset
 from .projections import Player
+from .rp_engine import PresentationStyle
 from .script_session import SessionScripts
 from .worldbook_library import WorldbookReference
 
@@ -28,9 +30,15 @@ class Arguments(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
 
+class PresentationSelection(Arguments):
+    style: PresentationStyle
+
+
 class Play(Arguments):
     cardId: str
-    player: Player
+    player: Player | None = None
+    personaId: PersonaId | None = None
+    presentationStyle: PresentationStyle = 'interactive'
     greetingIndex: int = Field(ge=0)
     presetId: str | None = Field(default=None, min_length=1)
     worldbookId: str | None = Field(default=None, min_length=1)
@@ -77,6 +85,8 @@ class TavernSession(Arguments):
     cardId: str
     card: CardFields
     player: Player
+    personaId: str | None = None
+    presentationStyle: PresentationStyle = 'interactive'
     greeting: str
     greetingIndex: int = 0
     openingSent: bool = False

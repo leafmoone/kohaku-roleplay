@@ -8,28 +8,37 @@ import {
   useExtension,
   useOwner,
   useSession,
+  useSessionEvents,
+  useWorkContext,
 } from "@kohakuterrarium/ui-sdk";
 
 import {
+  PRESENTATION_STYLES,
+  buildSessionEventsDigest,
   collectGreetings,
   extractExplicitPresetRevision,
   extractSafePersonaDraft,
   findPrivilegedRootCreature,
+  formatPresentationStyleLabel,
   isRoleplayRuntimeActive,
   normalizeDisplayPreview,
+  normalizePersonaCatalogSlice,
+  normalizePresentationStyle,
   normalizeStateFields,
-  normalizeWorldbookDiagnostics,
-  normalizeWorldbookEntries,
   preserveFresherPresetSlice,
   projectNovelView,
+  resolveDefaultPersonaForLaunch,
+  resolveEffectiveStoryChoices,
   resolveSessionPresetRevision,
   shouldApplyPresetStateReply,
+  shouldRefreshTavernOnWorkChange,
   splitNovelProseParagraphs,
 } from "./helpers.js";
 import { CardMediaGallery } from "./CardMediaGallery.js";
 import { CardWebPanel } from "./CardWebPanel.js";
 import { CharacterSheetView } from "./CharacterSheetView.js";
 import { DirectorControls } from "./DirectorControls.js";
+import { DockPersonaStyleBar } from "./DockPersonaStyleBar.js";
 import { MemoryTablesPanel, compareIsoTimestamps } from "./MemoryTablesPanel.js";
 import { MvuPanel } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
@@ -37,18 +46,11 @@ import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PortraitFrame } from "./PortraitFrame.js";
 import { PresetControls } from "./PresetControls.js";
 import { RoleplayHeaderSummary } from "./RoleplayHeaderSummary.js";
+import { SessionWorldbookPanel } from "./SessionWorldbookPanel.js";
 import { StateFieldsView } from "./StateFieldsView.js";
 import { TelemetryPanel } from "./TelemetryPanel.js";
 import { allocateOverlayHostId, openNovelReaderModal } from "./readerState.js";
 import { useRoleplayText } from "./strings.js";
-
-const WORLDBOOK_ISSUE_KEYS = {
-  unsupported_position: "worldbookIssueUnsupportedPosition",
-  unsupported_trigger: "worldbookIssueUnsupportedTrigger",
-  unsupported_key: "worldbookIssueUnsupportedKey",
-  script_content: "worldbookIssueScriptContent",
-  invalid_entry: "worldbookIssueInvalidEntry",
-};
 
 const CARD_SCRIPT_ISSUE_KEYS = {
   invalid_script: "cardScriptIssueInvalidScript",
@@ -75,6 +77,7 @@ export const RoleplayDockPanel = {
     CardWebPanel,
     CharacterSheetView,
     DirectorControls,
+    DockPersonaStyleBar,
     MemoryTablesPanel,
     MvuPanel,
     NativePanels,
@@ -82,6 +85,7 @@ export const RoleplayDockPanel = {
     PortraitFrame,
     PresetControls,
     RoleplayHeaderSummary,
+    SessionWorldbookPanel,
     StateFieldsView,
     TelemetryPanel,
   },
@@ -89,6 +93,17 @@ export const RoleplayDockPanel = {
     const owner = useOwner();
     const session = useSession();
     const creature = useCreature();
+    const sessionWorkTarget = computed(() => {
+      const sid = session.value?.id;
+      if (!sid) return null;
+      const cid = creature.value?.name;
+      return cid ? { sessionId: sid, creatureId: cid } : { sessionId: sid };
+    });
+    const sessionWork = useWorkContext({
+      target: sessionWorkTarget,
+      enabled: computed(() => Boolean(session.value?.id)),
+    });
+    const sessionEvents = useSessionEvents();
     const t = useRoleplayText();
     const overlayHostId = allocateOverlayHostId();
     let kt = null;
@@ -108,12 +123,16 @@ export const RoleplayDockPanel = {
     const busy = ref(false);
     const actionError = ref("");
 
-    // Package catalog worldbooks & card defaults (loaded via package:kohaku-roleplay)
+    // Package catalog worldbooks, personas, & card defaults (loaded via package:kohaku-roleplay or session list_personas)
     const catalogWorldbooks = ref([]);
     const catalogCardDefaults = ref({});
     const catalogCardScriptsDefault = ref(true);
+    const catalogPersonas = ref([]);
+    const catalogDefaultPersonaId = ref(null);
+    const catalogCardPersonaDefaults = ref({});
     const catalogLoading = ref(false);
     let catalogSeq = 0;
+    let personasListSeq = 0;
 
     const personaForm = ref({
       name: "",
@@ -124,6 +143,8 @@ export const RoleplayDockPanel = {
     const personaDirty = ref(false);
 
     const tavernForm = ref({
+      personaMode: "__default__",
+      presentationStyle: "interactive",
       playerName: "Player",
       playerDescription: "",
       greetingIndex: 0,
@@ -132,19 +153,7 @@ export const RoleplayDockPanel = {
     });
     const notesDraft = ref("");
     const notesDirty = ref(false);
-    const worldbookInput = ref(null);
     const worldbookError = ref("");
-    const selectedSessionWorldbookId = ref("");
-
-    // Session worldbook snapshot reader state ("attached" | "embedded")
-    const activeWorldbookSlot = ref("");
-    const slotSnapshot = ref(null);
-    const slotLoading = ref(false);
-    const slotError = ref("");
-    const slotEntryQuery = ref("");
-    const slotEntryFilter = ref("all");
-    const selectedSlotEntryIndex = ref(null);
-    let slotSeq = 0;
     let worldbookMutationSeq = 0;
 
     // Session card scripts state
@@ -166,8 +175,15 @@ export const RoleplayDockPanel = {
 
     const resumingScene = ref(false);
     const resumeError = ref("");
+    const branchActionBusy = ref(false);
+    let branchActionSeq = 0;
     const storyChoicesBusy = ref(false);
     let storyChoicesSeq = 0;
+    const presentationStyleBusy = ref(false);
+    let presentationStyleSeq = 0;
+    const sessionPersonaBusy = ref(false);
+    const sessionPersonaCommitSeq = ref(0);
+    let sessionPersonaSeq = 0;
     const displayRegexBusy = ref(false);
     let displayRegexSeq = 0;
     const displayPreviewExpanded = ref(true);
@@ -186,7 +202,17 @@ export const RoleplayDockPanel = {
     });
     const active = computed(() => Boolean(state.value.active));
     const runtimeActive = computed(() => isRoleplayRuntimeActive(state.value));
+    const canContinueTavern = computed(
+      () => mode.value === "tavern" && active.value && Boolean(state.value?.canContinue),
+    );
+    const canSwipeTavern = computed(
+      () => mode.value === "tavern" && active.value && Boolean(state.value?.canSwipe),
+    );
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
+    const sessionPresentationStyle = computed(() =>
+      normalizePresentationStyle(state.value?.presentationStyle),
+    );
+    const effectiveStoryChoices = computed(() => resolveEffectiveStoryChoices(state.value));
     const sessionApplyDisplayRegex = computed(() => {
       if (state.value?.applyDisplayRegex !== undefined) {
         return Boolean(state.value.applyDisplayRegex);
@@ -228,6 +254,35 @@ export const RoleplayDockPanel = {
       return catalogWorldbooks.value.find((wb) => wb.id === bookId) || null;
     });
     const novelView = computed(() => projectNovelView(state.value));
+    const catalogPersonaSlice = computed(() => ({
+      personas: catalogPersonas.value,
+      defaultPersonaId: catalogDefaultPersonaId.value,
+      cardPersonaDefaults: catalogCardPersonaDefaults.value,
+    }));
+    const tavernSetupEffectiveDefaultPersona = computed(() =>
+      resolveDefaultPersonaForLaunch(catalogPersonaSlice.value, selectedCardId.value),
+    );
+    const canSwitchSessionPersona = computed(
+      () =>
+        active.value &&
+        (mode.value === "tavern" ||
+          (mode.value === "novel" && novelView.value.playerMode === "protagonist")),
+    );
+    const sessionPlayerPersonaId = computed(() =>
+      typeof state.value?.playerPersonaId === "string" && state.value.playerPersonaId.length > 0
+        ? state.value.playerPersonaId
+        : null,
+    );
+    const sessionPlayerName = computed(() =>
+      mode.value === "novel"
+        ? novelView.value.playerName || novelView.value.player?.name || "Player"
+        : state.value?.player?.name || "Player",
+    );
+    const sessionPlayerDescription = computed(() =>
+      mode.value === "novel"
+        ? novelView.value.playerPersona || novelView.value.player?.persona || ""
+        : state.value?.player?.description || "",
+    );
     const tavernStateFields = computed(() => normalizeStateFields(state.value.stateFields));
     const tavernScopeKey = computed(() =>
       JSON.stringify([session.value?.id, creature.value?.name, state.value.cardId]),
@@ -279,6 +334,12 @@ export const RoleplayDockPanel = {
     let reconcilingOwnerState = false;
     let guardedRefreshDepth = 0;
     let overflowRefreshQueued = false;
+    let tavernActivityRefreshQueued = false;
+    let prevWorkBaseKey = baseScopeKey.value;
+    let prevWorkSnapshot = sessionWork.value || null;
+    const sessionEventsDigest = computed(() => buildSessionEventsDigest(sessionEvents.value));
+    let prevEventsBaseKey = baseScopeKey.value;
+    let prevEventsDigest = sessionEventsDigest.value;
 
     onUnmounted(() => {
       unmounted = true;
@@ -286,6 +347,7 @@ export const RoleplayDockPanel = {
       stateMutationSeq += 1;
       livePushSeq += 1;
       overflowRefreshQueued = false;
+      tavernActivityRefreshQueued = false;
     });
 
     function commitOwnerState(candidate, allowInactiveReset) {
@@ -428,6 +490,11 @@ export const RoleplayDockPanel = {
         confirmedStateSeq += 1;
         livePushSeq = 0;
         overflowRefreshQueued = false;
+        tavernActivityRefreshQueued = false;
+        prevWorkBaseKey = nextKey;
+        prevWorkSnapshot = sessionWork.value || null;
+        prevEventsBaseKey = nextKey;
+        prevEventsDigest = sessionEventsDigest.value;
         liveOrMutSeq += 1;
         latestLiveOrMutState = null;
         authoritativeState.value = null;
@@ -689,6 +756,81 @@ export const RoleplayDockPanel = {
         guardedRefreshDepth = Math.max(0, guardedRefreshDepth - 1);
       }
     };
+
+    function scheduleTavernActivityRefresh() {
+      if (
+        tavernActivityRefreshQueued ||
+        unmounted ||
+        mode.value !== "tavern" ||
+        !active.value
+      ) {
+        return;
+      }
+      const baseSnap = baseScopeKey.value;
+      const scopeSnap = presetScopeKey.value;
+      const genSnap = presetScopeGen;
+      tavernActivityRefreshQueued = true;
+      queueMicrotask(() => {
+        tavernActivityRefreshQueued = false;
+        if (
+          unmounted ||
+          baseScopeKey.value !== baseSnap ||
+          presetScopeGen !== genSnap ||
+          presetScopeKey.value !== scopeSnap ||
+          mode.value !== "tavern" ||
+          !active.value
+        ) {
+          return;
+        }
+        void refreshSessionState();
+      });
+    }
+
+    // Re-read Tavern owner state when native KT turns settle or session event logs resync
+    // (including edits, regenerations, and branch updates outside RoleplayPlugin RPCs).
+    watch(
+      sessionWork,
+      (nextWork) => {
+        if (unmounted) return;
+        const curBase = baseScopeKey.value;
+        if (curBase !== prevWorkBaseKey) {
+          prevWorkBaseKey = curBase;
+          prevWorkSnapshot = nextWork || null;
+          return;
+        }
+        const prev = prevWorkSnapshot;
+        if (nextWork && typeof nextWork === "object") {
+          prevWorkSnapshot = nextWork;
+        }
+        if (
+          mode.value === "tavern" &&
+          active.value &&
+          shouldRefreshTavernOnWorkChange(prev, nextWork)
+        ) {
+          scheduleTavernActivityRefresh();
+        }
+      },
+      { flush: "sync" },
+    );
+
+    watch(
+      sessionEventsDigest,
+      (nextDigest) => {
+        if (unmounted) return;
+        const curBase = baseScopeKey.value;
+        if (curBase !== prevEventsBaseKey) {
+          prevEventsBaseKey = curBase;
+          prevEventsDigest = nextDigest;
+          return;
+        }
+        if (nextDigest === prevEventsDigest) return;
+        prevEventsDigest = nextDigest;
+        if (mode.value === "tavern" && active.value) {
+          scheduleTavernActivityRefresh();
+        }
+      },
+      { flush: "sync" },
+    );
     const callMemoryScoped = async (action, payload) => {
       if (!runtimeActive.value) {
         return Promise.reject(new Error(t("dormantActionBlocked")));
@@ -757,20 +899,6 @@ export const RoleplayDockPanel = {
       return (Array.isArray(actorIds) ? actorIds : [])
         .map((id) => novelActorNameMap.value.get(id) || id)
         .join(", ");
-    }
-
-    function worldbookIssueLabel(issueOrCode, countArg = 1) {
-      const code =
-        typeof issueOrCode === "string"
-          ? issueOrCode
-          : issueOrCode?.code || "unknown";
-      const count =
-        typeof issueOrCode === "object" && issueOrCode !== null
-          ? Number(issueOrCode.count) || 0
-          : Number(countArg) || 0;
-      const i18nKey = WORLDBOOK_ISSUE_KEYS[code];
-      if (i18nKey) return t(i18nKey, { count });
-      return t("worldbookIssueUnknown", { code, count });
     }
 
     function cardScriptIssueLabel(issueCode) {
@@ -879,106 +1007,15 @@ export const RoleplayDockPanel = {
       };
     });
 
-    const sessionWorldbookDiag = computed(() =>
-      normalizeWorldbookDiagnostics(state.value.worldbookDiagnostics),
-    );
-    const cardLoreDiag = computed(() =>
-      normalizeWorldbookDiagnostics(state.value.cardLoreDiagnostics),
-    );
-    const attachedWorldbookRef = computed(() => {
-      const refObj = state.value.worldbookRef;
-      if (refObj && typeof refObj === "object" && typeof refObj.id === "string" && refObj.id) {
-        return {
-          id: refObj.id,
-          name: typeof refObj.name === "string" ? refObj.name : refObj.id,
-        };
-      }
-      return null;
-    });
-    const hasAttachedWorldbook = computed(
-      () => state.value.worldbookEntries != null || Boolean(sessionWorldbookDiag.value),
-    );
-    const hasEmbeddedWorldbook = computed(() => Boolean(cardLoreDiag.value));
-    const sessionWorldbookSourceLabel = computed(() => {
-      if (attachedWorldbookRef.value) {
-        return t("sessionWorldbookActiveSourceLibrary", {
-          name: attachedWorldbookRef.value.name,
-        });
-      }
-      if (hasAttachedWorldbook.value) {
-        return t("sessionWorldbookActiveSourceLocal");
-      }
-      return t("sessionWorldbookActiveSourceNone");
-    });
-
-    const slotEntries = computed(() =>
-      normalizeWorldbookEntries(slotSnapshot.value?.entries),
-    );
-    const slotDiagnostics = computed(() =>
-      normalizeWorldbookDiagnostics(slotSnapshot.value?.diagnostics),
-    );
-    const slotSupportedCount = computed(
-      () => slotEntries.value.filter((entry) => !entry.issue).length,
-    );
-    const slotIssuesCount = computed(
-      () => slotEntries.value.filter((entry) => Boolean(entry.issue)).length,
-    );
-    const filteredSlotEntries = computed(() => {
-      const filterMode = slotEntryFilter.value;
-      const q = slotEntryQuery.value.trim().toLowerCase();
-      return slotEntries.value.filter((entry) => {
-        if (filterMode === "supported" && entry.issue) return false;
-        if (filterMode === "issues" && !entry.issue) return false;
-        if (!q) return true;
-        const title = (
-          entry.name || t("worldbookEntryUntitled", { index: entry.index + 1 })
-        ).toLowerCase();
-        if (title.includes(q)) return true;
-        if (entry.keys.some((k) => k.toLowerCase().includes(q))) return true;
-        if (entry.secondaryKeys.some((k) => k.toLowerCase().includes(q))) return true;
-        return false;
-      });
-    });
-    const selectedSlotEntry = computed(() => {
-      const list = filteredSlotEntries.value;
-      if (!list.length) return null;
-      return (
-        list.find((entry) => entry.index === selectedSlotEntryIndex.value) ||
-        list[0]
-      );
-    });
-
-    watch(
-      filteredSlotEntries,
-      (list) => {
-        if (!list.length) {
-          selectedSlotEntryIndex.value = null;
-          return;
-        }
-        if (!list.some((entry) => entry.index === selectedSlotEntryIndex.value)) {
-          selectedSlotEntryIndex.value = list[0].index;
-        }
-      },
-      { immediate: true },
-    );
-
-    function resetSlotInspector() {
-      slotSeq += 1;
-      activeWorldbookSlot.value = "";
-      slotSnapshot.value = null;
-      slotLoading.value = false;
-      slotError.value = "";
-      slotEntryQuery.value = "";
-      slotEntryFilter.value = "all";
-      selectedSlotEntryIndex.value = null;
-    }
-
-    // Reset session-scoped worldbook inspector & transient states whenever session/creature/card scope changes
+    // Reset session-scoped transient states whenever session/creature/card scope changes
     watch(tavernScopeKey, () => {
       worldbookMutationSeq += 1;
       scriptMutationSeq += 1;
       headerPinsSeq += 1;
+      branchActionSeq += 1;
       storyChoicesSeq += 1;
+      presentationStyleSeq += 1;
+      sessionPersonaSeq += 1;
       displayRegexSeq += 1;
       worldbookError.value = "";
       scriptBusy.value = false;
@@ -990,12 +1027,33 @@ export const RoleplayDockPanel = {
       headerPinsBusy.value = false;
       headerPinsError.value = "";
       headerPinsSaved.value = false;
+      branchActionBusy.value = false;
       storyChoicesBusy.value = false;
+      presentationStyleBusy.value = false;
+      sessionPersonaBusy.value = false;
       displayRegexBusy.value = false;
       displayPreviewExpanded.value = true;
       panelMoreExpanded.value = false;
-      resetSlotInspector();
     });
+
+    watch(
+      [
+        () => tavernForm.value.personaMode,
+        selectedCardId,
+        catalogPersonas,
+        tavernSetupEffectiveDefaultPersona,
+      ],
+      ([modeVal, , list, effectiveDefault]) => {
+        if (modeVal === "__custom__") return;
+        const chosen =
+          modeVal === "__default__"
+            ? effectiveDefault
+            : list.find((persona) => persona.id === modeVal) || null;
+        tavernForm.value.playerName = chosen ? chosen.name : "Player";
+        tavernForm.value.playerDescription = chosen ? chosen.description : "";
+      },
+      { immediate: true },
+    );
 
     watch(
       () => sessionHeaderSummary.value,
@@ -1015,13 +1073,12 @@ export const RoleplayDockPanel = {
       { immediate: true, deep: true },
     );
 
-    watch(
-      () => state.value.worldbookRef?.id || "",
-      (refId) => {
-        selectedSessionWorldbookId.value = typeof refId === "string" ? refId : "";
-      },
-      { immediate: true },
-    );
+    function applyCatalogPersonaSlice(rawCatalog) {
+      const normalized = normalizePersonaCatalogSlice(rawCatalog);
+      catalogPersonas.value = normalized.personas;
+      catalogDefaultPersonaId.value = normalized.defaultPersonaId;
+      catalogCardPersonaDefaults.value = normalized.cardPersonaDefaults;
+    }
 
     async function loadCatalogWorldbooks() {
       const seq = ++catalogSeq;
@@ -1050,6 +1107,7 @@ export const RoleplayDockPanel = {
               ? catalogState.cardWorldbookDefaults
               : {};
           catalogCardScriptsDefault.value = catalogState.cardScriptsDefault !== false;
+          applyCatalogPersonaSlice(catalogState);
         }
       } catch {
         // Non-fatal: library dropdown simply stays empty until refreshed.
@@ -1057,6 +1115,25 @@ export const RoleplayDockPanel = {
         if (seq === catalogSeq) {
           catalogLoading.value = false;
         }
+      }
+    }
+
+    async function loadCatalogPersonas() {
+      if (owner.status.value !== "ready") return;
+      const seq = ++personasListSeq;
+      try {
+        if (mode.value === "tavern" || mode.value === "novel") {
+          const result = await owner.call("list_personas", {});
+          if (seq === personasListSeq && result && typeof result === "object") {
+            applyCatalogPersonaSlice(result);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to package catalog state read for backward compatibility.
+      }
+      if (seq === personasListSeq) {
+        await loadCatalogWorldbooks();
       }
     }
 
@@ -1132,6 +1209,16 @@ export const RoleplayDockPanel = {
     );
 
     watch(
+      () => [owner.status.value, mode.value, active.value, tavernScopeKey.value],
+      ([status, currentMode, isActive]) => {
+        if (status === "ready" && isActive && (currentMode === "tavern" || currentMode === "novel")) {
+          void loadCatalogPersonas();
+        }
+      },
+      { immediate: true },
+    );
+
+    watch(
       () => [selectedCardId.value, owner.status.value, mode.value],
       ([cardId, status, currentMode]) => {
         if (
@@ -1139,6 +1226,7 @@ export const RoleplayDockPanel = {
           cardId &&
           (currentMode === "persona" || currentMode === "tavern")
         ) {
+          tavernForm.value.personaMode = "__default__";
           tavernForm.value.greetingIndex = 0;
           tavernForm.value.worldbookMode = "__default__";
           tavernForm.value.scriptsMode = "__default__";
@@ -1241,12 +1329,21 @@ export const RoleplayDockPanel = {
       try {
         const payload = {
           cardId: selectedCardId.value,
-          player: {
+          greetingIndex: Number(tavernForm.value.greetingIndex) || 0,
+          presentationStyle: normalizePresentationStyle(tavernForm.value.presentationStyle),
+        };
+        if (tavernForm.value.personaMode === "__custom__") {
+          payload.personaId = null;
+          payload.player = {
             name: tavernForm.value.playerName.trim() || "Player",
             description: tavernForm.value.playerDescription.trim(),
-          },
-          greetingIndex: Number(tavernForm.value.greetingIndex) || 0,
-        };
+          };
+        } else if (
+          tavernForm.value.personaMode &&
+          tavernForm.value.personaMode !== "__default__"
+        ) {
+          payload.personaId = tavernForm.value.personaMode;
+        }
         if (tavernForm.value.worldbookMode === "__none__") {
           payload.worldbookId = null;
         } else if (
@@ -1285,94 +1382,8 @@ export const RoleplayDockPanel = {
       }
     }
 
-    async function applySessionLibraryWorldbook() {
-      if (busy.value) return;
-      const scopeSnap = tavernScopeKey.value;
-      const mutSeq = ++worldbookMutationSeq;
-      const pushSnap = livePushSeq;
-      const bookId = selectedSessionWorldbookId.value
-        ? selectedSessionWorldbookId.value
-        : null;
-      busy.value = true;
-      worldbookError.value = "";
-      actionError.value = "";
-      try {
-        const nextView = await owner.call("bind_library_worldbook", { bookId });
-        if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
-        if (nextView && typeof nextView === "object") {
-          commitMutationStateReply(nextView, false, pushSnap);
-        }
-        if (activeWorldbookSlot.value === "attached") {
-          if (bookId) {
-            await loadWorldbookSlot("attached", true);
-          } else {
-            resetSlotInspector();
-          }
-        }
-        notify(
-          bookId ? t("worldbookBoundToast") : t("worldbookClearedToast"),
-          bookId ? "success" : "info",
-        );
-      } catch (err) {
-        if (mutSeq === worldbookMutationSeq && tavernScopeKey.value === scopeSnap) {
-          worldbookError.value = err?.message || String(err);
-        }
-      } finally {
-        if (mutSeq === worldbookMutationSeq) {
-          busy.value = false;
-        }
-      }
-    }
-
-    function triggerWorldbookUpload() {
-      if (busy.value) return;
-      worldbookError.value = "";
-      worldbookInput.value?.click();
-    }
-
-    async function handleWorldbookFileChange(event) {
-      const file = event.target?.files?.[0];
-      if (event.target) event.target.value = "";
-      if (!file || busy.value) return;
-
-      worldbookError.value = "";
-      actionError.value = "";
-      if (file.size <= 0 || file.size > 12 * 1024 * 1024) {
-        worldbookError.value = t("worldbookInvalidJson");
-        return;
-      }
-      const scopeSnap = tavernScopeKey.value;
-      const mutSeq = ++worldbookMutationSeq;
-      const pushSnap = livePushSeq;
-      busy.value = true;
-      try {
-        const rawText = await file.text();
-        const parsed = JSON.parse(rawText);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error(t("worldbookInvalidJson"));
-        }
-        const nextView = await owner.call("set_worldbook", { book: parsed });
-        if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
-        if (nextView && typeof nextView === "object") {
-          commitMutationStateReply(nextView, false, pushSnap);
-        }
-        if (activeWorldbookSlot.value === "attached") {
-          await loadWorldbookSlot("attached", true);
-        }
-        notify(t("worldbookBoundToast"), "success");
-      } catch (err) {
-        if (mutSeq === worldbookMutationSeq && tavernScopeKey.value === scopeSnap) {
-          worldbookError.value = err?.message || String(err);
-        }
-      } finally {
-        if (mutSeq === worldbookMutationSeq) {
-          busy.value = false;
-        }
-      }
-    }
-
-    async function clearSessionWorldbook() {
-      if (busy.value) return;
+    async function commitWorldbookMutation(action, payload, toastKey, toastVariant) {
+      if (busy.value) return false;
       const scopeSnap = tavernScopeKey.value;
       const mutSeq = ++worldbookMutationSeq;
       const pushSnap = livePushSeq;
@@ -1380,20 +1391,18 @@ export const RoleplayDockPanel = {
       worldbookError.value = "";
       actionError.value = "";
       try {
-        const nextView = await owner.call("bind_library_worldbook", { bookId: null });
-        if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return;
+        const nextView = await owner.call(action, payload);
+        if (mutSeq !== worldbookMutationSeq || tavernScopeKey.value !== scopeSnap) return false;
         if (nextView && typeof nextView === "object") {
           commitMutationStateReply(nextView, false, pushSnap);
         }
-        selectedSessionWorldbookId.value = "";
-        if (activeWorldbookSlot.value === "attached") {
-          resetSlotInspector();
-        }
-        notify(t("worldbookClearedToast"), "info");
+        notify(t(toastKey), toastVariant);
+        return true;
       } catch (err) {
         if (mutSeq === worldbookMutationSeq && tavernScopeKey.value === scopeSnap) {
           worldbookError.value = err?.message || String(err);
         }
+        return false;
       } finally {
         if (mutSeq === worldbookMutationSeq) {
           busy.value = false;
@@ -1401,49 +1410,27 @@ export const RoleplayDockPanel = {
       }
     }
 
-    async function loadWorldbookSlot(slot, forceReload = false) {
-      if (slot !== "attached" && slot !== "embedded") return;
-      if (!forceReload && activeWorldbookSlot.value === slot) {
-        resetSlotInspector();
-        return;
-      }
-      const scopeSnap = tavernScopeKey.value;
-      const seq = ++slotSeq;
-      activeWorldbookSlot.value = slot;
-      slotSnapshot.value = null;
-      slotError.value = "";
-      slotEntryQuery.value = "";
-      slotEntryFilter.value = "all";
-      selectedSlotEntryIndex.value = null;
-      slotLoading.value = true;
-      try {
-        const result = await owner.call("worldbook_slot_detail", { slot });
-        if (seq !== slotSeq || tavernScopeKey.value !== scopeSnap) return;
-        slotSnapshot.value = result
-          ? {
-              slot,
-              name:
-                result.name ||
-                (slot === "embedded"
-                  ? state.value.name || ""
-                  : attachedWorldbookRef.value?.name || ""),
-              diagnostics: normalizeWorldbookDiagnostics(result.diagnostics),
-              entries: normalizeWorldbookEntries(result.entries),
-            }
-          : null;
-      } catch (err) {
-        if (seq === slotSeq && tavernScopeKey.value === scopeSnap) {
-          slotError.value = err?.message || String(err);
-        }
-      } finally {
-        if (seq === slotSeq && tavernScopeKey.value === scopeSnap) {
-          slotLoading.value = false;
-        }
-      }
+    function applySessionLibraryWorldbook(bookId) {
+      const normalizedId = bookId ? bookId : null;
+      return commitWorldbookMutation(
+        "bind_library_worldbook",
+        { bookId: normalizedId },
+        normalizedId ? "worldbookBoundToast" : "worldbookClearedToast",
+        normalizedId ? "success" : "info",
+      );
     }
 
-    function selectSlotEntry(index) {
-      selectedSlotEntryIndex.value = index;
+    function uploadSessionWorldbook(book) {
+      return commitWorldbookMutation("set_worldbook", { book }, "worldbookBoundToast", "success");
+    }
+
+    function clearSessionWorldbook() {
+      return commitWorldbookMutation(
+        "bind_library_worldbook",
+        { bookId: null },
+        "worldbookClearedToast",
+        "info",
+      );
     }
 
     async function setSessionCardScripts(enabled) {
@@ -1590,6 +1577,46 @@ export const RoleplayDockPanel = {
       }
     }
 
+    async function triggerTavernBranchAction(actionName) {
+      if (
+        busy.value ||
+        branchActionBusy.value ||
+        !active.value ||
+        mode.value !== "tavern" ||
+        !runtimeActive.value
+      ) {
+        return;
+      }
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++branchActionSeq;
+      const pushSnap = livePushSeq;
+      branchActionBusy.value = true;
+      actionError.value = "";
+      try {
+        const nextView = await owner.call(actionName, {});
+        if (seq !== branchActionSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (nextView && typeof nextView === "object") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        }
+      } catch (err) {
+        if (seq === branchActionSeq && tavernScopeKey.value === scopeSnap) {
+          actionError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === branchActionSeq) {
+          branchActionBusy.value = false;
+        }
+      }
+    }
+
+    function continueTavern() {
+      void triggerTavernBranchAction("continue_tavern");
+    }
+
+    function swipeTavern() {
+      void triggerTavernBranchAction("swipe_tavern");
+    }
+
     async function toggleStoryChoices() {
       if (busy.value || storyChoicesBusy.value || !active.value) return;
       if (mode.value !== "tavern" && mode.value !== "novel") return;
@@ -1640,6 +1667,72 @@ export const RoleplayDockPanel = {
       } finally {
         if (seq === displayRegexSeq) {
           displayRegexBusy.value = false;
+        }
+      }
+    }
+
+    function presentationStyleLabel(styleKey) {
+      return formatPresentationStyleLabel(t, styleKey);
+    }
+
+    function onTavernSetupPlayerInput() {
+      if (tavernForm.value.personaMode !== "__custom__") {
+        tavernForm.value.personaMode = "__custom__";
+      }
+    }
+
+    async function setPresentationStyle(nextStyle) {
+      const normalized = normalizePresentationStyle(nextStyle);
+      if (busy.value || presentationStyleBusy.value || !active.value) return;
+      if (mode.value !== "tavern" && mode.value !== "novel") return;
+      if (normalized === sessionPresentationStyle.value) return;
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++presentationStyleSeq;
+      const pushSnap = livePushSeq;
+      presentationStyleBusy.value = true;
+      actionError.value = "";
+      try {
+        const nextView = await owner.call("set_presentation_style", {
+          style: normalized,
+        });
+        if (seq !== presentationStyleSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (nextView && typeof nextView === "object") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        }
+      } catch (err) {
+        if (seq === presentationStyleSeq && tavernScopeKey.value === scopeSnap) {
+          actionError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === presentationStyleSeq) {
+          presentationStyleBusy.value = false;
+        }
+      }
+    }
+
+    async function applySessionPersona(args) {
+      if (busy.value || sessionPersonaBusy.value || !active.value) return;
+      if (mode.value !== "tavern" && mode.value !== "novel") return;
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++sessionPersonaSeq;
+      const pushSnap = livePushSeq;
+      sessionPersonaBusy.value = true;
+      actionError.value = "";
+      try {
+        const nextView = await owner.call("set_player_persona", args);
+        if (seq !== sessionPersonaSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (nextView && typeof nextView === "object") {
+          commitMutationStateReply(nextView, false, pushSnap);
+          sessionPersonaCommitSeq.value += 1;
+        }
+        notify(t("sessionPersonaSavedToast"), "success");
+      } catch (err) {
+        if (seq === sessionPersonaSeq && tavernScopeKey.value === scopeSnap) {
+          actionError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === sessionPersonaSeq) {
+          sessionPersonaBusy.value = false;
         }
       }
     }
@@ -1715,26 +1808,7 @@ export const RoleplayDockPanel = {
       tavernForm,
       notesDraft,
       notesDirty,
-      worldbookInput,
       worldbookError,
-      selectedSessionWorldbookId,
-      attachedWorldbookRef,
-      hasAttachedWorldbook,
-      hasEmbeddedWorldbook,
-      sessionWorldbookSourceLabel,
-      activeWorldbookSlot,
-      slotSnapshot,
-      slotLoading,
-      slotError,
-      slotEntries,
-      slotDiagnostics,
-      slotSupportedCount,
-      slotIssuesCount,
-      slotEntryQuery,
-      slotEntryFilter,
-      filteredSlotEntries,
-      selectedSlotEntry,
-      selectedSlotEntryIndex,
       tavernStateFields,
       tavernScopeKey,
       memoryScopeKey,
@@ -1761,9 +1835,6 @@ export const RoleplayDockPanel = {
       retryMemoryFork,
       archiveMemoryRow,
       chooseNativeOption,
-      sessionWorldbookDiag,
-      cardLoreDiag,
-      worldbookIssueLabel,
       sessionCardScripts,
       runnableScriptButtonGroups,
       runnableScriptButtonTotal,
@@ -1788,8 +1859,30 @@ export const RoleplayDockPanel = {
       resumingScene,
       resumeError,
       enableStoryChoices,
+      effectiveStoryChoices,
+      branchActionBusy,
+      canContinueTavern,
+      canSwipeTavern,
+      continueTavern,
+      swipeTavern,
+      sessionPresentationStyle,
+      presentationStyleOptions: PRESENTATION_STYLES,
+      presentationStyleLabel,
+      presentationStyleBusy,
+      setPresentationStyle,
       storyChoicesBusy,
       toggleStoryChoices,
+      catalogPersonas,
+      tavernSetupEffectiveDefaultPersona,
+      onTavernSetupPlayerInput,
+      canSwitchSessionPersona,
+      sessionPlayerPersonaId,
+      sessionPlayerName,
+      sessionPlayerDescription,
+      sessionPersonaBusy,
+      sessionPersonaCommitSeq,
+      applySessionPersona,
+      loadCatalogPersonas,
       sessionApplyDisplayRegex,
       sessionDisplayRegexCount,
       sessionDisplayPreview,
@@ -1811,12 +1904,8 @@ export const RoleplayDockPanel = {
       startTavern,
       saveNotes,
       applySessionLibraryWorldbook,
-      triggerWorldbookUpload,
-      handleWorldbookFileChange,
+      uploadSessionWorldbook,
       clearSessionWorldbook,
-      loadWorldbookSlot,
-      resetSlotInspector,
-      selectSlotEntry,
       resumePendingScene,
       openLibraryTab,
       openWorldbooksTab,
@@ -1970,10 +2059,21 @@ export const RoleplayDockPanel = {
                 :variant="enableStoryChoices ? 'secondary' : 'ghost'"
                 :aria-pressed="String(enableStoryChoices)"
                 :disabled="busy || storyChoicesBusy"
+                :title="
+                  enableStoryChoices && sessionPresentationStyle === 'prose'
+                    ? t('presentationStyleProseChoicesPaused')
+                    : ''
+                "
                 data-testid="kt-rp-dock-story-choices-toggle"
                 @click="toggleStoryChoices"
               >
-                {{ enableStoryChoices ? t('storyChoicesStatusOn') : t('storyChoicesStatusOff') }}
+                {{
+                  enableStoryChoices && sessionPresentationStyle === 'prose'
+                    ? t('storyChoicesPausedStatus')
+                    : enableStoryChoices
+                      ? t('storyChoicesStatusOn')
+                      : t('storyChoicesStatusOff')
+                }}
               </ActionButton>
               <ActionButton
                 v-if="sessionDisplayRegexCount > 0"
@@ -1991,6 +2091,26 @@ export const RoleplayDockPanel = {
                 }}
               </ActionButton>
             </div>
+
+            <DockPersonaStyleBar
+              id-prefix="novel"
+              :scope-key="tavernScopeKey"
+              :active="active"
+              :presentation-style="sessionPresentationStyle"
+              :enable-story-choices="enableStoryChoices"
+              :can-switch-persona="canSwitchSessionPersona"
+              :player-persona-id="sessionPlayerPersonaId"
+              :player-name="sessionPlayerName"
+              :player-description="sessionPlayerDescription"
+              :catalog-personas="catalogPersonas"
+              :busy="busy"
+              :style-busy="presentationStyleBusy"
+              :persona-busy="sessionPersonaBusy"
+              :persona-commit-seq="sessionPersonaCommitSeq"
+              @select-style="setPresentationStyle"
+              @load-personas="loadCatalogPersonas"
+              @apply-persona="applySessionPersona"
+            />
 
             <div
               v-if="novelView.premise || novelView.sheetHint"
@@ -2159,10 +2279,21 @@ export const RoleplayDockPanel = {
                   :variant="enableStoryChoices ? 'secondary' : 'ghost'"
                   :aria-pressed="String(enableStoryChoices)"
                   :disabled="busy || storyChoicesBusy"
+                  :title="
+                    enableStoryChoices && sessionPresentationStyle === 'prose'
+                      ? t('presentationStyleProseChoicesPaused')
+                      : ''
+                  "
                   data-testid="kt-rp-dock-story-choices-toggle"
                   @click="toggleStoryChoices"
                 >
-                  {{ enableStoryChoices ? t('storyChoicesStatusOn') : t('storyChoicesStatusOff') }}
+                  {{
+                    enableStoryChoices && sessionPresentationStyle === 'prose'
+                      ? t('storyChoicesPausedStatus')
+                      : enableStoryChoices
+                        ? t('storyChoicesStatusOn')
+                        : t('storyChoicesStatusOff')
+                  }}
                 </ActionButton>
                 <ActionButton
                   v-if="sessionDisplayRegexCount > 0"
@@ -2179,11 +2310,58 @@ export const RoleplayDockPanel = {
                       : t('displayRegexStatusOff', { count: sessionDisplayRegexCount })
                   }}
                 </ActionButton>
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  :disabled="busy || branchActionBusy || !runtimeActive || !canContinueTavern"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernContinueHint')"
+                  data-testid="kt-rp-tavern-continue-btn"
+                  @click="continueTavern"
+                >
+                  {{ t('tavernContinueBtn') }}
+                </ActionButton>
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="busy || branchActionBusy || !runtimeActive || !canSwipeTavern"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSwipeHint')"
+                  data-testid="kt-rp-tavern-swipe-btn"
+                  @click="swipeTavern"
+                >
+                  {{ t('tavernSwipeBtn') }}
+                </ActionButton>
               </div>
+              <p
+                v-if="canContinueTavern || canSwipeTavern"
+                class="ktrp-muted ktrp-director-hint"
+                data-testid="kt-rp-tavern-branch-hint"
+              >
+                {{ t('tavernSwipeBranchHint') }}
+              </p>
             </div>
           </div>
 
           <RoleplayHeaderSummary />
+
+          <DockPersonaStyleBar
+            id-prefix="tavern"
+            :scope-key="tavernScopeKey"
+            :active="active"
+            :presentation-style="sessionPresentationStyle"
+            :enable-story-choices="enableStoryChoices"
+            :can-switch-persona="canSwitchSessionPersona"
+            :player-persona-id="sessionPlayerPersonaId"
+            :player-name="sessionPlayerName"
+            :player-description="sessionPlayerDescription"
+            :catalog-personas="catalogPersonas"
+            :busy="busy"
+            :style-busy="presentationStyleBusy"
+            :persona-busy="sessionPersonaBusy"
+            :persona-commit-seq="sessionPersonaCommitSeq"
+            @select-style="setPresentationStyle"
+            @load-personas="loadCatalogPersonas"
+            @apply-persona="applySessionPersona"
+          />
 
           <div
             v-if="sessionDisplayPreview && sessionDisplayPreview.changed"
@@ -2653,400 +2831,21 @@ export const RoleplayDockPanel = {
             </p>
           </div>
 
-          <div class="ktrp-card-box" data-testid="kt-rp-tavern-worldbook">
-            <div class="ktrp-row-between">
-              <div class="ktrp-box-head">{{ t('tavernSessionWorldbookTitle') }}</div>
-              <span
-                v-if="state.worldbookEntries != null"
-                class="ktrp-chip ktrp-chip--accent"
-                data-testid="kt-rp-worldbook-count"
-              >
-                {{ t('worldbookEntriesCount', { count: state.worldbookEntries }) }}
-              </span>
-            </div>
-            <p class="ktrp-muted">{{ t('worldbookSessionHint') }}</p>
-
-            <div class="ktrp-chip-row">
-              <span class="ktrp-chip" data-testid="kt-rp-session-worldbook-source">
-                {{ sessionWorldbookSourceLabel }}
-              </span>
-            </div>
-
-            <div v-if="worldbookError" class="ktrp-banner ktrp-banner--error" role="alert" data-testid="kt-rp-worldbook-error">
-              <span>{{ worldbookError }}</span>
-            </div>
-
-            <!-- Library worldbook selector + apply button -->
-            <div class="ktrp-row-between" data-testid="kt-rp-session-worldbook-library-picker">
-              <select
-                v-model="selectedSessionWorldbookId"
-                class="ktrp-select"
-                :disabled="busy || catalogLoading"
-                data-testid="kt-rp-session-worldbook-select"
-              >
-                <option value="">{{ t('sessionWorldbookExplicitNone') }}</option>
-                <option
-                  v-for="wb in catalogWorldbooks"
-                  :key="wb.id"
-                  :value="wb.id"
-                >
-                  {{ wb.name }} ({{ wb.supportedEntries }}/{{ wb.totalEntries }})
-                </option>
-              </select>
-              <ActionButton
-                size="sm"
-                variant="primary"
-                :disabled="busy"
-                data-testid="kt-rp-session-worldbook-apply-btn"
-                @click="applySessionLibraryWorldbook"
-              >
-                {{ t('sessionWorldbookApplyLibraryBtn') }}
-              </ActionButton>
-            </div>
-
-            <!-- Direct local JSON upload & clear controls -->
-            <div class="ktrp-row-end">
-              <ActionButton
-                size="sm"
-                :disabled="busy"
-                data-testid="kt-rp-worldbook-bind-btn"
-                @click="triggerWorldbookUpload"
-              >
-                {{ state.worldbookEntries != null ? t('worldbookReplaceBtn') : t('worldbookBindBtn') }}
-              </ActionButton>
-              <ActionButton
-                v-if="state.worldbookEntries != null"
-                size="sm"
-                variant="danger"
-                :disabled="busy"
-                data-testid="kt-rp-worldbook-clear-btn"
-                @click="clearSessionWorldbook"
-              >
-                {{ t('worldbookClearBtn') }}
-              </ActionButton>
-              <input
-                ref="worldbookInput"
-                type="file"
-                accept=".json,application/json"
-                hidden
-                tabindex="-1"
-                :disabled="busy"
-                data-testid="kt-rp-worldbook-input"
-                @change="handleWorldbookFileChange"
-              />
-            </div>
-
-            <div
-              v-if="sessionWorldbookDiag"
-              class="ktrp-diag-block"
-              data-testid="kt-rp-session-worldbook-diag"
-            >
-              <div class="ktrp-row-between">
-                <span class="ktrp-diag-title">{{ t('worldbookDiagSessionTitle') }}</span>
-                <span class="ktrp-chip" data-testid="kt-rp-session-worldbook-diag-summary">
-                  {{
-                    t('worldbookDiagSummary', {
-                      supported: sessionWorldbookDiag.supportedEntries,
-                      total: sessionWorldbookDiag.totalEntries,
-                      skipped: sessionWorldbookDiag.skippedEntries,
-                    })
-                  }}
-                </span>
-              </div>
-              <p v-if="!sessionWorldbookDiag.issues.length" class="ktrp-muted">
-                {{ t('worldbookDiagAllSupported') }}
-              </p>
-              <div v-else class="ktrp-tag-list" data-testid="kt-rp-session-worldbook-diag-issues">
-                <span
-                  v-for="issue in sessionWorldbookDiag.issues"
-                  :key="issue.code"
-                  class="ktrp-chip"
-                  :data-testid="'kt-rp-session-worldbook-issue-' + issue.code"
-                >
-                  {{ worldbookIssueLabel(issue) }}
-                </span>
-              </div>
-            </div>
-
-            <div v-if="hasAttachedWorldbook" class="ktrp-row-end">
-              <ActionButton
-                size="sm"
-                variant="ghost"
-                :disabled="busy || (slotLoading && activeWorldbookSlot === 'attached')"
-                data-testid="kt-rp-session-worldbook-inspect-attached-btn"
-                @click="loadWorldbookSlot('attached')"
-              >
-                {{
-                  activeWorldbookSlot === 'attached'
-                    ? t('sessionWorldbookHideInspectorBtn')
-                    : t('sessionWorldbookInspectAttachedBtn')
-                }}
-              </ActionButton>
-            </div>
-          </div>
-
-          <div
-            v-if="cardLoreDiag"
-            class="ktrp-card-box"
-            data-testid="kt-rp-card-lore-diag"
-          >
-            <div class="ktrp-row-between">
-              <div class="ktrp-box-head">{{ t('worldbookDiagCardTitle') }}</div>
-              <span class="ktrp-chip" data-testid="kt-rp-card-lore-diag-summary">
-                {{
-                  t('worldbookDiagSummary', {
-                    supported: cardLoreDiag.supportedEntries,
-                    total: cardLoreDiag.totalEntries,
-                    skipped: cardLoreDiag.skippedEntries,
-                  })
-                }}
-              </span>
-            </div>
-            <p v-if="!cardLoreDiag.issues.length" class="ktrp-muted">
-              {{ t('worldbookDiagAllSupported') }}
-            </p>
-            <div v-else class="ktrp-tag-list" data-testid="kt-rp-card-lore-diag-issues">
-              <span
-                v-for="issue in cardLoreDiag.issues"
-                :key="issue.code"
-                class="ktrp-chip"
-                :data-testid="'kt-rp-card-lore-issue-' + issue.code"
-              >
-                {{ worldbookIssueLabel(issue) }}
-              </span>
-            </div>
-            <div v-if="hasEmbeddedWorldbook" class="ktrp-row-end">
-              <ActionButton
-                size="sm"
-                variant="ghost"
-                :disabled="busy || (slotLoading && activeWorldbookSlot === 'embedded')"
-                data-testid="kt-rp-session-worldbook-inspect-embedded-btn"
-                @click="loadWorldbookSlot('embedded')"
-              >
-                {{
-                  activeWorldbookSlot === 'embedded'
-                    ? t('sessionWorldbookHideInspectorBtn')
-                    : t('sessionWorldbookInspectEmbeddedBtn')
-                }}
-              </ActionButton>
-            </div>
-          </div>
-
-          <!-- Session Worldbook Snapshot Reader (Attached or Embedded) -->
-          <div
-            v-if="activeWorldbookSlot"
-            class="ktrp-card-box"
-            data-testid="kt-rp-session-worldbook-reader"
-            :data-slot="activeWorldbookSlot"
-          >
-            <div class="ktrp-row-between">
-              <div class="ktrp-box-head" data-testid="kt-rp-session-worldbook-reader-title">
-                {{
-                  activeWorldbookSlot === 'embedded'
-                    ? t('cardEmbeddedWorldbookTitle')
-                    : t('tavernSessionWorldbookTitle')
-                }}
-                <span v-if="slotSnapshot?.name" class="ktrp-muted">
-                  ({{ slotSnapshot.name }})
-                </span>
-              </div>
-              <ActionButton
-                size="sm"
-                variant="ghost"
-                data-testid="kt-rp-session-worldbook-reader-close-btn"
-                @click="resetSlotInspector"
-              >
-                {{ t('sessionWorldbookHideInspectorBtn') }}
-              </ActionButton>
-            </div>
-
-            <div v-if="slotLoading" class="ktrp-empty" role="status" data-testid="kt-rp-session-worldbook-reader-loading">
-              {{ t('loading') }}
-            </div>
-            <div
-              v-else-if="slotError"
-              class="ktrp-banner ktrp-banner--error"
-              role="alert"
-              data-testid="kt-rp-session-worldbook-reader-error"
-            >
-              <span>{{ slotError }}</span>
-            </div>
-            <template v-else-if="slotSnapshot">
-              <div class="ktrp-row-between">
-                <strong>{{ t('worldbookEntriesDirectoryTitle', { count: slotEntries.length }) }}</strong>
-                <div class="ktrp-inline-actions">
-                  <button
-                    type="button"
-                    class="ktrp-chip"
-                    :class="{ 'ktrp-chip--accent': slotEntryFilter === 'all' }"
-                    data-testid="kt-rp-session-worldbook-filter-all"
-                    @click="slotEntryFilter = 'all'"
-                  >
-                    {{ t('worldbookFilterAll', { count: slotEntries.length }) }}
-                  </button>
-                  <button
-                    type="button"
-                    class="ktrp-chip"
-                    :class="{ 'ktrp-chip--accent': slotEntryFilter === 'supported' }"
-                    data-testid="kt-rp-session-worldbook-filter-supported"
-                    @click="slotEntryFilter = 'supported'"
-                  >
-                    {{ t('worldbookFilterSupported', { count: slotSupportedCount }) }}
-                  </button>
-                  <button
-                    type="button"
-                    class="ktrp-chip"
-                    :class="{ 'ktrp-chip--accent': slotEntryFilter === 'issues' }"
-                    data-testid="kt-rp-session-worldbook-filter-issues"
-                    @click="slotEntryFilter = 'issues'"
-                  >
-                    {{ t('worldbookFilterIssues', { count: slotIssuesCount }) }}
-                  </button>
-                </div>
-              </div>
-
-              <input
-                v-model="slotEntryQuery"
-                type="search"
-                class="ktrp-input"
-                :placeholder="t('worldbookEntrySearchPlaceholder')"
-                data-testid="kt-rp-session-worldbook-entry-search"
-              />
-
-              <div
-                v-if="!slotEntries.length"
-                class="ktrp-empty"
-                data-testid="kt-rp-session-worldbook-entries-empty"
-              >
-                {{ t('worldbookNoEntries') }}
-              </div>
-              <div
-                v-else-if="!filteredSlotEntries.length"
-                class="ktrp-empty"
-                data-testid="kt-rp-session-worldbook-entries-no-match"
-              >
-                {{ t('worldbookNoEntryMatches') }}
-              </div>
-              <template v-else>
-                <div
-                  class="ktrp-card-grid"
-                  role="listbox"
-                  data-testid="kt-rp-session-worldbook-entry-list"
-                >
-                  <button
-                    v-for="entry in filteredSlotEntries"
-                    :key="entry.index"
-                    type="button"
-                    class="ktrp-card-tile"
-                    role="option"
-                    :aria-selected="selectedSlotEntry && entry.index === selectedSlotEntry.index"
-                    :data-testid="'kt-rp-session-worldbook-entry-item-' + entry.index"
-                    @click="selectSlotEntry(entry.index)"
-                  >
-                    <div class="ktrp-card-tile-meta">
-                      <span class="ktrp-card-tile-name">
-                        {{ entry.name || t('worldbookEntryUntitled', { index: entry.index + 1 }) }}
-                      </span>
-                      <span class="ktrp-chip-row">
-                        <span class="ktrp-chip">
-                          {{ entry.enabled ? t('worldbookEntryEnabledBadge') : t('worldbookEntryDisabledBadge') }}
-                        </span>
-                        <span v-if="entry.position" class="ktrp-chip">
-                          {{ t('worldbookEntryPositionLabel', { position: entry.position }) }}
-                        </span>
-                        <span
-                          v-if="entry.issue"
-                          class="ktrp-chip"
-                          :data-testid="'kt-rp-session-worldbook-entry-issue-' + entry.index"
-                        >
-                          {{ worldbookIssueLabel(entry.issue, 1) }}
-                        </span>
-                        <span v-else class="ktrp-chip ktrp-chip--accent">
-                          {{ t('worldbookEntrySupportedBadge') }}
-                        </span>
-                      </span>
-                    </div>
-                  </button>
-                </div>
-
-                <div
-                  v-if="selectedSlotEntry"
-                  class="ktrp-sub-card"
-                  data-testid="kt-rp-session-worldbook-entry-detail"
-                >
-                  <h4 data-testid="kt-rp-session-worldbook-entry-title">
-                    {{
-                      selectedSlotEntry.name ||
-                      t('worldbookEntryUntitled', { index: selectedSlotEntry.index + 1 })
-                    }}
-                  </h4>
-                  <div class="ktrp-chip-row" data-testid="kt-rp-session-worldbook-entry-badges">
-                    <span class="ktrp-chip">
-                      {{
-                        selectedSlotEntry.enabled
-                          ? t('worldbookEntryEnabledBadge')
-                          : t('worldbookEntryDisabledBadge')
-                      }}
-                    </span>
-                    <span v-if="selectedSlotEntry.position" class="ktrp-chip">
-                      {{ t('worldbookEntryPositionLabel', { position: selectedSlotEntry.position }) }}
-                    </span>
-                    <span
-                      v-if="selectedSlotEntry.issue"
-                      class="ktrp-chip"
-                      data-testid="kt-rp-session-worldbook-entry-detail-issue"
-                    >
-                      {{ worldbookIssueLabel(selectedSlotEntry.issue, 1) }}
-                    </span>
-                    <span v-else class="ktrp-chip ktrp-chip--accent">
-                      {{ t('worldbookEntrySupportedBadge') }}
-                    </span>
-                  </div>
-
-                  <div class="ktrp-field-block" data-testid="kt-rp-session-worldbook-entry-keys">
-                    <span class="ktrp-label">{{ t('worldbookEntryPrimaryKeys') }}</span>
-                    <div v-if="selectedSlotEntry.keys.length" class="ktrp-tag-list">
-                      <span
-                        v-for="(k, idx) in selectedSlotEntry.keys"
-                        :key="idx"
-                        class="ktrp-tag"
-                      >{{ k }}</span>
-                    </div>
-                    <p v-else class="ktrp-muted">{{ t('worldbookEntryNoKeys') }}</p>
-                  </div>
-
-                  <div
-                    v-if="selectedSlotEntry.secondaryKeys.length"
-                    class="ktrp-field-block"
-                    data-testid="kt-rp-session-worldbook-entry-secondary-keys"
-                  >
-                    <span class="ktrp-label">{{ t('worldbookEntrySecondaryKeys') }}</span>
-                    <div class="ktrp-tag-list">
-                      <span
-                        v-for="(k, idx) in selectedSlotEntry.secondaryKeys"
-                        :key="idx"
-                        class="ktrp-tag"
-                      >{{ k }}</span>
-                    </div>
-                  </div>
-
-                  <div class="ktrp-field-block">
-                    <span class="ktrp-label">{{ t('worldbookEntryContentTitle') }}</span>
-                    <pre
-                      v-if="selectedSlotEntry.content"
-                      class="ktrp-pre"
-                      data-testid="kt-rp-session-worldbook-entry-content"
-                    >{{ selectedSlotEntry.content }}</pre>
-                    <p
-                      v-else
-                      class="ktrp-muted"
-                      data-testid="kt-rp-session-worldbook-entry-content"
-                    >{{ t('worldbookEntryEmptyContent') }}</p>
-                  </div>
-                </div>
-              </template>
-            </template>
-          </div>
+          <SessionWorldbookPanel
+            :scope-key="tavernScopeKey"
+            :card-name="state.name || ''"
+            :worldbook-entries-count="state.worldbookEntries ?? null"
+            :worldbook-ref="state.worldbookRef || null"
+            :worldbook-diagnostics="state.worldbookDiagnostics || null"
+            :card-lore-diagnostics="state.cardLoreDiagnostics || null"
+            :catalog-worldbooks="catalogWorldbooks"
+            :catalog-loading="catalogLoading"
+            :busy="busy"
+            :worldbook-error="worldbookError"
+            :apply-library-book="applySessionLibraryWorldbook"
+            :upload-book-json="uploadSessionWorldbook"
+            :clear-book="clearSessionWorldbook"
+          />
 
           <div v-if="state.lore" class="ktrp-card-box" data-testid="kt-rp-tavern-lore">
             <div class="ktrp-box-head">{{ t('tavernWorldbookTitle') }}</div>
@@ -3179,6 +2978,32 @@ export const RoleplayDockPanel = {
             </div>
 
             <div class="ktrp-field-block">
+              <label class="ktrp-label" for="ktrp-setup-persona-select">{{ t('userPersonaSelectLabel') }}</label>
+              <select
+                id="ktrp-setup-persona-select"
+                v-model="tavernForm.personaMode"
+                class="ktrp-select"
+                data-testid="kt-rp-setup-persona-select"
+              >
+                <option value="__default__">
+                  {{
+                    tavernSetupEffectiveDefaultPersona
+                      ? t('sessionPersonaFollowDefault', { name: tavernSetupEffectiveDefaultPersona.name })
+                      : t('sessionPersonaFollowDefaultNone')
+                  }}
+                </option>
+                <option value="__custom__">{{ t('sessionPersonaCustomOption') }}</option>
+                <option
+                  v-for="persona in catalogPersonas"
+                  :key="'setup-persona-' + persona.id"
+                  :value="persona.id"
+                >
+                  {{ persona.isDefault ? t('personaDefaultOptionLabel', { name: persona.name }) : persona.name }}
+                </option>
+              </select>
+            </div>
+
+            <div class="ktrp-field-block">
               <label class="ktrp-label" for="ktrp-player-name">{{ t('playerName') }}</label>
               <input
                 id="ktrp-player-name"
@@ -3186,6 +3011,7 @@ export const RoleplayDockPanel = {
                 type="text"
                 class="ktrp-input"
                 data-testid="kt-rp-player-name"
+                @input="onTavernSetupPlayerInput"
               />
             </div>
 
@@ -3197,7 +3023,31 @@ export const RoleplayDockPanel = {
                 rows="3"
                 class="ktrp-textarea"
                 data-testid="kt-rp-player-desc"
+                @input="onTavernSetupPlayerInput"
               />
+            </div>
+
+            <div class="ktrp-field-block">
+              <span class="ktrp-label">{{ t('presentationStyleLabel') }}</span>
+              <div
+                class="ktrp-style-switch"
+                role="group"
+                :aria-label="t('presentationStyleLabel')"
+                data-testid="kt-rp-setup-presentation-style"
+              >
+                <button
+                  v-for="styleKey in presentationStyleOptions"
+                  :key="styleKey"
+                  type="button"
+                  class="ktrp-style-btn"
+                  :class="{ 'is-active': tavernForm.presentationStyle === styleKey }"
+                  :aria-pressed="String(tavernForm.presentationStyle === styleKey)"
+                  :data-testid="'kt-rp-setup-style-' + styleKey"
+                  @click="tavernForm.presentationStyle = styleKey"
+                >
+                  {{ presentationStyleLabel(styleKey) }}
+                </button>
+              </div>
             </div>
 
             <div v-if="greetings.length" class="ktrp-field-block">

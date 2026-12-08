@@ -46,9 +46,11 @@ from .novel import (
     split_choices,
 )
 from .paths import library_dir
+from .persona_library import PersonaId, PersonaNotFound, resolve_player_persona
 from .preset_library import PresetNotFound, default_preset_for_card, preset_for_session
+from .rp_engine import PresentationStyle, effective_story_choices
 from .runtime import RoleplayPlugin
-from .tavern_opening import resolve_tavern_worldbook
+from .tavern_opening import resolve_tavern_player, resolve_tavern_worldbook
 from .tavern_state import Arguments, Play
 from .worldbook_library import WorldbookNotFound, worldbook_for_play
 
@@ -73,6 +75,8 @@ class NovelStart(Arguments):
     worldbookIds: list[str] = Field(default_factory=list, max_length=8)
     includeCardLore: bool = False
     enableStoryChoices: bool = True
+    presentationStyle: PresentationStyle = 'interactive'
+    personaId: PersonaId | None = None
     playerMode: PlayerMode = "protagonist"
     playerName: str = Field(default="Player", max_length=80)
     playerPersona: str = Field(default="", max_length=4000)
@@ -108,6 +112,10 @@ async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
         book = resolve_tavern_worldbook(library_dir(), body)
     except WorldbookNotFound as exc:
         raise HTTPException(404, "The selected worldbook is no longer in the library") from exc
+    try:
+        player = await to_thread(resolve_tavern_player, library_dir(), body)
+    except PersonaNotFound as exc:
+        raise HTTPException(404, 'The selected persona is no longer in the library') from exc
     preset_id = body.presetId if 'presetId' in body.model_fields_set else await to_thread(default_preset_for_card, library_dir(), body.cardId)
     preset = await _snapshot_preset(preset_id)
     try:
@@ -123,7 +131,7 @@ async def start_tavern(body: Play, host: StudioDep) -> dict[str, str]:
             raise OwnerArgumentError("The selected creature did not load the tavern plugin")
         plugin.check_isolation(entry.agent, (card.gameplay_pack.name,) if card.gameplay_pack else ())
         await plugin.ui_call("start_tavern", {**body.model_dump(exclude_unset=True), 'presetId': preset_id}, None,
-                             prepared_worldbook=book, prepared_preset=preset)
+                             prepared_worldbook=book, prepared_preset=preset, prepared_player=player)
         return {"sessionId": sid, "creatureId": entry.creature_id}
     except Exception:
         await host.sessions.end(sid)
@@ -161,7 +169,16 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
     directory = library_dir()
     cards = [(key, _library_card(key)) for key in body.cardIds]
     preset = await _snapshot_preset(body.presetId)
-    player_name = body.playerName.strip() or "主角"
+    try:
+        player_name, player_persona, persona_id = await to_thread(
+            resolve_player_persona, directory, persona_id=body.personaId,
+            persona_id_set='personaId' in body.model_fields_set or body.playerMode == 'director',
+            explicit_name=body.playerName if 'playerName' in body.model_fields_set else None,
+            explicit_description=body.playerPersona if 'playerPersona' in body.model_fields_set else None,
+            card_id=None, fallback_name=body.playerName.strip() or '主角',
+        )
+    except PersonaNotFound as exc:
+        raise HTTPException(404, 'The selected persona is no longer in the library') from exc
     root_name = "旁白视角" if body.playerMode == "director" else clean_node_name(player_name, "主角")
     if root_name in RESERVED_ACTORS:
         root_name += " (主角)"
@@ -192,7 +209,8 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
     if style_card is not None and style_id != narrator_id:
         display_rules.extend(style_card.display_regex_rules)
     settings = NovelSettings(title=(body.name or "").strip() or "Roleplay Novel", playerMode=body.playerMode,
-                            playerName=player_name, playerPersona=body.playerPersona,
+                            playerName=player_name, playerPersona=player_persona, personaId=persona_id,
+                            presentationStyle=body.presentationStyle,
                             premise=body.premise, sheetHint=body.sheetHint, narrator=narrator, style=style,
                             includeCardLore=body.includeCardLore, enableStoryChoices=body.enableStoryChoices,
                             display_regex_rules=display_rules)
@@ -227,7 +245,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
             sheets[PLAYER] = CharacterSheet()
         prologue, choices = split_choices(body.prologueText)
         chapters = [Chapter(number=0, title=body.prologueTitle or "Prologue", prose=prologue,
-                            choices=choices if settings.enableStoryChoices else None)] if body.prologueText else []
+                            choices=choices if effective_story_choices(settings.enableStoryChoices, settings.presentationStyle) else None)] if body.prologueText else []
         story = Story(cast=[m.actor for m in members], sheets=sheets, playerMode=body.playerMode,
                       latest_prose=prologue, chapters=chapters)
         for member in members:

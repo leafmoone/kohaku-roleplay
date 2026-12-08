@@ -37,6 +37,8 @@ def _open(directory: Path) -> Iterator[sqlite3.Connection]:
         database.execute("CREATE TABLE IF NOT EXISTS card_opening_modules (card_id TEXT NOT NULL REFERENCES card_opening_pages(card_id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL, PRIMARY KEY (card_id, url))")
         database.execute("CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, original BLOB NOT NULL, document TEXT NOT NULL, block_count INTEGER NOT NULL, flagged_count INTEGER NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS card_presets (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, preset_id TEXT NOT NULL)")
+        database.execute("CREATE TABLE IF NOT EXISTS user_personas (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
+        database.execute("CREATE TABLE IF NOT EXISTS card_persona_defaults (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, persona_id TEXT NOT NULL REFERENCES user_personas(id) ON DELETE CASCADE)")
         yield database
 
 

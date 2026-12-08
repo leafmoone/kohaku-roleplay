@@ -18,8 +18,9 @@ from .mvu import MvuInit, inspect_initializers, is_initializer
 from .mvu_legacy import split_opening
 from .mvu_settlement import settle_mvu_candidate
 from .opening_page_library import cached_opening_panel
+from .persona_library import resolve_player_persona
 from .portraits import rules_for
-from .projections import expand
+from .projections import Player, expand
 from .script_session import SessionScripts, approved
 from .tavern_state import Play, TavernSession
 from .worldbook_library import (
@@ -38,6 +39,16 @@ def resolve_tavern_worldbook(directory: Path, choice: Play) -> WorldbookSnapshot
     return worldbook_for_play(directory, choice.worldbookId) if choice.worldbookId is not None else (None, None)
 
 
+def resolve_tavern_player(directory: Path, choice: Play) -> tuple[Player, str | None]:
+    name, description, persona_id = resolve_player_persona(
+        directory, persona_id=choice.personaId, persona_id_set='personaId' in choice.model_fields_set,
+        explicit_name=choice.player.name if choice.player else None,
+        explicit_description=choice.player.description if choice.player else None,
+        card_id=choice.cardId, fallback_name='Player',
+    )
+    return Player(name=name, description=description), persona_id
+
+
 def card_scripts_unavailable(scripts: list[CardScript], mvu: MvuInit | None) -> OwnerArgumentError:
     detail = ', '.join(f'{script.id}: {script.issue}' for script in scripts if script.enabled and script.issue)
     if mvu is None:
@@ -51,7 +62,7 @@ def card_scripts_unavailable(scripts: list[CardScript], mvu: MvuInit | None) -> 
 
 async def prepare_tavern_opening(
     directory: Path, choice: Play, card: ParsedCard, *, prepared_worldbook: WorldbookSnapshot | None,
-    has_script_clock: Callable[[], bool], ensure_current: Callable[[], None],
+    player_snapshot: tuple[Player, str | None], has_script_clock: Callable[[], bool], ensure_current: Callable[[], None],
 ) -> tuple[TavernSession, bool]:
     greetings = [card.fields.first_mes, *card.fields.alternate_greetings]
     if choice.greetingIndex >= len(greetings):
@@ -123,9 +134,11 @@ async def prepare_tavern_opening(
         if not legacy_state or not legacy_state.mvu_read_enabled or not mvu or counter.current(mvu.values) is None:
             raise OwnerArgumentError('Choose an existing initialized integer in the linked opening for this counter')
         legacy_state = legacy_state.model_copy(update={'counter': counter})
+    player, persona_id = player_snapshot
     return TavernSession(
-        cardId=choice.cardId, card=card.fields, player=choice.player, enableStoryChoices=choice.enableStoryChoices,
-        greeting=expand(opening, card.fields.name, choice.player.name, ''),
+        cardId=choice.cardId, card=card.fields, player=player, personaId=persona_id,
+        enableStoryChoices=choice.enableStoryChoices, presentationStyle=choice.presentationStyle,
+        greeting=expand(opening, card.fields.name, player.name, ''),
         lore=lore, worldbook=book, worldbookRef=book_ref, notes='', greetingIndex=choice.greetingIndex,
         hasPortrait=card.portrait is not None, portrait_rules=rules_for(card.portraits), state_fields=card.state_fields,
         media=card.media, media_issues=card.media_issues, scene_media_rules=card.scene_media_rules,

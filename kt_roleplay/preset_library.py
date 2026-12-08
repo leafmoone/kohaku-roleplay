@@ -30,7 +30,8 @@ def _summary(key: str, doc: PresetDocument, built_in: bool) -> dict:
     return PresetSummary(id=key, name=doc.name, description=doc.description, builtIn=built_in,
                          format=doc.diagnostics.format, totalBlocks=len(doc.blocks), headBlocks=head,
                          tailBlocks=len(doc.blocks)-head-depth, depthBlocks=depth,
-                         hasSampling=bool(doc.sampling.model_dump(exclude_none=True)), **regex_counts(doc.regexRules),
+                         hasSampling=bool(doc.sampling.model_dump(exclude_none=True, exclude_defaults=True)),
+                         stopStringCount=len(doc.sampling.stopStrings), **regex_counts(doc.regexRules),
                          hasPrefill=bool(doc.prefill), flaggedBlocks=sum(bool(b.issues) for b in doc.blocks)).model_dump()
 
 
@@ -53,7 +54,8 @@ def list_presets(directory: Path) -> tuple[list[dict], dict[str, str]]:
 
 
 def preview_preset(original: bytes, name: str, clean_only: bool = False) -> dict:
-    return parse_preset_bytes(original, name, clean_only=clean_only).model_dump(exclude={'schemaVersion'})
+    doc = parse_preset_bytes(original, name, clean_only=clean_only)
+    return {**doc.model_dump(exclude={'schemaVersion'}), 'stopStringCount': len(doc.sampling.stopStrings)}
 
 
 def import_preset(directory: Path, original: bytes, name: str, clean_only: bool = False) -> dict:
@@ -79,7 +81,8 @@ def _document(directory: Path, key: str) -> tuple[PresetDocument, bool]:
 
 def preset_detail(directory: Path, key: str) -> dict:
     doc, built_in = _document(directory, key)
-    return {'id': key, 'builtIn': built_in, **doc.model_dump(exclude={'schemaVersion'})}
+    return {'id': key, 'builtIn': built_in, **doc.model_dump(exclude={'schemaVersion'}),
+            'stopStringCount': len(doc.sampling.stopStrings)}
 
 
 def export_preset(directory: Path, key: str) -> dict:

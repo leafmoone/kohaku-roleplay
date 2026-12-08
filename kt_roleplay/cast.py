@@ -40,7 +40,12 @@ from .novel import (
 )
 from .portraits import PortraitRule, chosen_key, rules_for
 from .presets import PromptRegexRule, SessionPreset, preset_state
-from .rp_engine import render_prose_novel_head, render_scene_values
+from .rp_engine import (
+    PresentationStyle,
+    effective_story_choices,
+    render_prose_novel_head,
+    render_scene_values,
+)
 from .scene_tools import CheckScene, CommitScene, DispatchScene, ReportScene
 from .worldbook import LoreBook
 
@@ -70,6 +75,8 @@ class NovelSettings(BaseModel):
     playerMode: PlayerMode = "protagonist"
     playerName: str = "Player"
     playerPersona: str = ""
+    personaId: str | None = None
+    presentationStyle: PresentationStyle = 'interactive'
     premise: str = ""
     sheetHint: str = ""
     narrator: Narrator | None = None
@@ -260,17 +267,20 @@ class NovelBinding:
         player_instruction = ("Treat reader input as the protagonist's intent; do not decide the protagonist's choices for them. "
                               if settings.playerMode == "protagonist" else
                               "Treat reader input as direction for the story, not as actions or dialogue from a player character. ")
-        choices_instruction = "Leave outcome.choices null and do not emit kt_roleplay.choices fences. "
-        if settings.enableStoryChoices:
-            direction = ("concrete protagonist actions or dialogue without deciding the protagonist's choice in prose"
-                         if settings.playerMode == "protagonist" else "distinct director instructions about focus, conflict or pacing")
-            choices_instruction = (f"When the reader can direct what happens next, use outcome.choices in rp_commit_scene: {CHOICE_SHAPE}. "
-                                   f"Offer 3–4 genuinely distinct directions in the novel's language; text must contain {direction}. "
-                                   "Use a short tag, concise label, and one-line summary. Keep outcome.prose pure narrative without fences. ")
-        direction = (player_instruction + choices_instruction + "For state changes use sheet_updates; record witnessed facts, uncertain beliefs and impressions separately with memory_updates. "
+        direction = (player_instruction + "For state changes use sheet_updates; record witnessed facts, uncertain beliefs and impressions separately with memory_updates. "
                 "Use card_updates for changes to declared card fields. Do not share private memories, sheets or matched worldbook entries wholesale with NPCs. "
                 "When mounted, narrator guides the narrative camera and pacing; proseStyle overlays diction and literary texture without changing story facts or character intent. Neither is a character in the scene.")
         return render_prose_novel_head(settings, cast, direction)
+
+    def choices_guidance(self, settings: NovelSettings) -> str:
+        if not effective_story_choices(settings.enableStoryChoices, settings.presentationStyle):
+            return 'Leave outcome.choices null and do not emit kt_roleplay.choices fences.'
+        direction = ('concrete protagonist actions or dialogue without deciding the protagonist’s choice in prose'
+                     if settings.playerMode == 'protagonist' else 'distinct director instructions about focus, conflict or pacing')
+        return (f'When the reader can direct what happens next, use outcome.choices in rp_commit_scene: {CHOICE_SHAPE}. '
+                f'Offer 3–4 genuinely distinct directions in the novel’s language; text must contain {direction}. '
+                'Use a short tag, concise label and one-line summary. Keep outcome.prose pure narrative without fences, '
+                'and do not repeat these options in widgets.')
 
     def prompt_tail(self, binding) -> str:
         if self.actor:
@@ -302,7 +312,10 @@ class NovelBinding:
         if joined := {member.actor: cast_material(member) for member in members if member.actor not in initial}:
             live["joinedCast"] = joined
         if settings.playerMode != "director":
+            live['player'] = {'name': settings.playerName, 'description': settings.playerPersona}
             live["playerSheet"] = story.sheets.get(PLAYER, CharacterSheet()).model_dump()
+        elif settings.personaId is not None or settings.playerPersona:
+            live['directorPersona'] = {'name': settings.playerName, 'description': settings.playerPersona}
         instruction = ("All invited actors have reported in pending.reports. Adjudicate now with rp_commit_scene; "
                        "do not call rp_dispatch_scene again.\n" if phase and phase["ready"] else "")
         return instruction + '## Current Scene\n' + render_scene_values(live)
@@ -334,10 +347,16 @@ class NovelBinding:
                          "stateFields": public_fields(member.state_fields, values), "sheet": filter_sheet(sheet, "public").model_dump(),
                          "privateSheet": filter_sheet(sheet, "private").model_dump(), "memory": actor_memory(story, member.actor).model_dump()})
         scene = story.pending
+        effective_choices = effective_story_choices(settings.enableStoryChoices, settings.presentationStyle)
+        chapters = [chapter_view(chapter) for chapter in story_chapters(story)]
+        if not effective_choices:
+            chapters = [{**chapter, 'choices': None} for chapter in chapters]
         context = binding.host_agent.executor._build_tool_context()
         return {"mode": "novel", "active": True, "title": settings.title, "playerMode": settings.playerMode,
                 "rootCreatureId": context.creature_id, "rootName": binding.agent_name,
-                "enableStoryChoices": settings.enableStoryChoices,
+                "enableStoryChoices": settings.enableStoryChoices, 'effectiveStoryChoices': effective_choices,
+                'presentationStyle': settings.presentationStyle, 'playerPersonaId': settings.personaId,
+                'playerName': settings.playerName, 'playerPersona': settings.playerPersona,
                 "player": self.player(binding, story), "premise": settings.premise, "sheetHint": settings.sheetHint,
                 "narrator": {"cardId": n.cardId, "name": n.name, "isDefault": n.isDefault,
                              "portraitUrl": DEFAULT_NARRATOR_PORTRAIT_URL if n.isDefault else None} if (n := settings.narrator) else None,
@@ -346,7 +365,7 @@ class NovelBinding:
                 "sceneNumber": story.completed, "pendingScene": {"number": scene.number, "waiting": sorted(scene.cues.keys() - scene.reports.keys()),
                     "reported": sorted(scene.reports)} if scene else None,
                 "isProcessing": bool(binding.host_agent and binding.host_agent.is_processing), "cast": cast,
-                "chapters": [chapter_view(chapter) for chapter in story_chapters(story)], "latestProse": split_choices(story.latest_prose)[0]}
+                "chapters": chapters, "latestProse": split_choices(story.latest_prose)[0]}
 
     def tools(self, host) -> list[BaseTool]:
         if self.actor:

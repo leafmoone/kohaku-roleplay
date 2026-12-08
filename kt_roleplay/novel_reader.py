@@ -21,9 +21,10 @@ from .novel_revision import (
     variant_id,
 )
 from .paths import library_dir
+from .tavern_state import PresentationSelection
 from .worldbook_library import snapshot_detail
 
-READER_ACTIONS = REVISION_ACTIONS | {"submit_novel_input", "save_cast_to_library", "upload_novel_media", "novel_worldbook_detail", "set_story_choices"}
+READER_ACTIONS = REVISION_ACTIONS | {"submit_novel_input", "save_cast_to_library", "upload_novel_media", "novel_worldbook_detail", "set_story_choices", "set_presentation_style"}
 
 
 class NovelInput(StoryModel):
@@ -80,10 +81,11 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
             raise SceneError("The selected worldbook is not bound to this novel")
         return snapshot_detail(books[index].name, books[index].book)
     root = binding.host_agent
-    if action == "set_story_choices":
-        toggle = StoryChoicesToggle.model_validate(args)
-        settings = host.novel.settings(binding).model_copy(update={"enableStoryChoices": toggle.enabled})
-        binding.set_state("novelSettings", settings.model_dump())
+    if action in ('set_story_choices', 'set_presentation_style'):
+        update = ({'enableStoryChoices': StoryChoicesToggle.model_validate(args).enabled}
+                  if action == 'set_story_choices' else {'presentationStyle': PresentationSelection.model_validate(args).style})
+        settings = host.novel.settings(binding).model_copy(update=update)
+        binding.set_state('novelSettings', settings.model_dump())
     elif action == "submit_novel_input":
         text = NovelInput.model_validate(args).text.strip()
         if not text:

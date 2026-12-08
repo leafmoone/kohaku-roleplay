@@ -63,12 +63,14 @@ class PresetSampling(Model):
     presencePenalty: float | None = Field(default=None, ge=-2, le=2)
     repetitionPenalty: float | None = Field(default=None, ge=0, le=10)
     maxTokens: int | None = Field(default=None, ge=1, le=2097152)
+    stopStrings: list[str] = Field(default_factory=list, max_length=16)
 
 
 class PresetRuntimeOptions(Model):
     applySampling: bool = False
     applyPromptRegex: bool = False
     applyDisplayRegex: bool = True
+    squashMessages: bool = False
     allowPrefill: bool = False
     allowSystemRole: bool = False
 
@@ -78,6 +80,7 @@ class UpdatePresetRuntimeOptions(Model):
     applySampling: bool = False
     applyPromptRegex: bool = False
     applyDisplayRegex: bool | None = None
+    squashMessages: bool | None = None
     allowPrefill: bool = False
     allowSystemRole: bool = False
 
@@ -229,7 +232,8 @@ class SessionPreset(PresetContent):
         return value
 
     def view(self):
-        return {**self.model_dump(), **active_counts(self.blocks), **regex_counts(self.regexRules)}
+        return {**self.model_dump(), **active_counts(self.blocks), **regex_counts(self.regexRules),
+                'stopStringCount': len(self.sampling.stopStrings)}
 
 
 class PresetSummary(Model):
@@ -243,6 +247,7 @@ class PresetSummary(Model):
     tailBlocks: int
     depthBlocks: int = 0
     hasSampling: bool = False
+    stopStringCount: int = 0
     regexRuleCount: int = 0
     promptRegexCount: int = 0
     displayRegexCount: int = 0
@@ -387,7 +392,7 @@ SAMPLING_KEYS = {'temperature': 'temperature', 'top_p': 'topP', 'top_k': 'topK',
                  'frequency_penalty': 'frequencyPenalty', 'repetition_penalty': 'repetitionPenalty', 'max_tokens': 'maxTokens'}
 
 
-def _sampling(source: dict) -> tuple[PresetSampling, bool]:
+def _sampling(source: dict, extensions: dict) -> tuple[PresetSampling, bool]:
     result = {}
     consumed = set()
     for raw, field in {'openai_max_tokens': 'maxTokens', **SAMPLING_KEYS}.items():
@@ -398,8 +403,21 @@ def _sampling(source: dict) -> tuple[PresetSampling, bool]:
         except ValidationError:
             continue
         consumed.add(raw)
-        result.update(item.model_dump(exclude_none=True))
-    return PresetSampling.model_validate(result), bool((_SAMPLING - {'assistant_prefill'}).intersection(source) - consumed)
+        result.update(item.model_dump(exclude_unset=True))
+    raw_stops = source.get('stop_strings')
+    spreset = extensions.get('SPreset')
+    squash = spreset.get('ChatSquash') if isinstance(spreset, dict) else None
+    if ('stop_strings' not in source and isinstance(squash, dict)
+            and squash.get('enable_stop_string') is True and isinstance(squash.get('stop_string'), str)):
+        try:
+            raw_stops = json.loads(squash['stop_string'])
+        except json.JSONDecodeError:
+            raw_stops = None
+    invalid_stops = 'stop_strings' in source
+    if isinstance(raw_stops, list) and len(raw_stops) <= 16 and all(isinstance(s, str) for s in raw_stops):
+        result['stopStrings'] = raw_stops
+        invalid_stops = False
+    return PresetSampling.model_validate(result), invalid_stops or bool((_SAMPLING - {'assistant_prefill'}).intersection(source) - consumed)
 
 
 def parse_st_regex_rules(raw: object) -> tuple[list[PromptRegexRule], int]:
@@ -481,9 +499,9 @@ def _from_st(source: dict, name: str) -> PresetDocument:
     extensions = source.get('extensions', {})
     if not isinstance(extensions, dict):
         raise CardError('Preset extensions must be an object')
-    sampling, ignored = _sampling(source)
+    sampling, ignored = _sampling(source, extensions)
     rules, skipped_rules = parse_st_regex_rules(extensions.get('regex_scripts', []))
-    diag = PresetDiagnostics(parsedSamplingFields=list(sampling.model_dump(exclude_none=True)), importedRegexRules=len(rules),
+    diag = PresetDiagnostics(parsedSamplingFields=list(sampling.model_dump(exclude_none=True, exclude_defaults=True)), importedRegexRules=len(rules),
                              skippedRegexRules=skipped_rules, format='sillytavern', totalEntries=len(sequence), skippedMarkers=markers,
                              skippedEmpty=empty, ignoredExtensions=sorted(set(extensions) - {'regex_scripts'}),
                              ignoredSamplingParams=ignored)
@@ -519,7 +537,7 @@ def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) 
             raise CardError('Unsupported native preset schema version')
         doc = _native(source, name)
         diag = PresetDiagnostics(totalEntries=len(doc.blocks), importedRegexRules=len(doc.regexRules),
-                                 parsedSamplingFields=list(doc.sampling.model_dump(exclude_none=True)))
+                                 parsedSamplingFields=list(doc.sampling.model_dump(exclude_none=True, exclude_defaults=True)))
     else:
         doc = _from_st(source, name)
         diag = doc.diagnostics
@@ -577,6 +595,8 @@ def export_preset_st_json(doc: PresetDocument) -> bytes:
                'prompt_order': [{'character_id': 100001, 'order': order}]}
     values = doc.sampling.model_dump(exclude_none=True)
     payload.update({key: values[field] for key, field in SAMPLING_KEYS.items() if field in values})
+    if doc.sampling.stopStrings:
+        payload['stop_strings'] = doc.sampling.stopStrings
     if doc.prefill:
         payload['assistant_prefill'] = doc.prefill
     if doc.regexRules:

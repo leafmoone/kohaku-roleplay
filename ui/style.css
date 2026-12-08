@@ -3594,3 +3594,91 @@ html.dark .ktrp-role-badge.is-assistant {
 .ktrp-display-preview-para {
   margin: 0;
 }
+
+.ktrp-personas-section {
+  gap: 0.45rem;
+}
+
+.ktrp-persona-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.ktrp-persona-row,
+.ktrp-persona-editor,
+.ktrp-session-controls-card,
+.ktrp-session-persona-box {
+  gap: 0.38rem;
+}
+
+.ktrp-style-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.22rem;
+  padding: 0.2rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-bg) 72%, transparent);
+}
+
+.ktrp-style-btn {
+  padding: 0.24rem 0.52rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: var(--kt-fs-xs, 0.78rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ktrp-style-btn:hover:not(:disabled) {
+  color: var(--color-text);
+}
+
+.ktrp-style-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ktrp-style-btn.is-active {
+  border-color: var(--color-accent, var(--kt-color-iolite, #5a4fcf));
+  background: color-mix(
+    in srgb,
+    var(--color-accent, var(--kt-color-iolite, #5a4fcf)) 14%,
+    var(--color-surface)
+  );
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.ktrp-reader-persona-popover .ktrp-input,
+.ktrp-reader-persona-popover .ktrp-textarea,
+.ktrp-reader-persona-popover .ktrp-select {
+  border-color: var(--ktrp-reader-border, var(--color-border));
+  background: var(--ktrp-reader-page-bg, var(--color-bg));
+  color: var(--ktrp-reader-text, var(--color-text));
+}
+
+.ktrp-reader-persona-popover .ktrp-chip {
+  border-color: var(--ktrp-reader-border, var(--color-border));
+  background: var(--ktrp-reader-page-bg, var(--color-bg));
+  color: var(--ktrp-reader-muted, var(--color-text-muted));
+}
+
+.ktrp-reader-persona-popover .ktrp-chip--accent {
+  color: var(--ktrp-reader-text, var(--color-text));
+}
+
+.ktrp-mem-interval-bar {
+  gap: 0.3rem;
+}
+
+.ktrp-mem-interval-input {
+  width: 4.5rem;
+  min-width: 4rem;
+  text-align: center;
+}

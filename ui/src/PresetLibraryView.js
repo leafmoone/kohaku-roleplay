@@ -118,6 +118,21 @@ export const PresetLibraryView = {
     const activeSamplingEntries = computed(() =>
       formatSamplingEntries(activePreset.value?.sampling),
     );
+    const activeStopStringCount = computed(() => {
+      const preset = activePreset.value;
+      if (!preset) return 0;
+      const samplingStops = Array.isArray(preset.sampling?.stopStrings)
+        ? preset.sampling.stopStrings.length
+        : 0;
+      if (samplingStops > 0) return samplingStops;
+      if (Number.isInteger(preset.stopStringCount)) {
+        return Math.max(0, preset.stopStringCount);
+      }
+      if (!isPreviewMode.value && selectedPreset.value) {
+        return selectedPreset.value.stopStringCount || 0;
+      }
+      return 0;
+    });
     const activeRegexRules = computed(() =>
       normalizePresetRegexRules(activePreset.value?.regexRules),
     );
@@ -228,14 +243,19 @@ export const PresetLibraryView = {
           const result = await owner.call("preset_detail", { id });
           if (!stale && seq === detailSeq) {
             if (result) {
+              const sampling = normalizePresetSampling(result.sampling);
               const regexRules = normalizePresetRegexRules(result.regexRules);
               const { promptRegexCount, displayRegexCount } = resolvePresetRegexCounts(
                 result,
                 regexRules,
               );
+              const stopStringCount = Number.isInteger(result.stopStringCount)
+                ? Math.max(0, result.stopStringCount)
+                : sampling.stopStrings.length;
               detail.value = {
                 ...result,
-                sampling: normalizePresetSampling(result.sampling),
+                sampling,
+                stopStringCount,
                 regexRules,
                 promptRegexCount,
                 displayRegexCount,
@@ -344,16 +364,21 @@ export const PresetLibraryView = {
         resetExpandedBlocks();
         previewName.value = resolvedName;
         previewCleanOnly.value = Boolean(cleanOnly);
+        const previewSampling = normalizePresetSampling(result?.sampling);
         const previewRegexRules = normalizePresetRegexRules(result?.regexRules);
         const { promptRegexCount, displayRegexCount } = resolvePresetRegexCounts(
           result,
           previewRegexRules,
         );
+        const stopStringCount = Number.isInteger(result?.stopStringCount)
+          ? Math.max(0, result.stopStringCount)
+          : previewSampling.stopStrings.length;
         previewDraft.value = {
           data: base64,
           name: serverName,
           description: typeof result?.description === "string" ? result.description.trim() : "",
-          sampling: normalizePresetSampling(result?.sampling),
+          sampling: previewSampling,
+          stopStringCount,
           regexRules: previewRegexRules,
           promptRegexCount,
           displayRegexCount,
@@ -630,6 +655,7 @@ export const PresetLibraryView = {
       activePreset,
       activeDiagnostics,
       activeSamplingEntries,
+      activeStopStringCount,
       activeRegexRules,
       activePromptRegexCount,
       activeDisplayRegexCount,
@@ -863,6 +889,13 @@ export const PresetLibraryView = {
                       :data-testid="'kt-rp-preset-item-sampling-' + preset.id"
                     >
                       {{ t('presetHasSamplingBadge') }}
+                    </span>
+                    <span
+                      v-if="preset.stopStringCount > 0"
+                      class="ktrp-chip ktrp-chip--info"
+                      :data-testid="'kt-rp-preset-item-stops-' + preset.id"
+                    >
+                      {{ t('presetStopStringCountBadge', { count: preset.stopStringCount }) }}
                     </span>
                     <span
                       v-if="preset.promptRegexCount > 0"
@@ -1151,7 +1184,16 @@ export const PresetLibraryView = {
               >
                 <div class="ktrp-row-between">
                   <h4>{{ t('presetSamplingSectionTitle') }}</h4>
-                  <span class="ktrp-chip ktrp-chip--info">{{ t('presetHasSamplingBadge') }}</span>
+                  <div class="ktrp-chip-row">
+                    <span
+                      v-if="activeStopStringCount > 0"
+                      class="ktrp-chip ktrp-chip--info"
+                      data-testid="kt-rp-preset-detail-stops-count"
+                    >
+                      {{ t('presetStopStringCountBadge', { count: activeStopStringCount }) }}
+                    </span>
+                    <span class="ktrp-chip ktrp-chip--info">{{ t('presetHasSamplingBadge') }}</span>
+                  </div>
                 </div>
                 <div class="ktrp-chip-row">
                   <span

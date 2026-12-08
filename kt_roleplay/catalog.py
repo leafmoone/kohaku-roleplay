@@ -38,6 +38,18 @@ from .opening_page_library import (
     snapshot_opening_page,
 )
 from .paths import library_dir
+from .persona_library import (
+    CreateUserPersona,
+    PersonaNotFound,
+    SetCardPersonaDefault,
+    UpdateUserPersona,
+    create_persona,
+    delete_persona,
+    persona_state,
+    set_card_persona_default,
+    set_default_persona,
+    update_persona,
+)
 from .portrait_library import PortraitCopy, portrait_draft, save_portraits_copy
 from .preset_library import (
     PresetNotFound,
@@ -113,6 +125,25 @@ def _copy_default_narrator(directory: Path) -> CardSummary:
     return import_card(directory, default_narrator_png_card())
 
 
+def _change_persona(directory: Path, action: str, args: dict[str, object]) -> None:
+    if action == 'create_persona':
+        create_persona(directory, CreateUserPersona.model_validate(args))
+    elif action == 'update_persona':
+        update_persona(directory, _id(args), UpdateUserPersona.model_validate({k: v for k, v in args.items() if k != 'id'}))
+    elif action == 'delete_persona':
+        if set(args) != {'id'}:
+            raise OwnerArgumentError('Choose one persona id')
+        delete_persona(directory, _id(args))
+    elif action == 'set_default_persona':
+        key = args.get('personaId')
+        if set(args) != {'personaId'} or key is not None and (not isinstance(key, str) or not key):
+            raise OwnerArgumentError('Expected a persona id or null')
+        set_default_persona(directory, key)
+    else:
+        link = SetCardPersonaDefault.model_validate(args)
+        set_card_persona_default(directory, link.cardId, link.personaId)
+
+
 class CardCatalog(UIOwnerMixin):
     """Serve card metadata and media without sharing any session's experiences."""
 
@@ -121,7 +152,7 @@ class CardCatalog(UIOwnerMixin):
         directory = library_dir()
         books, defaults = await asyncio.to_thread(list_worldbooks, directory)
         presets, card_presets = await asyncio.to_thread(list_presets, directory)
-        return {'presets': presets, 'cardPresetDefaults': card_presets, 'maxPresetBytes': MAX_PRESET_BYTES,
+        return {**await asyncio.to_thread(persona_state, directory), 'presets': presets, 'cardPresetDefaults': card_presets, 'maxPresetBytes': MAX_PRESET_BYTES,
                 'defaultPresetId': BUILTIN_IMMERSIVE_ID, "cards": await asyncio.to_thread(list_cards, directory), "maxCardBytes": MAX_CARD_BYTES,
                 "maxArchiveBytes": MAX_ARCHIVE_BYTES, "worldbooks": books, "cardWorldbookDefaults": defaults,
                 "maxWorldbookBytes": MAX_WORLDBOOK_BYTES, "defaultNarrator": default_narrator_view(),
@@ -131,6 +162,15 @@ class CardCatalog(UIOwnerMixin):
         single_user(context)
         directory = library_dir()
         try:
+            if action == 'list_personas':
+                if args:
+                    raise OwnerArgumentError('Listing personas takes no arguments')
+                return await asyncio.to_thread(persona_state, directory)
+            if action in {'create_persona', 'update_persona', 'delete_persona', 'set_default_persona', 'set_card_persona_default'}:
+                await asyncio.to_thread(_change_persona, directory, action, args)
+                state = await self.ui_state(context)
+                self.ui_emit('state', state)
+                return state
             if action == "copy_default_narrator":
                 if args:
                     raise OwnerArgumentError("Copying the default narrator takes no arguments")
@@ -287,6 +327,6 @@ class CardCatalog(UIOwnerMixin):
         except ValidationError as exc:
             issue = exc.errors(include_input=False)[0]
             raise OwnerArgumentError(f"Invalid card edit at {issue['loc']}: {issue['msg']}") from exc
-        except (CardError, CardNotFound, PresetNotFound, WorldbookNotFound, binascii.Error) as exc:
+        except (CardError, CardNotFound, PersonaNotFound, PresetNotFound, WorldbookNotFound, binascii.Error) as exc:
             raise OwnerArgumentError(f"Card {action} failed: {exc}") from exc
         raise OwnerArgumentError(f"Unknown roleplay library action: {action!r}")

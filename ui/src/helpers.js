@@ -9,6 +9,7 @@ export const DEFAULT_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_WORLDBOOK_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_PRESET_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_NOVEL_MEDIA_BYTES = 8 * 1024 * 1024;
+export const PRESENTATION_STYLES = ["prose", "interactive", "game"];
 
 export function validateWorldbookFile(file, maxBytes = DEFAULT_MAX_WORLDBOOK_BYTES) {
   if (!file || typeof file.size !== "number") {
@@ -1171,7 +1172,12 @@ export function projectNovelView(state) {
     rootCreatureId: typeof src.rootCreatureId === "string" ? src.rootCreatureId : "",
     rootName: typeof src.rootName === "string" ? src.rootName : "",
     enableStoryChoices: src.enableStoryChoices !== false,
+    effectiveStoryChoices: resolveEffectiveStoryChoices(src),
+    presentationStyle: normalizePresentationStyle(src.presentationStyle),
+    playerPersonaId: normalizeOptionalId(src.playerPersonaId),
     playerMode,
+    playerName: typeof src.playerName === "string" ? src.playerName : player?.name || "",
+    playerPersona: typeof src.playerPersona === "string" ? src.playerPersona : player?.persona || "",
     player,
     premise: typeof src.premise === "string" ? src.premise.trim() : "",
     sheetHint: typeof src.sheetHint === "string" ? src.sheetHint.trim() : "",
@@ -1238,6 +1244,119 @@ export function normalizeDefaultNarrator(rawDefault) {
     personality: typeof src.personality === "string" ? src.personality : "",
     examples: typeof src.examples === "string" ? src.examples : "",
   };
+}
+
+function normalizeOptionalId(rawId) {
+  return typeof rawId === "string" && rawId.length > 0 ? rawId : null;
+}
+
+/**
+ * Normalize session/launch presentation style into 'prose' | 'interactive' | 'game'.
+ */
+export function normalizePresentationStyle(rawStyle) {
+  if (rawStyle === "prose" || rawStyle === "game" || rawStyle === "interactive") {
+    return rawStyle;
+  }
+  return "interactive";
+}
+
+/**
+ * Compute effective story choices availability (prose suppresses choices without clearing enableStoryChoices).
+ */
+export function resolveEffectiveStoryChoices(rawState) {
+  const src = rawState && typeof rawState === "object" ? rawState : {};
+  if (src.effectiveStoryChoices !== undefined) {
+    return Boolean(src.effectiveStoryChoices);
+  }
+  return src.enableStoryChoices !== false && normalizePresentationStyle(src.presentationStyle) !== "prose";
+}
+
+/**
+ * Normalize UserPersona records exposed by CardCatalog ui_state() or list_personas().
+ */
+export function normalizeUserPersonas(rawPersonas) {
+  if (!Array.isArray(rawPersonas)) return [];
+  const out = [];
+  for (const item of rawPersonas) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const id = typeof item.id === "string" ? item.id : "";
+    if (!id.length) continue;
+    const rawUpdated = item.updatedAt;
+    const updatedAt =
+      typeof rawUpdated === "string"
+        ? rawUpdated
+        : typeof rawUpdated === "number" && Number.isFinite(rawUpdated)
+          ? String(rawUpdated)
+          : "";
+    out.push({
+      id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
+      description: typeof item.description === "string" ? item.description : "",
+      isDefault: Boolean(item.isDefault),
+      updatedAt,
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalize card-level default user persona mappings { [cardId]: personaId }.
+ */
+export function normalizeCardPersonaDefaults(rawDefaults) {
+  if (!rawDefaults || typeof rawDefaults !== "object" || Array.isArray(rawDefaults)) {
+    return {};
+  }
+  const out = {};
+  for (const [cardId, personaId] of Object.entries(rawDefaults)) {
+    if (typeof cardId === "string" && cardId.length > 0 && typeof personaId === "string" && personaId.length > 0) {
+      out[cardId] = personaId;
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalize full persona catalog slice from CardCatalog state or list_personas RPC.
+ */
+export function normalizePersonaCatalogSlice(rawCatalog) {
+  const src = rawCatalog && typeof rawCatalog === "object" && !Array.isArray(rawCatalog) ? rawCatalog : {};
+  const personas = normalizeUserPersonas(src.personas);
+  const explicitDefault = normalizeOptionalId(src.defaultPersonaId);
+  const fallbackDefault = normalizeOptionalId(personas.find((persona) => persona.isDefault)?.id);
+  const defaultPersonaId = explicitDefault || fallbackDefault;
+  const cardPersonaDefaults = normalizeCardPersonaDefaults(src.cardPersonaDefaults);
+  return {
+    personas: personas.map((persona) => ({
+      ...persona,
+      isDefault: defaultPersonaId ? persona.id === defaultPersonaId : persona.isDefault,
+    })),
+    defaultPersonaId,
+    cardPersonaDefaults,
+  };
+}
+
+/**
+ * Resolve effective default persona profile for Tavern (card default -> global default) or Novel (global default).
+ */
+export function resolveDefaultPersonaForLaunch(catalogSlice, cardId) {
+  const catalog = catalogSlice && typeof catalogSlice === "object" ? catalogSlice : {};
+  const list = Array.isArray(catalog.personas) ? catalog.personas : [];
+  if (!list.length) return null;
+  const cardDefaults =
+    catalog.cardPersonaDefaults && typeof catalog.cardPersonaDefaults === "object"
+      ? catalog.cardPersonaDefaults
+      : {};
+  const cardDefaultId = typeof cardId === "string" && cardId.length > 0 ? cardDefaults[cardId] || "" : "";
+  if (cardDefaultId) {
+    const matchedCard = list.find((persona) => persona.id === cardDefaultId);
+    if (matchedCard) return matchedCard;
+  }
+  const globalDefaultId = typeof catalog.defaultPersonaId === "string" ? catalog.defaultPersonaId : "";
+  if (globalDefaultId) {
+    const matchedGlobal = list.find((persona) => persona.id === globalDefaultId);
+    if (matchedGlobal) return matchedGlobal;
+  }
+  return null;
 }
 
 /**
@@ -1330,6 +1449,10 @@ function normalizeOptionalDepthBound(rawDepth) {
   return Math.trunc(num);
 }
 
+function formatStopStringText(rawStop) {
+  return JSON.stringify(rawStop);
+}
+
 /**
  * Normalize PresetSampling payloads from PresetDocument, SessionPreset, or telemetry.
  */
@@ -1357,11 +1480,15 @@ export function normalizePresetSampling(rawSampling) {
     }
     out[spec.key] = spec.integer ? Math.round(num) : num;
   }
+  const rawStops = src.stopStrings !== undefined ? src.stopStrings : src.stop_strings;
+  out.stopStrings = Array.isArray(rawStops)
+    ? rawStops.filter((item) => typeof item === "string" && item.length > 0)
+    : [];
   return out;
 }
 
 /**
- * Return ordered display entries for non-null preset sampling parameters.
+ * Return ordered display entries for non-null preset sampling parameters and stop strings.
  */
 export function formatSamplingEntries(sampling) {
   const normalized = normalizePresetSampling(sampling);
@@ -1376,6 +1503,14 @@ export function formatSamplingEntries(sampling) {
       text: `${spec.label} ${value}`,
     });
   }
+  normalized.stopStrings.forEach((stopVal, idx) => {
+    entries.push({
+      key: `stop_${idx}`,
+      label: "stop",
+      value: stopVal,
+      text: `stop ${formatStopStringText(stopVal)}`,
+    });
+  });
   return entries;
 }
 
@@ -1479,6 +1614,7 @@ export function normalizePresetRuntimeOptions(rawOptions) {
       src.applyDisplayRegex !== undefined ? Boolean(src.applyDisplayRegex) : true,
     allowPrefill: Boolean(src.allowPrefill),
     allowSystemRole: Boolean(src.allowSystemRole),
+    squashMessages: Boolean(src.squashMessages),
   };
 }
 
@@ -1557,11 +1693,57 @@ export function normalizePresetSummary(rawSummary) {
     tailBlocks: nonNegativeInt(rawSummary.tailBlocks),
     depthBlocks: nonNegativeInt(rawSummary.depthBlocks),
     hasSampling: Boolean(rawSummary.hasSampling),
+    stopStringCount: nonNegativeInt(rawSummary.stopStringCount),
     regexRuleCount,
     promptRegexCount,
     displayRegexCount,
     hasPrefill: Boolean(rawSummary.hasPrefill),
     flaggedBlocks: nonNegativeInt(rawSummary.flaggedBlocks),
+  };
+}
+
+/**
+ * Clamp automatic memory consolidation interval (0 = off, 1..100 = every N turns/chapters).
+ * Missing field preserves legacy fork behavior (1 when autoMode === 'fork', 0 otherwise).
+ */
+export function normalizeAutoMemoryInterval(rawInterval, autoMode) {
+  const mode = autoMode === "fork" ? "fork" : "inline";
+  if (
+    rawInterval === undefined ||
+    rawInterval === null ||
+    typeof rawInterval === "boolean" ||
+    (typeof rawInterval === "string" && !rawInterval.trim())
+  ) {
+    return mode === "fork" ? 1 : 0;
+  }
+  const num = Number(rawInterval);
+  if (!Number.isFinite(num)) {
+    return mode === "fork" ? 1 : 0;
+  }
+  return Math.min(100, Math.max(0, Math.round(num)));
+}
+
+/**
+ * Normalize MemoryTables summary or full snapshot payloads including autoMemoryInterval.
+ */
+export function normalizeMemoryTables(rawMemoryTables) {
+  if (!rawMemoryTables || typeof rawMemoryTables !== "object" || Array.isArray(rawMemoryTables)) {
+    return null;
+  }
+  const autoMode = rawMemoryTables.autoMode === "fork" ? "fork" : "inline";
+  const autoMemoryInterval = normalizeAutoMemoryInterval(
+    rawMemoryTables.autoMemoryInterval,
+    autoMode,
+  );
+  return {
+    ...rawMemoryTables,
+    revision: Number.isInteger(rawMemoryTables.revision) ? rawMemoryTables.revision : 0,
+    autoMode,
+    autoMemoryInterval,
+    forkSupported:
+      typeof rawMemoryTables.forkSupported === "boolean"
+        ? rawMemoryTables.forkSupported
+        : false,
   };
 }
 
@@ -2075,11 +2257,23 @@ function normalizeSessionDisplaySlice(state) {
       : presetDisplayCount;
   const displayPreview =
     state.mode === "tavern" ? normalizeDisplayPreview(state.displayPreview) : null;
+  const presentationStyle = normalizePresentationStyle(state.presentationStyle);
+  const playerPersonaId = normalizeOptionalId(state.playerPersonaId);
+  const effectiveStoryChoices = resolveEffectiveStoryChoices({
+    ...state,
+    presentationStyle,
+  });
+  const canContinue = state.mode === "tavern" ? Boolean(state.canContinue) : false;
+  const canSwipe = state.mode === "tavern" ? Boolean(state.canSwipe) : false;
   return {
     ...state,
     applyDisplayRegex,
     displayRegexCount,
     displayPreview,
+    presentationStyle,
+    playerPersonaId,
+    effectiveStoryChoices,
+    ...(state.mode === "tavern" ? { canContinue, canSwipe } : {}),
   };
 }
 
@@ -2102,6 +2296,10 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       applyDisplayRegex: true,
       displayRegexCount: 0,
       displayPreview: null,
+      presentationStyle: "interactive",
+      playerPersonaId: null,
+      effectiveStoryChoices: nextState.enableStoryChoices !== false,
+      ...(nextState.mode === "tavern" ? { canContinue: false, canSwipe: false } : {}),
     };
   }
   const curRev = extractExplicitPresetRevision(curState);
@@ -2128,6 +2326,29 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
     }
     if (sameSessionCard && curState.displayPreview !== undefined) {
       merged.displayPreview = normalizeDisplayPreview(curState.displayPreview);
+    }
+    if (sameSessionCard && curState.playerPersonaId !== undefined) {
+      merged.playerPersonaId = normalizeOptionalId(curState.playerPersonaId);
+    }
+    if (sameSessionCard && curState.presentationStyle !== undefined) {
+      merged.presentationStyle = normalizePresentationStyle(curState.presentationStyle);
+    }
+    if (sameSessionCard && curState.enableStoryChoices !== undefined && merged.enableStoryChoices === undefined) {
+      merged.enableStoryChoices = Boolean(curState.enableStoryChoices);
+    }
+    if (sameSessionCard && curState.presentationStyle !== undefined && !Object.prototype.hasOwnProperty.call(nextState, "effectiveStoryChoices")) {
+      merged.effectiveStoryChoices = resolveEffectiveStoryChoices({
+        enableStoryChoices: merged.enableStoryChoices !== undefined ? merged.enableStoryChoices : curState.enableStoryChoices,
+        presentationStyle: merged.presentationStyle,
+      });
+    }
+    if (sameSessionCard && nextState.mode === "tavern") {
+      if (curState.canContinue !== undefined) {
+        merged.canContinue = Boolean(curState.canContinue);
+      }
+      if (curState.canSwipe !== undefined) {
+        merged.canSwipe = Boolean(curState.canSwipe);
+      }
     }
   } else {
     const isTransitionToDormant =
@@ -2167,6 +2388,41 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
     ) {
       merged.displayPreview = normalizeDisplayPreview(curState.displayPreview);
     }
+    if (
+      !Object.prototype.hasOwnProperty.call(nextState, "playerPersonaId") &&
+      !isTransitionToDormant &&
+      sameSessionCard &&
+      curState.playerPersonaId !== undefined
+    ) {
+      merged.playerPersonaId = normalizeOptionalId(curState.playerPersonaId);
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(nextState, "presentationStyle") &&
+      !isTransitionToDormant &&
+      sameSessionCard &&
+      curState.presentationStyle !== undefined
+    ) {
+      merged.presentationStyle = normalizePresentationStyle(curState.presentationStyle);
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(nextState, "effectiveStoryChoices") &&
+      !isTransitionToDormant &&
+      sameSessionCard &&
+      curState.effectiveStoryChoices !== undefined
+    ) {
+      merged.effectiveStoryChoices = resolveEffectiveStoryChoices({
+        enableStoryChoices: merged.enableStoryChoices !== undefined ? merged.enableStoryChoices : curState.enableStoryChoices,
+        presentationStyle: merged.presentationStyle,
+      });
+    }
+    if (nextState.mode === "tavern" && !isTransitionToDormant && sameSessionCard) {
+      if (!Object.prototype.hasOwnProperty.call(nextState, "canContinue") && curState.canContinue !== undefined) {
+        merged.canContinue = Boolean(curState.canContinue);
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextState, "canSwipe") && curState.canSwipe !== undefined) {
+        merged.canSwipe = Boolean(curState.canSwipe);
+      }
+    }
   }
   return normalizeSessionDisplaySlice(merged);
 }
@@ -2190,4 +2446,105 @@ export function formatPresetIssueLabel(t, code, count) {
     default:
       return t("presetIssueUnknown", { code, count });
   }
+}
+
+/**
+ * Build a compact fingerprint of a KT session's event stream so dock panels can detect
+ * newly settled native turns, edits, regenerations, or branch resyncs without polling.
+ */
+export function buildSessionEventsDigest(events) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return "0";
+  }
+  let maxEventId = -1;
+  let branchEvents = 0;
+  let maxTurnIndex = 0;
+  let latestBranchForMaxTurn = 0;
+  for (let i = 0; i < events.length; i += 1) {
+    const evt = events[i];
+    if (!evt || typeof evt !== "object") continue;
+    const eid = evt.event_id;
+    if (typeof eid === "number" && Number.isFinite(eid) && eid > maxEventId) {
+      maxEventId = eid;
+    }
+    const ti = evt.turn_index;
+    const bi = evt.branch_id;
+    if (
+      typeof ti === "number" &&
+      Number.isFinite(ti) &&
+      typeof bi === "number" &&
+      Number.isFinite(bi)
+    ) {
+      branchEvents += 1;
+      if (ti > maxTurnIndex) {
+        maxTurnIndex = ti;
+        latestBranchForMaxTurn = bi;
+      } else if (ti === maxTurnIndex && bi > latestBranchForMaxTurn) {
+        latestBranchForMaxTurn = bi;
+      }
+    }
+  }
+  const last = events[events.length - 1];
+  const lastType = last && typeof last.type === "string" ? last.type : "";
+  const lastEventId = last && typeof last.event_id === "number" ? String(last.event_id) : "";
+  const lastTurn = last && typeof last.turn_index === "number" ? String(last.turn_index) : "";
+  const lastBranch = last && typeof last.branch_id === "number" ? String(last.branch_id) : "";
+  return `${events.length}|${maxEventId}|${branchEvents}|${maxTurnIndex}:${latestBranchForMaxTurn}|${lastType}:${lastEventId}:${lastTurn}:${lastBranch}`;
+}
+
+/**
+ * Determine whether an observed work-context snapshot transition represents a settled
+ * native KT turn in the same session (busy/running -> idle/ready or completed increment).
+ */
+export function shouldRefreshTavernOnWorkChange(prevWork, nextWork) {
+  if (!nextWork || typeof nextWork !== "object") return false;
+  if (!prevWork || typeof prevWork !== "object") return false;
+  if ((nextWork.sessionId || "") !== (prevWork.sessionId || "")) return false;
+  if (nextWork.connected === false) return false;
+  const wasRunning = Boolean(prevWork.busy) || prevWork.status === "running";
+  const nowBusy = Boolean(nextWork.busy) || nextWork.status === "running";
+  if (wasRunning && !nowBusy) {
+    return true;
+  }
+  const prevCompleted = Number.isFinite(Number(prevWork.completed))
+    ? Number(prevWork.completed)
+    : 0;
+  const nextCompleted = Number.isFinite(Number(nextWork.completed))
+    ? Number(nextWork.completed)
+    : 0;
+  return nextCompleted > prevCompleted && !nowBusy;
+}
+
+const WORLDBOOK_ISSUE_KEYS = {
+  unsupported_position: "worldbookIssueUnsupportedPosition",
+  unsupported_trigger: "worldbookIssueUnsupportedTrigger",
+  unsupported_key: "worldbookIssueUnsupportedKey",
+  script_content: "worldbookIssueScriptContent",
+  invalid_entry: "worldbookIssueInvalidEntry",
+};
+
+/**
+ * Format a worldbook compatibility issue summary or entry issue code cleanly.
+ */
+export function formatWorldbookIssueLabel(t, issueOrCode, countArg) {
+  const code =
+    typeof issueOrCode === "string"
+      ? issueOrCode
+      : issueOrCode?.code || "unknown";
+  const count =
+    typeof issueOrCode === "object" && issueOrCode !== null
+      ? Number(issueOrCode.count) || 0
+      : Number(countArg) || 0;
+  const i18nKey = WORLDBOOK_ISSUE_KEYS[code];
+  if (i18nKey) return t(i18nKey, { count });
+  return t("worldbookIssueUnknown", { code, count });
+}
+
+/**
+ * Map a presentation style key ("prose" | "interactive" | "game") to its localized label.
+ */
+export function formatPresentationStyleLabel(t, styleKey) {
+  if (styleKey === "prose") return t("presentationStyleProse");
+  if (styleKey === "game") return t("presentationStyleGame");
+  return t("presentationStyleInteractive");
 }

@@ -21,6 +21,24 @@ from .presets import (
 from .projections import render_tavern_text
 from .st_macros import MacroContext, canonical_text, history_values, render_macros
 
+PresentationStyle = Literal['prose', 'interactive', 'game']
+
+
+def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
+    return enabled and style != 'prose'
+
+
+def render_presentation_guidance(style: PresentationStyle) -> str:
+    return {
+        'prose': ('Write immersive narrative prose only. Do not proactively invoke show_card, ask_user, or show_app, '
+                  'and do not emit <ui> blocks or choice fences.'),
+        'interactive': ('Lead with story prose. Use ask_user only when concrete player input is needed. Use show_card or <ui> '
+                        'when structured choices or status genuinely improve clarity; never repeat options across widgets.'),
+        'game': ('Enhance RPG gameplay with show_card for checks, choices and events; use <ui> for status, inventory and charts. '
+                 'Use show_app when a full interactive board or panel fits. Fall back to prose when a renderer is unavailable; '
+                 'never repeat options across widgets.'),
+    }[style]
+
 
 class ProviderCapabilities(Model):
     tier: Literal["full", "anthropic", "antigravity", "codex"]
@@ -150,8 +168,6 @@ def render_prose_novel_head(settings, cast, direction):
         ("Story Direction", direction),
         ("Character Sheets", settings.sheetHint),
     ]
-    if settings.playerMode != "director":
-        items.append(("Player", f"{settings.playerName}\n{settings.playerPersona}"))
     for label, voice in (
         ("Narrator", settings.narrator),
         ("Prose Style", settings.style),
@@ -352,6 +368,19 @@ def _display_regex(
     return text, total
 
 
+def squash_messages(messages: list[dict]) -> list[dict]:
+    result: list[dict] = []
+    for row in messages:
+        previous = result[-1] if result else None
+        if (previous is not None and row.keys() == previous.keys() == {'role', 'content'}
+                and row['role'] == previous['role'] and row['role'] not in ('tool', 'function')
+                and isinstance(row['content'], str) and isinstance(previous['content'], str)):
+            result[-1] = {**previous, 'content': f"{previous['content']}\n\n{row['content']}"}
+        else:
+            result.append(row)
+    return result
+
+
 def compile_rp_messages(
     messages,
     *,
@@ -541,6 +570,8 @@ def compile_rp_messages(
             applied = True
     if requested and (trailing or (preset and preset.prefill)) and not can_prefill:
         notes.append("Assistant prefill omitted for this provider or tool turn.")
+    if preset and preset.runtimeOptions.squashMessages:
+        compiled = [*squash_messages(compiled[:-1]), compiled[-1]] if applied else squash_messages(compiled)
     return CompiledRequest(
         compiled,
         json.dumps(prefix, ensure_ascii=False, sort_keys=True),
@@ -562,16 +593,24 @@ def compile_rp_messages(
 def sync_session_sampling(preset, capabilities, llm):
     """Return request-local overrides. Forks and other controllers retain their exact baselines."""
     values = (
-        preset.sampling.model_dump(exclude_none=True)
+        preset.sampling.model_dump(exclude_none=True, exclude_defaults=True)
         if preset and preset.runtimeOptions.applySampling
         else {}
     )
     if not values:
         return {}, {}, []
-    if not capabilities.samplingParams:
-        return {}, {}, ["Sampling overrides omitted for this transport."]
     kwargs, extra, applied, notes = {}, {}, {}, []
     transport = _transport(llm)
+    stops = values.pop('stopStrings', [])
+    if stops:
+        key = {'chat_completions': 'stop', 'anthropic': 'stop_sequences'}.get(transport)
+        if key is None:
+            notes.append(f'Stop strings are not forwarded on the {transport} transport.')
+        else:
+            extra[key] = list(stops)
+            applied['stopStrings'] = list(stops)
+    if values and not capabilities.samplingParams:
+        return {}, {}, [*notes, 'Sampling overrides omitted for this transport.']
     for key, field in SAMPLING_KEYS.items():
         if field not in values:
             continue

@@ -58,13 +58,22 @@ class MemoryTable(Strict):
 class MemoryTableStore(Strict):
     revision: int = Field(default=0, ge=0)
     auto_mode: Mode = "inline"
+    auto_memory_interval: int = Field(default=0, ge=0, le=100)
     tables: list[MemoryTable] = Field(default_factory=list, max_length=16)
     last_attempt: dict | None = None
     last_diff: dict | None = None
     settled_turn: int | None = None
+    settled_event_id: int | None = None
     attempted_turn: int | None = None
     fork_turn: int | None = None
     fork_reply: str | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def legacy_interval(cls, data):
+        if isinstance(data, dict) and data.get('auto_mode') == 'fork' and 'auto_memory_interval' not in data:
+            return {**data, 'auto_memory_interval': 1}
+        return data
 
     @model_validator(mode="after")
     def distinct(self):
@@ -100,7 +109,14 @@ class InitTemplates(Revision):
 
 
 class Settings(Revision):
-    autoMode: Mode
+    autoMode: Mode | None = None
+    autoMemoryInterval: int | None = Field(default=None, ge=0, le=100)
+
+    @model_validator(mode='after')
+    def has_setting(self):
+        if self.autoMode is None and self.autoMemoryInterval is None:
+            raise ValueError('Provide a memory mode or interval')
+        return self
 
 
 class ColumnInput(Strict):
@@ -199,7 +215,7 @@ def updated(store, source, changes, *, turn=None, **fields):
     receipt = attempt(source, "")
     revision = store.revision + 1
     if turn is not None:
-        fields.update(settled_turn=turn, attempted_turn=turn)
+        fields.update(settled_turn=turn, attempted_turn=turn, settled_event_id=None)
     return store.model_copy(
         update={
             **fields,
@@ -310,6 +326,8 @@ def owner_overlay(
             "tables": tables,
             "revision": max(after.revision, target.revision + 1),
             "auto_mode": after.auto_mode if before.auto_mode != after.auto_mode else target.auto_mode,
+            'auto_memory_interval': (after.auto_memory_interval if before.auto_memory_interval != after.auto_memory_interval
+                                     else target.auto_memory_interval),
             "last_attempt": after.last_attempt,
             "last_diff": after.last_diff,
         }

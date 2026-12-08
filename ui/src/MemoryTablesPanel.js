@@ -1,7 +1,10 @@
 import { Teleport, computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ActionButton, useLocale } from "@kohakuterrarium/ui-sdk";
 
+import { normalizeAutoMemoryInterval, normalizeMemoryTables } from "./helpers.js";
 import { useRoleplayText } from "./strings.js";
+
+const AUTO_MEMORY_INTERVAL_PRESETS = Object.freeze([0, 1, 5, 10, 20]);
 
 /**
  * Exact receipt identity key from raw ISO timestamp string, ok flag, and source.
@@ -246,9 +249,11 @@ export const MemoryTablesPanel = {
     const fullTables = ref([]);
     const fullRevision = ref(null);
     const fullAutoMode = ref(null);
+    const fullAutoMemoryInterval = ref(null);
     const fullForkSupported = ref(null);
     const fullAttempt = ref(null);
     const fullDiff = ref(null);
+    const customIntervalDraft = ref("0");
     let loadSeq = 0;
     let activeLoadCount = 0;
     let scopeGen = 0;
@@ -370,6 +375,14 @@ export const MemoryTablesPanel = {
     const autoMode = computed(() => {
       const m = fullAutoMode.value || props.summary?.autoMode;
       return m === "fork" ? "fork" : "inline";
+    });
+
+    const autoMemoryInterval = computed(() => {
+      const raw =
+        fullAutoMemoryInterval.value !== null
+          ? fullAutoMemoryInterval.value
+          : props.summary?.autoMemoryInterval;
+      return normalizeAutoMemoryInterval(raw, autoMode.value);
     });
 
     const forkSupported = computed(() => {
@@ -553,6 +566,10 @@ export const MemoryTablesPanel = {
       if (payload.autoMode === "inline" || payload.autoMode === "fork") {
         fullAutoMode.value = payload.autoMode;
       }
+      const normalizedMem = normalizeMemoryTables(payload);
+      if (normalizedMem && (payload.autoMemoryInterval !== undefined || payload.autoMode === "fork")) {
+        fullAutoMemoryInterval.value = normalizedMem.autoMemoryInterval;
+      }
       if (typeof payload.forkSupported === "boolean") {
         fullForkSupported.value = payload.forkSupported;
       }
@@ -618,6 +635,7 @@ export const MemoryTablesPanel = {
         fullTables.value = [];
         fullRevision.value = null;
         fullAutoMode.value = null;
+        fullAutoMemoryInterval.value = null;
         fullForkSupported.value = null;
         fullAttempt.value = null;
         fullDiff.value = null;
@@ -680,10 +698,17 @@ export const MemoryTablesPanel = {
       () => [
         props.summary?.revision,
         props.summary?.autoMode,
+        props.summary?.autoMemoryInterval,
         props.summary?.forkSupported,
       ],
-      ([nextRev, nextMode, nextFork], [prevRev]) => {
+      ([nextRev, nextMode, nextInterval, nextFork], [prevRev]) => {
         if (nextMode === "inline" || nextMode === "fork") fullAutoMode.value = nextMode;
+        if (nextInterval !== undefined && nextInterval !== null) {
+          fullAutoMemoryInterval.value = normalizeAutoMemoryInterval(
+            nextInterval,
+            nextMode === "inline" || nextMode === "fork" ? nextMode : autoMode.value,
+          );
+        }
         if (typeof nextFork === "boolean") fullForkSupported.value = nextFork;
         if (
           expanded.value &&
@@ -694,6 +719,14 @@ export const MemoryTablesPanel = {
           void loadTables();
         }
       },
+    );
+
+    watch(
+      autoMemoryInterval,
+      (val) => {
+        customIntervalDraft.value = String(val);
+      },
+      { immediate: true },
     );
 
     watch(
@@ -775,6 +808,25 @@ export const MemoryTablesPanel = {
       try {
         await runMutation(
           () => props.setSettings({ expectedRevision: currentRevision.value, autoMode: nextMode }),
+          "memSettingsSavedToast",
+        );
+      } catch (_err) {
+        // Error surfaced in actionError.
+      }
+    }
+
+    async function handleAutoMemoryIntervalChange(rawInterval) {
+      if (controlsLocked.value) return;
+      const clamped = normalizeAutoMemoryInterval(rawInterval, "inline");
+      customIntervalDraft.value = String(clamped);
+      if (clamped === autoMemoryInterval.value) return;
+      try {
+        await runMutation(
+          () =>
+            props.setSettings({
+              expectedRevision: currentRevision.value,
+              autoMemoryInterval: clamped,
+            }),
           "memSettingsSavedToast",
         );
       } catch (_err) {
@@ -1472,6 +1524,9 @@ export const MemoryTablesPanel = {
       headerTableCount,
       headerActiveRows,
       autoMode,
+      autoMemoryInterval,
+      autoIntervalPresets: AUTO_MEMORY_INTERVAL_PRESETS,
+      customIntervalDraft,
       forkSupported,
       effectiveLastAttempt,
       canRetryFork,
@@ -1501,6 +1556,7 @@ export const MemoryTablesPanel = {
       closeWideModal,
       handleInitDefaults,
       handleAutoModeChange,
+      handleAutoMemoryIntervalChange,
       handleRetryFork,
       openCreateTableForm,
       openEditTableForm,
@@ -1604,6 +1660,64 @@ export const MemoryTablesPanel = {
               + {{ t('memNewTableBtn') }}
             </ActionButton>
           </div>
+        </div>
+
+        <div
+          v-if="autoMode === 'fork'"
+          class="ktrp-sub-card ktrp-mem-interval-bar"
+          data-testid="kt-rp-mem-interval-bar"
+        >
+          <div class="ktrp-row-between">
+            <span class="ktrp-label">{{ t('memAutoIntervalLabel') }}</span>
+            <div class="ktrp-inline-actions">
+              <div
+                class="ktrp-mvu-segmented"
+                role="group"
+                :aria-label="t('memAutoIntervalLabel')"
+                data-testid="kt-rp-mem-interval-presets"
+              >
+                <button
+                  v-for="presetVal in autoIntervalPresets"
+                  :key="presetVal"
+                  type="button"
+                  class="ktrp-mvu-seg-btn"
+                  :class="{ 'is-active': autoMemoryInterval === presetVal }"
+                  :disabled="controlsLocked"
+                  :data-testid="'kt-rp-mem-interval-preset-' + presetVal"
+                  @click="handleAutoMemoryIntervalChange(presetVal)"
+                >
+                  {{
+                    presetVal === 0
+                      ? t('memAutoIntervalOff')
+                      : presetVal === 1
+                        ? t('memAutoIntervalEveryTurn')
+                        : t('memAutoIntervalEveryN', { count: presetVal })
+                  }}
+                </button>
+              </div>
+              <input
+                v-model="customIntervalDraft"
+                type="number"
+                min="0"
+                max="100"
+                step="1"
+                class="ktrp-input ktrp-mem-interval-input"
+                :disabled="controlsLocked"
+                :aria-label="t('memAutoIntervalCustomLabel')"
+                data-testid="kt-rp-mem-interval-custom-input"
+              />
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                :disabled="controlsLocked"
+                data-testid="kt-rp-mem-interval-apply-btn"
+                @click="handleAutoMemoryIntervalChange(customIntervalDraft)"
+              >
+                {{ t('memAutoIntervalApplyBtn') }}
+              </ActionButton>
+            </div>
+          </div>
+          <p class="ktrp-muted ktrp-director-hint">{{ t('memAutoIntervalHint') }}</p>
         </div>
 
         <!-- Fork / attempt failure banner -->

@@ -41,6 +41,7 @@ def memory_view(host, mem, *, full=False):
     base = {
         "revision": mem.revision,
         "autoMode": mem.auto_mode,
+        'autoMemoryInterval': mem.auto_memory_interval,
         "forkSupported": _fork_supported(host),
         "lastAttempt": mem.last_attempt,
     }
@@ -175,8 +176,10 @@ async def call_memory(host, action, args):
                 tables, key = with_schema(mem, change)
                 new = updated(mem, "manual", [{"op": change.op, "tableId": key}], tables=tables)
             elif action == "set_memory_table_settings":
-                mode = Settings.model_validate(args).autoMode
-                new = updated(mem, "manual", [{"op": "settings"}], auto_mode=mode)
+                settings = Settings.model_validate(args)
+                interval = settings.autoMemoryInterval
+                new = updated(mem, 'manual', [{'op': 'settings'}], auto_mode=settings.autoMode or mem.auto_mode,
+                              auto_memory_interval=mem.auto_memory_interval if interval is None else interval)
             elif action == "mutate_memory_rows":
                 new = apply_ops(mem, ManualBatch.model_validate(args).ops, "manual")
             else:

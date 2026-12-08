@@ -10,16 +10,20 @@ import {
 
 import {
   DEFAULT_MAX_NOVEL_MEDIA_BYTES,
+  PRESENTATION_STYLES,
   buildOffsetParagraphs,
   exportNovelMarkdown,
   extractExplicitPresetRevision,
   findPrivilegedRootCreature,
   isRoleplayRuntimeActive,
+  normalizePersonaCatalogSlice,
+  normalizePresentationStyle,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
   preserveFresherPresetSlice,
   projectNovelView,
   readFileAsImageDataUrl,
+  resolveEffectiveStoryChoices,
   resolveSessionPresetRevision,
   sanitizeDownloadFilename,
   shouldApplyPresetStateReply,
@@ -200,11 +204,19 @@ export const NovelReaderView = {
     const uploadTargetChapter = ref(null);
     const stageEl = ref(null);
 
-    // Worldbook snapshot detail & live preset popover state.
+    // Worldbook snapshot detail, live preset popover, presentation style & persona switcher state.
     const inspectedWorldbook = ref(null);
     const worldbookLoading = ref(false);
     const worldbookError = ref("");
     const presetPopoverOpen = ref(false);
+    const personaPopoverOpen = ref(false);
+    const catalogPersonas = ref([]);
+    const readerPersonaMode = ref("__custom__");
+    const readerPersonaNameDraft = ref("");
+    const readerPersonaDescDraft = ref("");
+    const readerPersonaDirty = ref(false);
+    const readerPersonaBusy = ref(false);
+    const presentationStyleBusy = ref(false);
     const rawEditMode = ref(false);
     const displayRegexBusy = ref(false);
 
@@ -235,6 +247,9 @@ export const NovelReaderView = {
     let worldbookSeq = 0;
     let revisionSeq = 0;
     let choicesToggleSeq = 0;
+    let presentationStyleSeq = 0;
+    let personaPopoverSeq = 0;
+    let personasFetchSeq = 0;
     let displayRegexToggleSeq = 0;
     let ownerSocket = null;
     let socketSessionId = "";
@@ -490,6 +505,29 @@ export const NovelReaderView = {
 
     const latestChoices = computed(() => latestChapter.value?.choices || null);
     const enableStoryChoices = computed(() => novelView.value.enableStoryChoices !== false);
+    const presentationStyle = computed(() => novelView.value.presentationStyle || "interactive");
+    const effectiveStoryChoices = computed(() =>
+      resolveEffectiveStoryChoices({
+        enableStoryChoices: enableStoryChoices.value,
+        presentationStyle: presentationStyle.value,
+        effectiveStoryChoices: novelView.value.effectiveStoryChoices,
+      }),
+    );
+    const canSwitchReaderPersona = computed(
+      () => novelView.value.active && novelView.value.playerMode === "protagonist",
+    );
+    const readerPlayerPersonaId = computed(() => novelView.value.playerPersonaId || null);
+    const readerPlayerName = computed(
+      () => novelView.value.playerName || novelView.value.player?.name || "Player",
+    );
+    const readerPlayerDescription = computed(
+      () => novelView.value.playerPersona || novelView.value.player?.persona || "",
+    );
+    const matchedReaderPersona = computed(() =>
+      readerPlayerPersonaId.value
+        ? catalogPersonas.value.find((persona) => persona.id === readerPlayerPersonaId.value) || null
+        : null,
+    );
     const composerLocked = computed(
       () =>
         Boolean(novelView.value.isProcessing) ||
@@ -1462,7 +1500,13 @@ export const NovelReaderView = {
       rewriteDrawerOpen.value = false;
       rewriteError.value = "";
       presetPopoverOpen.value = false;
+      personaPopoverOpen.value = false;
+      readerPersonaDirty.value = false;
+      readerPersonaBusy.value = false;
+      presentationStyleBusy.value = false;
       rawEditMode.value = false;
+      presentationStyleSeq += 1;
+      personaPopoverSeq += 1;
       if (nextCid) {
         connectOwnerSocket(nextId, nextCid);
       } else {
@@ -1622,6 +1666,8 @@ export const NovelReaderView = {
         }
         if (sidChanged) {
           presetPopoverOpen.value = false;
+          personaPopoverOpen.value = false;
+          readerPersonaDirty.value = false;
         }
         if (nextCid) {
           activeCreatureId.value = nextCid;
@@ -1761,9 +1807,153 @@ export const NovelReaderView = {
       return option.text && option.text !== option.label ? option.text : "";
     }
 
+    watch(
+      [
+        () => activeSessionId.value,
+        () => novelView.value.active,
+        readerPlayerPersonaId,
+        readerPlayerName,
+        readerPlayerDescription,
+      ],
+      ([, isActive, personaId, pName, pDesc]) => {
+        if (!isActive || readerPersonaDirty.value) return;
+        readerPersonaMode.value = personaId || "__custom__";
+        readerPersonaNameDraft.value = pName || "Player";
+        readerPersonaDescDraft.value = pDesc || "";
+      },
+      { immediate: true },
+    );
+
+    watch(
+      () => [activeSessionId.value, novelView.value.active],
+      ([, isActive]) => {
+        if (isActive) {
+          void loadReaderPersonas();
+        }
+      },
+      { immediate: true },
+    );
+
+    function presentationStyleLabel(styleKey) {
+      if (styleKey === "prose") return t("presentationStyleProse");
+      if (styleKey === "game") return t("presentationStyleGame");
+      return t("presentationStyleInteractive");
+    }
+
+    async function loadReaderPersonas() {
+      if (unmounted || !novelView.value.active) return;
+      const seq = ++personasFetchSeq;
+      try {
+        const result = await callNovelOwner("list_personas", {});
+        if (unmounted || seq !== personasFetchSeq) return;
+        if (result && typeof result === "object") {
+          catalogPersonas.value = normalizePersonaCatalogSlice(result).personas;
+          return;
+        }
+      } catch {
+        // Fall through to package catalog state when session list_personas is unavailable.
+      }
+      if (unmounted || seq !== personasFetchSeq || !kt?.api?.request) return;
+      try {
+        const resp = await kt.api.request({
+          method: "POST",
+          url: "../../extensions/owner/state",
+          data: {
+            owner: "package:kohaku-roleplay",
+            session_id: "",
+            creature_id: "",
+          },
+        });
+        if (!unmounted && seq === personasFetchSeq && resp?.data?.state) {
+          catalogPersonas.value = normalizePersonaCatalogSlice(resp.data.state).personas;
+        }
+      } catch {
+        // Non-fatal: quick-switcher falls back to custom inline entry.
+      }
+    }
+
+    function toggleReaderPersonaPopover() {
+      personaPopoverOpen.value = !personaPopoverOpen.value;
+      if (personaPopoverOpen.value) {
+        presetPopoverOpen.value = false;
+        void loadReaderPersonas();
+      }
+    }
+
+    async function setPresentationStyle(nextStyle) {
+      const normalized = normalizePresentationStyle(nextStyle);
+      if (unmounted || presentationStyleBusy.value || !novelView.value.active) return;
+      if (normalized === presentationStyle.value) return;
+      const seq = ++presentationStyleSeq;
+      const sidSnap = activeSessionId.value;
+      presentationStyleBusy.value = true;
+      actionError.value = "";
+      try {
+        await callNovelOwner("set_presentation_style", {
+          style: normalized,
+        });
+      } catch (err) {
+        if (!unmounted && seq === presentationStyleSeq && activeSessionId.value === sidSnap) {
+          actionError.value = err?.response?.data?.detail?.message || err?.message || String(err);
+        }
+      } finally {
+        if (!unmounted && seq === presentationStyleSeq) {
+          presentationStyleBusy.value = false;
+        }
+      }
+    }
+
+    async function applyReaderPersona(args) {
+      if (unmounted || readerPersonaBusy.value || !canSwitchReaderPersona.value) return;
+      const seq = ++personaPopoverSeq;
+      const sidSnap = activeSessionId.value;
+      readerPersonaBusy.value = true;
+      actionError.value = "";
+      try {
+        await callNovelOwner("set_player_persona", args);
+        if (!unmounted && seq === personaPopoverSeq && activeSessionId.value === sidSnap) {
+          readerPersonaDirty.value = false;
+          notify(t("sessionPersonaSavedToast"), "success");
+        }
+      } catch (err) {
+        if (!unmounted && seq === personaPopoverSeq && activeSessionId.value === sidSnap) {
+          actionError.value = err?.response?.data?.detail?.message || err?.message || String(err);
+        }
+      } finally {
+        if (!unmounted && seq === personaPopoverSeq) {
+          readerPersonaBusy.value = false;
+        }
+      }
+    }
+
+    function onReaderPersonaSelectChange() {
+      const selected = readerPersonaMode.value;
+      if (selected === "__custom__") {
+        readerPersonaDirty.value = true;
+        return;
+      }
+      readerPersonaDirty.value = false;
+      void applyReaderPersona({ personaId: selected });
+    }
+
+    function onReaderPersonaTextInput() {
+      readerPersonaDirty.value = true;
+      if (readerPersonaMode.value !== "__custom__") {
+        readerPersonaMode.value = "__custom__";
+      }
+    }
+
+    function saveCustomReaderPersona() {
+      void applyReaderPersona({
+        personaId: null,
+        name: readerPersonaNameDraft.value.trim() || "Player",
+        description: readerPersonaDescDraft.value.trim(),
+      });
+    }
+
     function prefillChoice(option) {
       if (
-        !enableStoryChoices.value ||
+        !effectiveStoryChoices.value ||
         !option?.text ||
         sendingInput.value ||
         composerLocked.value ||
@@ -1977,6 +2167,25 @@ export const NovelReaderView = {
       displayedChapters,
       latestChoices,
       enableStoryChoices,
+      effectiveStoryChoices,
+      presentationStyle,
+      presentationStyleOptions: PRESENTATION_STYLES,
+      presentationStyleLabel,
+      presentationStyleBusy,
+      setPresentationStyle,
+      canSwitchReaderPersona,
+      catalogPersonas,
+      personaPopoverOpen,
+      readerPersonaMode,
+      readerPersonaNameDraft,
+      readerPersonaDescDraft,
+      readerPersonaBusy,
+      readerPlayerName,
+      matchedReaderPersona,
+      toggleReaderPersonaPopover,
+      onReaderPersonaSelectChange,
+      onReaderPersonaTextInput,
+      saveCustomReaderPersona,
       applyDisplayRegex,
       displayRegexCount,
       hasFormattedChapter,
@@ -2246,6 +2455,17 @@ export const NovelReaderView = {
           </ActionButton>
 
           <ActionButton
+            v-if="canSwitchReaderPersona"
+            size="sm"
+            :variant="personaPopoverOpen ? 'primary' : 'ghost'"
+            :aria-expanded="String(personaPopoverOpen)"
+            data-testid="kt-rp-reader-persona-toggle"
+            @click="toggleReaderPersonaPopover"
+          >
+            {{ t('readerPersonaToolbarBtn', { name: readerPlayerName }) }}
+          </ActionButton>
+
+          <ActionButton
             size="sm"
             :variant="presetPopoverOpen ? 'primary' : 'ghost'"
             :aria-expanded="String(presetPopoverOpen)"
@@ -2256,15 +2476,48 @@ export const NovelReaderView = {
             {{ t('presetReaderToolbarBtn') }}
           </ActionButton>
 
+          <div
+            v-if="novelView.active"
+            class="ktrp-reader-seg ktrp-reader-style-seg"
+            role="group"
+            :aria-label="t('presentationStyleLabel')"
+            data-testid="kt-rp-reader-presentation-style"
+          >
+            <button
+              v-for="styleKey in presentationStyleOptions"
+              :key="styleKey"
+              type="button"
+              class="ktrp-reader-seg-btn"
+              :class="{ 'is-active': presentationStyle === styleKey }"
+              :aria-pressed="String(presentationStyle === styleKey)"
+              :disabled="presentationStyleBusy"
+              :data-testid="'kt-rp-reader-style-' + styleKey"
+              @click="setPresentationStyle(styleKey)"
+            >
+              {{ presentationStyleLabel(styleKey) }}
+            </button>
+          </div>
+
           <ActionButton
             size="sm"
             :variant="enableStoryChoices ? 'secondary' : 'ghost'"
             :aria-pressed="String(enableStoryChoices)"
             :disabled="!novelView.active || storyChoicesBusy"
+            :title="
+              enableStoryChoices && presentationStyle === 'prose'
+                ? t('presentationStyleProseChoicesPaused')
+                : ''
+            "
             data-testid="kt-rp-reader-story-choices-toggle"
             @click="toggleStoryChoices"
           >
-            {{ enableStoryChoices ? t('storyChoicesStatusOn') : t('storyChoicesStatusOff') }}
+            {{
+              enableStoryChoices && presentationStyle === 'prose'
+                ? t('storyChoicesPausedStatus')
+                : enableStoryChoices
+                  ? t('storyChoicesStatusOn')
+                  : t('storyChoicesStatusOff')
+            }}
           </ActionButton>
 
           <ActionButton
@@ -2473,6 +2726,96 @@ export const NovelReaderView = {
         <!-- Book Reading Stage + Interactive Bar -->
         <div class="ktrp-reader-main">
           <!-- Optional Live Style Preset Popover Drawer -->
+          <div
+            v-if="personaPopoverOpen && canSwitchReaderPersona"
+            class="ktrp-card-box ktrp-reader-preset-popover ktrp-reader-persona-popover"
+            data-testid="kt-rp-reader-persona-popover"
+          >
+            <div class="ktrp-row-between ktrp-reader-preset-popover-head">
+              <div class="ktrp-inline-actions">
+                <strong>{{ t('sessionPersonaSwitcherTitle') }}</strong>
+                <span class="ktrp-chip ktrp-chip--accent" data-testid="kt-rp-reader-persona-active-name">
+                  {{ readerPlayerName }}
+                </span>
+                <span v-if="matchedReaderPersona" class="ktrp-chip">
+                  {{ matchedReaderPersona.name }}
+                </span>
+                <span v-else class="ktrp-chip">
+                  {{ t('sessionPersonaCustomTag') }}
+                </span>
+              </div>
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                data-testid="kt-rp-reader-persona-close-btn"
+                @click="personaPopoverOpen = false"
+              >
+                {{ t('dismissBtn') }}
+              </ActionButton>
+            </div>
+            <div class="ktrp-stack">
+              <div class="ktrp-field-block">
+                <label class="ktrp-label" for="ktrp-reader-persona-select">{{ t('userPersonaSelectLabel') }}</label>
+                <select
+                  id="ktrp-reader-persona-select"
+                  v-model="readerPersonaMode"
+                  class="ktrp-select"
+                  :disabled="readerPersonaBusy"
+                  data-testid="kt-rp-reader-persona-select"
+                  @change="onReaderPersonaSelectChange"
+                >
+                  <option value="__custom__">{{ t('sessionPersonaCustomOption') }}</option>
+                  <option
+                    v-for="persona in catalogPersonas"
+                    :key="persona.id"
+                    :value="persona.id"
+                  >
+                    {{ persona.isDefault ? t('personaDefaultOptionLabel', { name: persona.name }) : persona.name }}
+                  </option>
+                </select>
+              </div>
+              <div class="ktrp-form-grid">
+                <div class="ktrp-field-block">
+                  <label class="ktrp-label" for="ktrp-reader-persona-name-input">{{ t('playerName') }}</label>
+                  <input
+                    id="ktrp-reader-persona-name-input"
+                    v-model="readerPersonaNameDraft"
+                    type="text"
+                    class="ktrp-input"
+                    maxlength="80"
+                    :disabled="readerPersonaBusy"
+                    data-testid="kt-rp-reader-persona-name-input"
+                    @input="onReaderPersonaTextInput"
+                  />
+                </div>
+                <div class="ktrp-field-block">
+                  <label class="ktrp-label" for="ktrp-reader-persona-desc-input">{{ t('playerDescription') }}</label>
+                  <textarea
+                    id="ktrp-reader-persona-desc-input"
+                    v-model="readerPersonaDescDraft"
+                    rows="2"
+                    class="ktrp-textarea"
+                    maxlength="4000"
+                    :disabled="readerPersonaBusy"
+                    data-testid="kt-rp-reader-persona-desc-input"
+                    @input="onReaderPersonaTextInput"
+                  />
+                </div>
+              </div>
+              <div class="ktrp-row-end">
+                <ActionButton
+                  size="sm"
+                  variant="primary"
+                  :disabled="readerPersonaBusy || !readerPersonaNameDraft.trim()"
+                  data-testid="kt-rp-reader-persona-apply-btn"
+                  @click="saveCustomReaderPersona"
+                >
+                  {{ t('sessionPersonaApplyCustomBtn') }}
+                </ActionButton>
+              </div>
+            </div>
+          </div>
+
           <div
             v-if="presetPopoverOpen"
             class="ktrp-card-box ktrp-reader-preset-popover"
@@ -2909,7 +3252,7 @@ export const NovelReaderView = {
             </div>
 
             <div
-              v-if="enableStoryChoices && latestChoices && latestChoices.options.length"
+              v-if="effectiveStoryChoices && latestChoices && latestChoices.options.length"
               class="ktrp-reader-choices"
               data-testid="kt-rp-reader-choices"
             >

@@ -13,12 +13,18 @@ import {
 import {
   DEFAULT_MAX_ARCHIVE_BYTES,
   DEFAULT_MAX_CARD_BYTES,
+  PRESENTATION_STYLES,
   base64ToUint8Array,
   collectGreetings,
+  formatPresentationStyleLabel,
+  formatWorldbookIssueLabel,
   normalizeDefaultNarrator,
+  normalizePersonaCatalogSlice,
+  normalizePresentationStyle,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
   readFileAsBase64,
+  resolveDefaultPersonaForLaunch,
   sanitizeDownloadFilename,
   validateCardFile,
 } from "./helpers.js";
@@ -27,6 +33,8 @@ import { CardMediaGallery } from "./CardMediaGallery.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PortraitFrame } from "./PortraitFrame.js";
 import { PortraitRuleEditor } from "./PortraitRuleEditor.js";
+import { StudioNovelBuilder } from "./StudioNovelBuilder.js";
+import { UserPersonaManager } from "./UserPersonaManager.js";
 import { allocateOverlayHostId, openNovelReaderModal } from "./readerState.js";
 import { useRoleplayText } from "./strings.js";
 
@@ -35,8 +43,6 @@ import { useRoleplayText } from "./strings.js";
  * and the standalone Roleplay Studio workspace tab.
  * When `mode === 'tab'`, also exposes Tavern & Novel launch actions via `kt.api.post(...)`.
  */
-const NOVEL_CAST_LIMIT = 32;
-const NOVEL_WORLDBOOK_LIMIT = 8;
 
 function normalizeScriptDependencies(rawScripts) {
   if (!Array.isArray(rawScripts)) return [];
@@ -141,6 +147,8 @@ export const CardLibraryView = {
     PortraitRuleEditor,
     CardMediaGallery,
     NovelReaderModalHost,
+    StudioNovelBuilder,
+    UserPersonaManager,
   },
   props: {
     mode: { type: String, default: "settings" },
@@ -170,6 +178,8 @@ export const CardLibraryView = {
     const savingDefaultWorldbook = ref(false);
     const defaultPresetDraft = ref("");
     const savingDefaultPreset = ref(false);
+    const defaultPersonaDraft = ref("");
+    const savingDefaultPersona = ref(false);
     const savingCardScriptsDefault = ref(false);
     const embeddedInspectorOpen = ref(false);
     const embeddedBook = ref(null);
@@ -196,6 +206,8 @@ export const CardLibraryView = {
     let openingPlanSeq = 0;
 
     // Studio quick-launch state (used in tab mode)
+    const tavernPersonaMode = ref("__default__");
+    const tavernPresentationStyle = ref("interactive");
     const tavernLaunchPlayer = ref("Player");
     const tavernLaunchDesc = ref("");
     const tavernLaunchGreetingIndex = ref(0);
@@ -204,25 +216,7 @@ export const CardLibraryView = {
     const tavernLaunchScriptsMode = ref("__default__");
     const tavernLaunchStoryChoices = ref(true);
     const novelCastIds = ref([]);
-    const novelTitle = ref("");
-    const novelPlayerMode = ref("protagonist");
-    const novelPlayerName = ref(t("novelDefaultPlayerName"));
-    const novelPlayerNameDirty = ref(false);
-    const novelPlayerPersona = ref("");
-    const novelNarratorCardId = ref("__default__");
-    const novelStyleCardId = ref("");
-    const novelLaunchPresetId = ref("__none__");
-    const defaultNarratorRulesExpanded = ref(false);
-    const copyingDefaultNarrator = ref(false);
-    const novelWorldbookIds = ref([]);
-    const novelIncludeCardLore = ref(false);
-    const novelEnableStoryChoices = ref(true);
-    const novelPremise = ref("");
-    const novelSheetHint = ref("");
-    const novelPrologueMode = ref("none");
-    const novelPrologueTitle = ref("");
-    const novelPrologueText = ref("");
-    const novelProloguePrompt = ref("");
+    const novelBuilderRef = ref(null);
     const launchedSession = ref(null);
 
     const state = computed(() => owner.state.value || {});
@@ -270,6 +264,27 @@ export const CardLibraryView = {
     });
     const currentCardDefaultPreset = computed(
       () => presets.value.find((preset) => preset.id === currentCardDefaultPresetId.value) || null,
+    );
+    const personaCatalog = computed(() => normalizePersonaCatalogSlice(state.value));
+    const personas = computed(() => personaCatalog.value.personas);
+    const defaultPersonaId = computed(() => personaCatalog.value.defaultPersonaId);
+    const defaultPersona = computed(
+      () => personas.value.find((persona) => persona.id === defaultPersonaId.value) || null,
+    );
+    const cardPersonaDefaults = computed(() => personaCatalog.value.cardPersonaDefaults);
+    const currentCardDefaultPersonaId = computed(() => {
+      const id = selectedId.value;
+      if (!id) return "";
+      return cardPersonaDefaults.value[id] || "";
+    });
+    const currentCardDefaultPersona = computed(
+      () => personas.value.find((persona) => persona.id === currentCardDefaultPersonaId.value) || null,
+    );
+    const tavernEffectiveDefaultPersona = computed(() =>
+      resolveDefaultPersonaForLaunch(personaCatalog.value, selectedId.value),
+    );
+    const novelEffectiveDefaultPersona = computed(() =>
+      resolveDefaultPersonaForLaunch(personaCatalog.value, ""),
     );
     const embeddedDiagnostics = computed(() =>
       normalizeWorldbookDiagnostics(
@@ -395,10 +410,6 @@ export const CardLibraryView = {
       const fallbackName = selectedCard.value?.name || cards.value[0]?.name || "";
       return t("quickLaunchNovelSelectedHint", { name: fallbackName });
     });
-    const novelCastAtLimit = computed(() => novelCastIds.value.length >= NOVEL_CAST_LIMIT);
-    const novelWorldbooksAtLimit = computed(
-      () => novelWorldbookIds.value.length >= NOVEL_WORLDBOOK_LIMIT,
-    );
     const defaultNarrator = computed(() => {
       const normalized = normalizeDefaultNarrator(state.value.defaultNarrator);
       if (normalized) return normalized;
@@ -412,44 +423,6 @@ export const CardLibraryView = {
       };
     });
 
-    function hasAnyCardTag(card, targetTags) {
-      const tagsList = Array.isArray(card?.tags) ? card.tags : [];
-      const lower = new Set(tagsList.map((tag) => String(tag || "").trim().toLowerCase()));
-      return targetTags.some((target) => lower.has(target));
-    }
-
-    const narratorCardOptions = computed(() => {
-      const tagged = [];
-      const others = [];
-      for (const card of cards.value) {
-        if (hasAnyCardTag(card, ["narrator"])) {
-          tagged.push({
-            id: card.id,
-            label: t("novelNarratorTaggedBadge", { name: card.name }),
-          });
-        } else {
-          others.push({ id: card.id, label: card.name });
-        }
-      }
-      return [...tagged, ...others];
-    });
-
-    const styleCardOptions = computed(() => {
-      const tagged = [];
-      const others = [];
-      for (const card of cards.value) {
-        if (hasAnyCardTag(card, ["style", "prose"])) {
-          tagged.push({
-            id: card.id,
-            label: t("novelStyleTaggedBadge", { name: card.name }),
-          });
-        } else {
-          others.push({ id: card.id, label: card.name });
-        }
-      }
-      return [...tagged, ...others];
-    });
-
     watch(
       cards,
       (list) => {
@@ -457,50 +430,12 @@ export const CardLibraryView = {
           selectedId.value = "";
           detail.value = null;
           novelCastIds.value = [];
-          if (novelNarratorCardId.value !== "__default__" && novelNarratorCardId.value !== "__none__") {
-            novelNarratorCardId.value = "__default__";
-          }
-          novelStyleCardId.value = "";
           return;
         }
         const validIds = new Set(list.map((c) => c.id));
         novelCastIds.value = novelCastIds.value.filter((id) => validIds.has(id));
-        if (
-          novelNarratorCardId.value !== "__default__" &&
-          novelNarratorCardId.value !== "__none__" &&
-          !validIds.has(novelNarratorCardId.value)
-        ) {
-          novelNarratorCardId.value = "__default__";
-        }
-        if (novelStyleCardId.value && !validIds.has(novelStyleCardId.value)) {
-          novelStyleCardId.value = "";
-        }
         if (!list.some((card) => card.id === selectedId.value)) {
           selectedId.value = list[0].id;
-        }
-      },
-      { immediate: true },
-    );
-
-    watch(
-      worldbooks,
-      (list) => {
-        const validIds = new Set(list.map((wb) => wb.id));
-        novelWorldbookIds.value = novelWorldbookIds.value.filter((id) => validIds.has(id));
-      },
-      { immediate: true },
-    );
-
-    watch(
-      presets,
-      (list) => {
-        const validIds = new Set(list.map((preset) => preset.id));
-        if (
-          novelLaunchPresetId.value &&
-          novelLaunchPresetId.value !== "__none__" &&
-          !validIds.has(novelLaunchPresetId.value)
-        ) {
-          novelLaunchPresetId.value = "__none__";
         }
       },
       { immediate: true },
@@ -545,6 +480,41 @@ export const CardLibraryView = {
       [selectedId, currentCardDefaultPresetId],
       ([, defPresetId]) => {
         defaultPresetDraft.value = defPresetId || "";
+      },
+      { immediate: true },
+    );
+
+    watch(
+      [selectedId, currentCardDefaultPersonaId],
+      ([, defPersonaId]) => {
+        defaultPersonaDraft.value = defPersonaId || "";
+      },
+      { immediate: true },
+    );
+
+    watch(
+      personas,
+      (list) => {
+        if (
+          tavernPersonaMode.value !== "__default__" &&
+          tavernPersonaMode.value !== "__custom__" &&
+          !list.some((p) => p.id === tavernPersonaMode.value)
+        ) {
+          tavernPersonaMode.value = "__default__";
+        }
+      },
+    );
+
+    watch(
+      [tavernPersonaMode, selectedId, personas, tavernEffectiveDefaultPersona],
+      ([modeVal, , list, effectiveDefault]) => {
+        if (modeVal === "__custom__") return;
+        const chosen =
+          modeVal === "__default__"
+            ? effectiveDefault
+            : list.find((p) => p.id === modeVal) || null;
+        tavernLaunchPlayer.value = chosen ? chosen.name : "Player";
+        tavernLaunchDesc.value = chosen ? chosen.description : "";
       },
       { immediate: true },
     );
@@ -610,14 +580,15 @@ export const CardLibraryView = {
       }
     }
 
-    watch(
-      () => t("novelDefaultPlayerName"),
-      (nextDefault) => {
-        if (!novelPlayerNameDirty.value) {
-          novelPlayerName.value = nextDefault;
-        }
-      },
-    );
+    function presentationStyleLabel(styleKey) {
+      return formatPresentationStyleLabel(t, styleKey);
+    }
+
+    function onTavernPlayerTextInput() {
+      if (tavernPersonaMode.value !== "__custom__") {
+        tavernPersonaMode.value = "__custom__";
+      }
+    }
 
     function openNovelReaderTab() {
       const sid = launchedSession.value?.kind === "novel" ? launchedSession.value.sessionId : "";
@@ -643,21 +614,8 @@ export const CardLibraryView = {
       return key ? t(key) : msg;
     }
 
-    function worldbookIssueLabel(code, count = 1) {
-      switch (code) {
-        case "unsupported_position":
-          return t("worldbookIssueUnsupportedPosition", { count });
-        case "unsupported_trigger":
-          return t("worldbookIssueUnsupportedTrigger", { count });
-        case "unsupported_key":
-          return t("worldbookIssueUnsupportedKey", { count });
-        case "script_content":
-          return t("worldbookIssueScriptContent", { count });
-        case "invalid_entry":
-          return t("worldbookIssueInvalidEntry", { count });
-        default:
-          return t("worldbookIssueUnknown", { code, count });
-      }
+    function worldbookIssueLabel(code, countArg) {
+      return formatWorldbookIssueLabel(t, code, countArg);
     }
 
     async function saveCardScriptsDefault(nextEnabled) {
@@ -744,6 +702,39 @@ export const CardLibraryView = {
         actionError.value = err?.message || String(err);
       } finally {
         savingDefaultPreset.value = false;
+      }
+    }
+
+    async function applyCatalogMutationState(nextState) {
+      if (nextState && typeof nextState === "object") {
+        owner.state.value = nextState;
+        owner.status.value = "ready";
+        owner.error.value = "";
+        return true;
+      }
+      const refreshed = await owner.refresh();
+      return Boolean(refreshed && owner.status.value === "ready");
+    }
+
+    async function saveCardDefaultPersona() {
+      const card = selectedCard.value;
+      if (!card || busy.value || savingDefaultPersona.value) return;
+      const targetCardId = card.id;
+      const personaId = defaultPersonaDraft.value ? defaultPersonaDraft.value : null;
+      savingDefaultPersona.value = true;
+      actionError.value = "";
+      try {
+        const nextState = await owner.call("set_card_persona_default", {
+          cardId: targetCardId,
+          personaId,
+        });
+        const ok = await applyCatalogMutationState(nextState);
+        if (!ok) return;
+        notify(t("cardDefaultPersonaSavedToast"), "success");
+      } catch (err) {
+        actionError.value = err?.message || String(err);
+      } finally {
+        savingDefaultPersona.value = false;
       }
     }
 
@@ -1283,13 +1274,19 @@ export const CardLibraryView = {
       try {
         const payload = {
           cardId: card.id,
-          player: {
-            name: tavernLaunchPlayer.value.trim() || "Player",
-            description: tavernLaunchDesc.value.trim(),
-          },
           greetingIndex: Number(tavernLaunchGreetingIndex.value) || 0,
           enableStoryChoices: Boolean(tavernLaunchStoryChoices.value),
+          presentationStyle: normalizePresentationStyle(tavernPresentationStyle.value),
         };
+        if (tavernPersonaMode.value === "__custom__") {
+          payload.personaId = null;
+          payload.player = {
+            name: tavernLaunchPlayer.value.trim() || "Player",
+            description: tavernLaunchDesc.value.trim(),
+          };
+        } else if (tavernPersonaMode.value && tavernPersonaMode.value !== "__default__") {
+          payload.personaId = tavernPersonaMode.value;
+        }
         if (tavernLaunchWorldbookMode.value === "__none__") {
           payload.worldbookId = null;
         } else if (
@@ -1327,80 +1324,23 @@ export const CardLibraryView = {
       }
     }
 
-    function toggleNovelCast(cardId) {
-      const idx = novelCastIds.value.indexOf(cardId);
-      if (idx >= 0) {
-        novelCastIds.value.splice(idx, 1);
-      } else if (novelCastIds.value.length < NOVEL_CAST_LIMIT) {
-        novelCastIds.value.push(cardId);
+    async function handleCopiedNarrator(res) {
+      if (res?.state && typeof res.state === "object") {
+        owner.state.value = res.state;
+        owner.status.value = "ready";
+        owner.error.value = "";
+      } else {
+        await owner.refresh();
       }
+      portraitRevision.value += 1;
+      if (res?.card?.id) {
+        selectedId.value = res.card.id;
+      }
+      notify(t("novelCopiedDefaultNarratorToast"), "success");
     }
 
-    function toggleNovelWorldbook(bookId) {
-      const idx = novelWorldbookIds.value.indexOf(bookId);
-      if (idx >= 0) {
-        novelWorldbookIds.value.splice(idx, 1);
-      } else if (novelWorldbookIds.value.length < NOVEL_WORLDBOOK_LIMIT) {
-        novelWorldbookIds.value.push(bookId);
-      }
-    }
-
-    function buildNovelLaunchPayload(cardIds) {
-      const resolvedName = novelTitle.value.trim() || t("novelDefaultTitle");
-      const modeValue = novelPlayerMode.value === "director" ? "director" : "protagonist";
-      const payload = {
-        cardIds: [...cardIds],
-        name: resolvedName,
-        narratorCardId: novelNarratorCardId.value || "__default__",
-        worldbookIds: [...novelWorldbookIds.value],
-        includeCardLore: Boolean(novelIncludeCardLore.value),
-        enableStoryChoices: Boolean(novelEnableStoryChoices.value),
-        playerMode: modeValue,
-        playerName: modeValue === "protagonist" ? novelPlayerName.value.trim() || "Player" : "Player",
-        playerPersona: modeValue === "protagonist" ? novelPlayerPersona.value.trim() : "",
-        premise: novelPremise.value.trim(),
-        sheetHint: novelSheetHint.value.trim(),
-        prologueTitle: novelPrologueMode.value === "static" ? novelPrologueTitle.value.trim() : "",
-        prologueText: novelPrologueMode.value === "static" ? novelPrologueText.value.trim() : "",
-        prologuePrompt: novelPrologueMode.value === "prompt" ? novelProloguePrompt.value.trim() : "",
-      };
-      if (novelStyleCardId.value) {
-        payload.styleCardId = novelStyleCardId.value;
-      }
-      if (novelLaunchPresetId.value && novelLaunchPresetId.value !== "__none__") {
-        payload.presetId = novelLaunchPresetId.value;
-      }
-      return payload;
-    }
-
-    async function copyDefaultNarrator() {
-      if (busy.value || copyingDefaultNarrator.value) return;
-      copyingDefaultNarrator.value = true;
-      actionError.value = "";
-      try {
-        const res = await owner.call("copy_default_narrator", {});
-        if (res?.state && typeof res.state === "object") {
-          owner.state.value = res.state;
-          owner.status.value = "ready";
-          owner.error.value = "";
-        } else {
-          await owner.refresh();
-        }
-        portraitRevision.value += 1;
-        if (res?.card?.id) {
-          selectedId.value = res.card.id;
-        }
-        notify(t("novelCopiedDefaultNarratorToast"), "success");
-      } catch (err) {
-        actionError.value = err?.message || String(err);
-      } finally {
-        copyingDefaultNarrator.value = false;
-      }
-    }
-
-    async function launchNovelWithIds(cardIds) {
-      if (!cardIds.length || busy.value) return;
-      const payload = buildNovelLaunchPayload(cardIds);
+    async function launchNovelWithPayload(payload) {
+      if (!payload || busy.value) return;
       busy.value = true;
       actionError.value = "";
       try {
@@ -1427,18 +1367,12 @@ export const CardLibraryView = {
       }
     }
 
-    async function launchNovelFromCast() {
-      await launchNovelWithIds(novelCastIds.value);
-    }
-
-    async function launchNovelQuick() {
-      if (novelCastIds.value.length) {
-        await launchNovelWithIds(novelCastIds.value);
-        return;
-      }
-      const fallbackId = selectedCard.value?.id || cards.value[0]?.id;
-      if (fallbackId) {
-        await launchNovelWithIds([fallbackId]);
+    function launchNovelQuick() {
+      const targetIds = novelCastIds.value.length
+        ? novelCastIds.value
+        : [selectedCard.value?.id || cards.value[0]?.id].filter(Boolean);
+      if (targetIds.length) {
+        novelBuilderRef.value?.launchWithCardIds(targetIds);
       }
     }
 
@@ -1499,6 +1433,21 @@ export const CardLibraryView = {
       currentCardDefaultPreset,
       defaultPresetDraft,
       savingDefaultPreset,
+      personas,
+      defaultPersonaId,
+      defaultPersona,
+      cardPersonaDefaults,
+      currentCardDefaultPersonaId,
+      currentCardDefaultPersona,
+      defaultPersonaDraft,
+      savingDefaultPersona,
+      applyCatalogMutationState,
+      tavernEffectiveDefaultPersona,
+      novelEffectiveDefaultPersona,
+      presentationStyleOptions: PRESENTATION_STYLES,
+      presentationStyleLabel,
+      onTavernPlayerTextInput,
+      saveCardDefaultPersona,
       cardScriptsDefault,
       savingCardScriptsDefault,
       saveCardScriptsDefault,
@@ -1573,6 +1522,8 @@ export const CardLibraryView = {
       handleFileChange,
       removeSelectedCard,
       refreshLibrary,
+      tavernPersonaMode,
+      tavernPresentationStyle,
       tavernLaunchPlayer,
       tavernLaunchDesc,
       tavernLaunchGreetingIndex,
@@ -1581,39 +1532,13 @@ export const CardLibraryView = {
       tavernLaunchScriptsMode,
       tavernLaunchStoryChoices,
       novelCastIds,
-      novelCastLimit: NOVEL_CAST_LIMIT,
-      novelWorldbookLimit: NOVEL_WORLDBOOK_LIMIT,
-      novelCastAtLimit,
-      novelWorldbooksAtLimit,
+      novelBuilderRef,
       quickLaunchNovelHint,
-      novelTitle,
-      novelPlayerMode,
-      novelPlayerName,
-      novelPlayerNameDirty,
-      novelPlayerPersona,
-      novelNarratorCardId,
-      novelStyleCardId,
-      novelLaunchPresetId,
       defaultNarrator,
-      defaultNarratorRulesExpanded,
-      copyingDefaultNarrator,
-      narratorCardOptions,
-      styleCardOptions,
-      copyDefaultNarrator,
-      novelWorldbookIds,
-      novelIncludeCardLore,
-      novelEnableStoryChoices,
-      novelPremise,
-      novelSheetHint,
-      novelPrologueMode,
-      novelPrologueTitle,
-      novelPrologueText,
-      novelProloguePrompt,
       launchedSession,
       launchTavernFromCard,
-      toggleNovelCast,
-      toggleNovelWorldbook,
-      launchNovelFromCast,
+      handleCopiedNarrator,
+      launchNovelWithPayload,
       launchNovelQuick,
       openSessionTab,
     };
@@ -2034,6 +1959,14 @@ export const CardLibraryView = {
             </div>
           </div>
 
+          <UserPersonaManager
+            :personas="personas"
+            :default-persona="defaultPersona"
+            :busy="busy"
+            @catalog-state="applyCatalogMutationState"
+            @action-error="actionError = $event"
+          />
+
           <div
             v-if="props.mode === 'tab' && cards.length"
             class="ktrp-quick-launch-bar"
@@ -2337,6 +2270,51 @@ export const CardLibraryView = {
                     @click="saveCardDefaultPreset"
                   >
                     {{ t('cardDefaultPresetSaveBtn') }}
+                  </ActionButton>
+                </div>
+              </div>
+
+              <div
+                class="ktrp-card-box"
+                data-testid="kt-rp-card-default-persona"
+              >
+                <div class="ktrp-row-between">
+                  <div>
+                    <h4>{{ t('cardDefaultPersonaTitle') }}</h4>
+                    <p class="ktrp-muted">{{ t('cardDefaultPersonaHint') }}</p>
+                  </div>
+                  <span
+                    v-if="currentCardDefaultPersona"
+                    class="ktrp-chip ktrp-chip--accent"
+                    data-testid="kt-rp-card-default-persona-current"
+                  >
+                    {{ currentCardDefaultPersona.name }}
+                  </span>
+                </div>
+                <div class="ktrp-row-between">
+                  <select
+                    v-model="defaultPersonaDraft"
+                    class="ktrp-select"
+                    :disabled="busy || savingDefaultPersona"
+                    data-testid="kt-rp-card-default-persona-select"
+                  >
+                    <option value="">{{ t('cardDefaultPersonaNone') }}</option>
+                    <option
+                      v-for="persona in personas"
+                      :key="persona.id"
+                      :value="persona.id"
+                    >
+                      {{ persona.isDefault ? t('personaDefaultOptionLabel', { name: persona.name }) : persona.name }}
+                    </option>
+                  </select>
+                  <ActionButton
+                    size="sm"
+                    variant="primary"
+                    :disabled="busy || savingDefaultPersona"
+                    data-testid="kt-rp-card-default-persona-save-btn"
+                    @click="saveCardDefaultPersona"
+                  >
+                    {{ t('cardDefaultPersonaSaveBtn') }}
                   </ActionButton>
                 </div>
               </div>
@@ -3116,6 +3094,31 @@ export const CardLibraryView = {
                   <h4>{{ t('studioLaunchTavernTitle') }}</h4>
                   <p class="ktrp-muted">{{ t('tavernSetupHint') }}</p>
                   <div class="ktrp-field-block">
+                    <label class="ktrp-label" for="ktrp-studio-persona-select">{{ t('userPersonaSelectLabel') }}</label>
+                    <select
+                      id="ktrp-studio-persona-select"
+                      v-model="tavernPersonaMode"
+                      class="ktrp-select"
+                      data-testid="kt-rp-studio-persona-select"
+                    >
+                      <option value="__default__">
+                        {{
+                          tavernEffectiveDefaultPersona
+                            ? t('sessionPersonaFollowDefault', { name: tavernEffectiveDefaultPersona.name })
+                            : t('sessionPersonaFollowDefaultNone')
+                        }}
+                      </option>
+                      <option value="__custom__">{{ t('sessionPersonaCustomOption') }}</option>
+                      <option
+                        v-for="persona in personas"
+                        :key="'tavern-persona-' + persona.id"
+                        :value="persona.id"
+                      >
+                        {{ persona.isDefault ? t('personaDefaultOptionLabel', { name: persona.name }) : persona.name }}
+                      </option>
+                    </select>
+                  </div>
+                  <div class="ktrp-field-block">
                     <label class="ktrp-label" for="ktrp-studio-player-name">{{ t('playerName') }}</label>
                     <input
                       id="ktrp-studio-player-name"
@@ -3123,6 +3126,7 @@ export const CardLibraryView = {
                       type="text"
                       class="ktrp-input"
                       data-testid="kt-rp-studio-player-name"
+                      @input="onTavernPlayerTextInput"
                     />
                   </div>
                   <div class="ktrp-field-block">
@@ -3133,7 +3137,33 @@ export const CardLibraryView = {
                       rows="2"
                       class="ktrp-textarea"
                       data-testid="kt-rp-studio-player-desc"
+                      @input="onTavernPlayerTextInput"
                     />
+                  </div>
+                  <div class="ktrp-field-block">
+                    <span class="ktrp-label">{{ t('presentationStyleLabel') }}</span>
+                    <div
+                      class="ktrp-style-switch"
+                      role="group"
+                      :aria-label="t('presentationStyleLabel')"
+                      data-testid="kt-rp-studio-tavern-presentation-style"
+                    >
+                      <button
+                        v-for="styleKey in presentationStyleOptions"
+                        :key="styleKey"
+                        type="button"
+                        class="ktrp-style-btn"
+                        :class="{ 'is-active': tavernPresentationStyle === styleKey }"
+                        :aria-pressed="String(tavernPresentationStyle === styleKey)"
+                        :data-testid="'kt-rp-studio-tavern-style-' + styleKey"
+                        @click="tavernPresentationStyle = styleKey"
+                      >
+                        {{ presentationStyleLabel(styleKey) }}
+                      </button>
+                    </div>
+                    <p v-if="tavernPresentationStyle === 'prose'" class="ktrp-muted">
+                      {{ t('presentationStyleProseHint') }}
+                    </p>
                   </div>
                   <div v-if="greetings.length" class="ktrp-field-block">
                     <label class="ktrp-label" for="ktrp-studio-greeting-select">{{ t('greetingSelect') }}</label>
@@ -3248,341 +3278,22 @@ export const CardLibraryView = {
           </div>
         </div>
 
-        <div v-if="props.mode === 'tab' && cards.length" class="ktrp-card-box" data-testid="kt-rp-studio-novel-builder">
-          <div class="ktrp-row-between">
-            <div>
-              <h4>{{ t('studioLaunchNovelTitle') }}</h4>
-              <p class="ktrp-muted">{{ t('studioLaunchNovelHint', { max: novelCastLimit }) }}</p>
-            </div>
-            <span class="ktrp-chip" :class="{ 'ktrp-chip--accent': novelCastAtLimit }" data-testid="kt-rp-novel-cast-count">
-              {{ t('studioNovelSelectedCount', { count: novelCastIds.length, max: novelCastLimit }) }}
-            </span>
-          </div>
-          <p v-if="novelCastAtLimit" class="ktrp-muted" data-testid="kt-rp-novel-cast-limit-hint">
-            {{ t('studioNovelLimitReached', { max: novelCastLimit }) }}
-          </p>
-
-          <div class="ktrp-form-grid">
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-studio-novel-name">{{ t('studioNovelNameLabel') }}</label>
-              <input
-                id="ktrp-studio-novel-name"
-                v-model="novelTitle"
-                type="text"
-                class="ktrp-input"
-                :placeholder="t('novelDefaultTitle')"
-                data-testid="kt-rp-studio-novel-name"
-              />
-            </div>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-player-mode">{{ t('novelPlayerModeLabel') }}</label>
-              <select
-                id="ktrp-novel-player-mode"
-                v-model="novelPlayerMode"
-                class="ktrp-select"
-                data-testid="kt-rp-novel-player-mode"
-              >
-                <option value="protagonist">{{ t('novelPlayerModeProtagonist') }}</option>
-                <option value="director">{{ t('novelPlayerModeDirector') }}</option>
-              </select>
-            </div>
-          </div>
-
-          <div v-if="novelPlayerMode === 'protagonist'" class="ktrp-sub-card" data-testid="kt-rp-novel-protagonist-fields">
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-player-name">{{ t('novelPlayerNameLabel') }}</label>
-              <input
-                id="ktrp-novel-player-name"
-                v-model="novelPlayerName"
-                type="text"
-                class="ktrp-input"
-                maxlength="80"
-                :placeholder="t('novelDefaultPlayerName')"
-                data-testid="kt-rp-novel-player-name"
-                @input="novelPlayerNameDirty = true"
-              />
-            </div>
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-player-persona">{{ t('novelPlayerPersonaLabel') }}</label>
-              <textarea
-                id="ktrp-novel-player-persona"
-                v-model="novelPlayerPersona"
-                rows="2"
-                class="ktrp-textarea"
-                maxlength="4000"
-                :placeholder="t('novelPlayerPersonaPlaceholder')"
-                data-testid="kt-rp-novel-player-persona"
-              />
-            </div>
-          </div>
-
-          <div class="ktrp-field-block">
-            <span class="ktrp-label">{{ t('novelCastTitle') }}</span>
-            <div class="ktrp-cast-picker">
-              <label
-                v-for="card in cards"
-                :key="card.id"
-                class="ktrp-cast-check"
-                :class="{ 'is-disabled': novelCastAtLimit && !novelCastIds.includes(card.id) }"
-                :data-testid="'kt-rp-novel-pick-' + card.id"
-              >
-                <input
-                  type="checkbox"
-                  :checked="novelCastIds.includes(card.id)"
-                  :disabled="novelCastAtLimit && !novelCastIds.includes(card.id)"
-                  @change="toggleNovelCast(card.id)"
-                />
-                <span>{{ card.name }}</span>
-              </label>
-            </div>
-            <p class="ktrp-muted" data-testid="kt-rp-novel-first-mes-note">
-              {{ t('novelFirstMesIgnoredNote') }}
-            </p>
-          </div>
-
-          <div class="ktrp-form-grid">
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-narrator-card">{{ t('novelNarratorLabel') }}</label>
-              <select
-                id="ktrp-novel-narrator-card"
-                v-model="novelNarratorCardId"
-                class="ktrp-select"
-                data-testid="kt-rp-novel-narrator-card"
-              >
-                <option value="__default__">{{ t('novelNarratorDefaultOption') }}</option>
-                <option value="__none__">{{ t('novelNarratorNoneOption') }}</option>
-                <option v-for="item in narratorCardOptions" :key="'narr-' + item.id" :value="item.id">
-                  {{ item.label }}
-                </option>
-              </select>
-            </div>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-style-card">{{ t('novelStyleCardLabel') }}</label>
-              <select
-                id="ktrp-novel-style-card"
-                v-model="novelStyleCardId"
-                class="ktrp-select"
-                data-testid="kt-rp-novel-style-card"
-              >
-                <option value="">{{ t('novelStyleCardNoneOption') }}</option>
-                <option v-for="item in styleCardOptions" :key="'style-' + item.id" :value="item.id">
-                  {{ item.label }}
-                </option>
-              </select>
-            </div>
-          </div>
-
-          <div class="ktrp-field-block">
-            <label class="ktrp-label" for="ktrp-novel-preset-select">{{ t('novelPresetLaunchLabel') }}</label>
-            <select
-              id="ktrp-novel-preset-select"
-              v-model="novelLaunchPresetId"
-              class="ktrp-select"
-              data-testid="kt-rp-novel-preset-select"
-            >
-              <option value="__none__">{{ t('novelPresetNoneOption') }}</option>
-              <option
-                v-for="preset in presets"
-                :key="'novel-preset-' + preset.id"
-                :value="preset.id"
-              >
-                {{ preset.builtIn ? t('presetBuiltInOptionLabel', { name: preset.name }) : preset.name }}
-              </option>
-            </select>
-          </div>
-
-          <div
-            v-if="novelNarratorCardId === '__default__'"
-            class="ktrp-sub-card ktrp-default-narrator-card"
-            data-testid="kt-rp-default-narrator-preview"
-          >
-            <div class="ktrp-default-narrator-head">
-              <img
-                :src="defaultNarrator.portraitUrl"
-                :alt="defaultNarrator.name"
-                class="ktrp-narrator-thumb"
-                data-testid="kt-rp-default-narrator-thumb"
-              />
-              <div class="ktrp-default-narrator-meta">
-                <div class="ktrp-row-between">
-                  <strong>{{ defaultNarrator.name }}</strong>
-                  <div class="ktrp-inline-actions">
-                    <ActionButton
-                      v-if="defaultNarrator.description || defaultNarrator.personality || defaultNarrator.examples"
-                      size="sm"
-                      variant="ghost"
-                      :aria-expanded="String(defaultNarratorRulesExpanded)"
-                      data-testid="kt-rp-default-narrator-rules-toggle"
-                      @click="defaultNarratorRulesExpanded = !defaultNarratorRulesExpanded"
-                    >
-                      {{ defaultNarratorRulesExpanded ? t('novelDefaultNarratorCollapseBtn') : t('novelDefaultNarratorExpandBtn') }}
-                    </ActionButton>
-                    <ActionButton
-                      size="sm"
-                      :disabled="busy || copyingDefaultNarrator"
-                      data-testid="kt-rp-copy-default-narrator"
-                      @click="copyDefaultNarrator"
-                    >
-                      {{ copyingDefaultNarrator ? t('novelCopyingDefaultNarratorBtn') : t('novelCopyDefaultNarratorBtn') }}
-                    </ActionButton>
-                  </div>
-                </div>
-                <p v-if="defaultNarrator.description && !defaultNarratorRulesExpanded" class="ktrp-muted ktrp-narrator-summary">
-                  {{ defaultNarrator.description }}
-                </p>
-              </div>
-            </div>
-            <div
-              v-if="defaultNarratorRulesExpanded"
-              class="ktrp-stack"
-              data-testid="kt-rp-default-narrator-rules"
-            >
-              <p v-if="defaultNarrator.description" class="ktrp-muted ktrp-pre">{{ defaultNarrator.description }}</p>
-              <p v-if="defaultNarrator.personality" class="ktrp-muted ktrp-pre">{{ defaultNarrator.personality }}</p>
-              <pre v-if="defaultNarrator.examples" class="ktrp-quote-box ktrp-pre">{{ defaultNarrator.examples }}</pre>
-            </div>
-          </div>
-
-          <div class="ktrp-field-block">
-            <span class="ktrp-label">{{ t('novelWorldbooksLabel', { max: novelWorldbookLimit }) }}</span>
-            <div
-              v-if="worldbooks.length"
-              class="ktrp-cast-picker"
-              data-testid="kt-rp-novel-worldbooks"
-            >
-              <label
-                v-for="wb in worldbooks"
-                :key="wb.id"
-                class="ktrp-cast-check"
-                :class="{ 'is-disabled': novelWorldbooksAtLimit && !novelWorldbookIds.includes(wb.id) }"
-              >
-                <input
-                  type="checkbox"
-                  :checked="novelWorldbookIds.includes(wb.id)"
-                  :disabled="novelWorldbooksAtLimit && !novelWorldbookIds.includes(wb.id)"
-                  :data-testid="'kt-rp-novel-worldbook-' + wb.id"
-                  @change="toggleNovelWorldbook(wb.id)"
-                />
-                <span>{{ wb.name }} ({{ wb.supportedEntries }}/{{ wb.totalEntries }})</span>
-              </label>
-            </div>
-            <p v-else class="ktrp-muted" data-testid="kt-rp-novel-worldbooks">
-              {{ t('novelWorldbooksEmpty') }}
-            </p>
-            <label class="ktrp-mvu-option">
-              <input
-                v-model="novelIncludeCardLore"
-                type="checkbox"
-                data-testid="kt-rp-novel-include-card-lore"
-              />
-              <span>{{ t('novelIncludeCardLoreLabel') }}</span>
-            </label>
-            <label class="ktrp-mvu-option">
-              <input
-                v-model="novelEnableStoryChoices"
-                type="checkbox"
-                data-testid="kt-rp-novel-story-choices-toggle"
-              />
-              <span>{{ t('storyChoicesEnableLabel') }}</span>
-            </label>
-          </div>
-
-          <div class="ktrp-field-block">
-            <label class="ktrp-label" for="ktrp-novel-premise">{{ t('novelPremiseLabel') }}</label>
-            <textarea
-              id="ktrp-novel-premise"
-              v-model="novelPremise"
-              rows="2"
-              class="ktrp-textarea"
-              maxlength="8000"
-              :placeholder="t('novelPremisePlaceholder')"
-              data-testid="kt-rp-novel-premise"
-            />
-          </div>
-
-          <div class="ktrp-field-block">
-            <label class="ktrp-label" for="ktrp-novel-sheet-hint">{{ t('novelSheetHintLabel') }}</label>
-            <input
-              id="ktrp-novel-sheet-hint"
-              v-model="novelSheetHint"
-              type="text"
-              class="ktrp-input"
-              maxlength="1000"
-              :placeholder="t('novelSheetHintPlaceholder')"
-              data-testid="kt-rp-novel-sheet-hint"
-            />
-          </div>
-
-          <div class="ktrp-field-block">
-            <label class="ktrp-label" for="ktrp-novel-prologue-mode">{{ t('novelPrologueModeLabel') }}</label>
-            <select
-              id="ktrp-novel-prologue-mode"
-              v-model="novelPrologueMode"
-              class="ktrp-select"
-              data-testid="kt-rp-novel-prologue-mode"
-            >
-              <option value="none">{{ t('novelPrologueNone') }}</option>
-              <option value="static">{{ t('novelPrologueStatic') }}</option>
-              <option value="prompt">{{ t('novelProloguePrompt') }}</option>
-            </select>
-          </div>
-
-          <div v-if="novelPrologueMode === 'static'" class="ktrp-sub-card" data-testid="kt-rp-novel-prologue-static">
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-prologue-title">{{ t('novelPrologueTitleLabel') }}</label>
-              <input
-                id="ktrp-novel-prologue-title"
-                v-model="novelPrologueTitle"
-                type="text"
-                class="ktrp-input"
-                maxlength="200"
-                :placeholder="t('novelPrologueTitleDefault')"
-                data-testid="kt-rp-novel-prologue-title"
-              />
-            </div>
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-prologue-text">{{ t('novelPrologueTextLabel') }}</label>
-              <textarea
-                id="ktrp-novel-prologue-text"
-                v-model="novelPrologueText"
-                rows="4"
-                class="ktrp-textarea"
-                maxlength="20000"
-                :placeholder="t('novelPrologueTextPlaceholder')"
-                data-testid="kt-rp-novel-prologue-text"
-              />
-            </div>
-          </div>
-
-          <div v-else-if="novelPrologueMode === 'prompt'" class="ktrp-sub-card" data-testid="kt-rp-novel-prologue-prompt-box">
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-novel-prologue-prompt">{{ t('novelProloguePromptLabel') }}</label>
-              <textarea
-                id="ktrp-novel-prologue-prompt"
-                v-model="novelProloguePrompt"
-                rows="3"
-                class="ktrp-textarea"
-                maxlength="4000"
-                :placeholder="t('novelProloguePromptPlaceholder')"
-                data-testid="kt-rp-novel-prologue-prompt"
-              />
-            </div>
-          </div>
-
-          <div class="ktrp-row-end">
-            <ActionButton
-              variant="primary"
-              size="sm"
-              :disabled="busy || !novelCastIds.length"
-              data-testid="kt-rp-studio-launch-novel-btn"
-              @click="launchNovelFromCast"
-            >
-              {{ t('studioLaunchNovelBtn') }}
-            </ActionButton>
-          </div>
-        </div>
+        <StudioNovelBuilder
+          v-if="props.mode === 'tab' && cards.length"
+          ref="novelBuilderRef"
+          :cards="cards"
+          :worldbooks="worldbooks"
+          :presets="presets"
+          :personas="personas"
+          :default-persona="novelEffectiveDefaultPersona"
+          :default-narrator="defaultNarrator"
+          :cast-ids="novelCastIds"
+          :busy="busy"
+          @update:cast-ids="novelCastIds = $event"
+          @launch-novel="launchNovelWithPayload"
+          @copied-narrator="handleCopiedNarrator"
+          @action-error="actionError = $event"
+        />
 
         <SettingsGroup :title="t('usageGuideTitle')">
           <SettingsRow :title="t('modePersona')" :hint="t('usageGuidePersona')" />

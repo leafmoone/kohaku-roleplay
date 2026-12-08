@@ -279,6 +279,7 @@ export const PresetControls = {
     const canTogglePrefill = computed(
       () => runtimeOptions.value.allowPrefill || hasPrefillContent.value,
     );
+    const canToggleSquash = computed(() => Boolean(normalizedPreset.value));
     const isBuiltInPreset = computed(() => {
       const pid = normalizedPreset.value?.presetId || "";
       if (!pid) return false;
@@ -569,6 +570,7 @@ export const PresetControls = {
       canToggleRegex,
       canToggleDisplayRegex,
       canTogglePrefill,
+      canToggleSquash,
       isBuiltInPreset,
       hasSystemBlocks,
       isPureTavernZeroTool,
@@ -883,6 +885,21 @@ export const PresetControls = {
                 <span class="ktrp-preset-btn-dot" aria-hidden="true" />
                 <span>{{ t('presetOptAllowSystemRole') }}</span>
               </button>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.squashMessages)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.squashMessages }"
+                :disabled="disabled || mutating || !canToggleSquash"
+                data-testid="kt-rp-preset-opt-squash"
+                data-test="preset-opt-squash"
+                @click="toggleRuntimeOption('squashMessages')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptSquashMessages') }}</span>
+              </button>
             </div>
 
             <div
@@ -954,6 +971,9 @@ export const PresetControls = {
               </p>
               <p v-else class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptSystemRoleResetHint') }}
+              </p>
+              <p class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSquashHint') }}
               </p>
             </div>
           </div>
