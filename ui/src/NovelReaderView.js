@@ -23,6 +23,7 @@ import {
   resolveSessionPresetRevision,
   sanitizeDownloadFilename,
   shouldApplyPresetStateReply,
+  splitNovelProseParagraphs,
   splitParagraphSegments,
   utf16OffsetToCodePoint,
   validateMediaImageFile,
@@ -204,6 +205,8 @@ export const NovelReaderView = {
     const worldbookLoading = ref(false);
     const worldbookError = ref("");
     const presetPopoverOpen = ref(false);
+    const rawEditMode = ref(false);
+    const displayRegexBusy = ref(false);
 
     // Mode 1 Selection Studio & Latest-Scene Rewrite/Variant state.
     const selectionLock = ref(null);
@@ -232,6 +235,7 @@ export const NovelReaderView = {
     let worldbookSeq = 0;
     let revisionSeq = 0;
     let choicesToggleSeq = 0;
+    let displayRegexToggleSeq = 0;
     let ownerSocket = null;
     let socketSessionId = "";
     let socketCreatureId = "";
@@ -353,6 +357,7 @@ export const NovelReaderView = {
         confirmedStateSeq += 1;
         stateFetchSeq += 1;
         stateMutationSeq += 1;
+        rawEditMode.value = false;
         directAuthoritativeState.value =
           !targetOverrideMismatch.value && owner.state.value?.mode === "novel"
             ? owner.state.value
@@ -437,6 +442,11 @@ export const NovelReaderView = {
     const novelView = computed(() => projectNovelView(activeRawState.value));
     const runtimeActive = computed(() => isRoleplayRuntimeActive(activeRawState.value));
     const chapters = computed(() => novelView.value.chapters);
+    const applyDisplayRegex = computed(() => novelView.value.applyDisplayRegex !== false);
+    const displayRegexCount = computed(() => novelView.value.displayRegexCount || 0);
+    const hasFormattedChapter = computed(() =>
+      chapters.value.some((ch) => typeof ch.displayProse === "string"),
+    );
     const revision = computed(() => novelView.value.revision);
     const latestChapter = computed(() =>
       chapters.value.length ? chapters.value[chapters.value.length - 1] : null,
@@ -608,6 +618,38 @@ export const NovelReaderView = {
       }
     });
 
+    watch(
+      () => [rawEditMode.value, applyDisplayRegex.value],
+      () => {
+        const lock = selectionLock.value;
+        if (!lock) return;
+        const lockedChapter = chapters.value.find((c) => c.number === lock.number);
+        if (!lockedChapter || isChapterFormatted(lockedChapter)) {
+          clearSelectionStudio();
+        }
+      },
+    );
+
+    function isChapterFormatted(chapter) {
+      return Boolean(
+        chapter &&
+          applyDisplayRegex.value &&
+          !rawEditMode.value &&
+          typeof chapter.displayProse === "string",
+      );
+    }
+
+    function formattedChapterParagraphs(chapter) {
+      if (!chapter || typeof chapter.displayProse !== "string") return [];
+      const paras = splitNovelProseParagraphs(chapter.displayProse);
+      if (paras.length) return paras;
+      return chapter.displayProse.trim() ? [chapter.displayProse] : [];
+    }
+
+    function setRawEditMode(nextRaw) {
+      rawEditMode.value = Boolean(nextRaw);
+    }
+
     function chapterParagraphs(chapter) {
       return buildOffsetParagraphs(chapter.cleanProse || chapter.prose || "");
     }
@@ -647,7 +689,7 @@ export const NovelReaderView = {
     function lockSelectionSpan(chapterNumber, start, end) {
       if (composerLocked.value || !runtimeActive.value) return false;
       const chapter = chapters.value.find((c) => c.number === chapterNumber);
-      if (!chapter) return false;
+      if (!chapter || isChapterFormatted(chapter)) return false;
       const cleanProse = chapter.cleanProse || chapter.prose || "";
       const lo = Math.max(0, Math.min(start, end));
       const hi = Math.min(cleanProse.length, Math.max(start, end));
@@ -679,6 +721,8 @@ export const NovelReaderView = {
       for (const articleEl of articles) {
         const chNum = Number(articleEl.getAttribute("data-chapter-number"));
         if (!Number.isInteger(chNum)) continue;
+        const targetChapter = chapters.value.find((c) => c.number === chNum);
+        if (isChapterFormatted(targetChapter)) continue;
         const span = resolveArticleSelectionRange(articleEl, range);
         if (span) {
           matches.push({ chNum, start: span.start, end: span.end, articleEl });
@@ -1418,6 +1462,7 @@ export const NovelReaderView = {
       rewriteDrawerOpen.value = false;
       rewriteError.value = "";
       presetPopoverOpen.value = false;
+      rawEditMode.value = false;
       if (nextCid) {
         connectOwnerSocket(nextId, nextCid);
       } else {
@@ -1752,6 +1797,26 @@ export const NovelReaderView = {
       }
     }
 
+    async function toggleDisplayRegex() {
+      if (unmounted || displayRegexBusy.value || !novelView.value.active) return;
+      const seq = ++displayRegexToggleSeq;
+      displayRegexBusy.value = true;
+      actionError.value = "";
+      try {
+        await callNovelOwner("set_display_regex", {
+          enabled: !applyDisplayRegex.value,
+        });
+      } catch (err) {
+        if (!unmounted && seq === displayRegexToggleSeq) {
+          actionError.value = err?.response?.data?.detail?.message || err?.message || String(err);
+        }
+      } finally {
+        if (!unmounted && seq === displayRegexToggleSeq) {
+          displayRegexBusy.value = false;
+        }
+      }
+    }
+
     async function resumePendingScene() {
       const pending = novelView.value.pendingScene;
       if (unmounted || !pending || resumingScene.value) return;
@@ -1912,6 +1977,11 @@ export const NovelReaderView = {
       displayedChapters,
       latestChoices,
       enableStoryChoices,
+      applyDisplayRegex,
+      displayRegexCount,
+      hasFormattedChapter,
+      rawEditMode,
+      displayRegexBusy,
       choicesCollapsed,
       storyChoicesBusy,
       composerLocked,
@@ -1943,6 +2013,9 @@ export const NovelReaderView = {
       mutatingRevision,
       rewriteError,
       chapterParagraphs,
+      isChapterFormatted,
+      formattedChapterParagraphs,
+      setRawEditMode,
       paragraphSegments,
       isRevisionChapter,
       activeVariantIdForChapter,
@@ -1969,6 +2042,7 @@ export const NovelReaderView = {
       choicePreviewText,
       prefillChoice,
       toggleStoryChoices,
+      toggleDisplayRegex,
       resumePendingScene,
       triggerChapterCgUpload,
       handleCgFileChange,
@@ -2125,6 +2199,51 @@ export const NovelReaderView = {
               {{ t('novelReaderFontInc') }}
             </button>
           </div>
+
+          <div
+            v-if="novelView.active && ((applyDisplayRegex && hasFormattedChapter) || rawEditMode)"
+            class="ktrp-reader-seg"
+            role="group"
+            :aria-label="t('novelReaderDisplayModeLabel')"
+            data-testid="kt-rp-reader-display-mode"
+          >
+            <button
+              type="button"
+              class="ktrp-reader-seg-btn"
+              :class="{ 'is-active': !rawEditMode }"
+              :aria-pressed="String(!rawEditMode)"
+              data-testid="kt-rp-reader-mode-formatted"
+              @click="setRawEditMode(false)"
+            >
+              {{ t('novelReaderModeFormatted') }}
+            </button>
+            <button
+              type="button"
+              class="ktrp-reader-seg-btn"
+              :class="{ 'is-active': rawEditMode }"
+              :aria-pressed="String(rawEditMode)"
+              data-testid="kt-rp-reader-mode-raw"
+              @click="setRawEditMode(true)"
+            >
+              {{ t('novelReaderModeRawEdit') }}
+            </button>
+          </div>
+
+          <ActionButton
+            v-if="displayRegexCount > 0"
+            size="sm"
+            :variant="applyDisplayRegex ? 'secondary' : 'ghost'"
+            :aria-pressed="String(applyDisplayRegex)"
+            :disabled="!novelView.active || displayRegexBusy"
+            data-testid="kt-rp-reader-display-regex-toggle"
+            @click="toggleDisplayRegex"
+          >
+            {{
+              applyDisplayRegex
+                ? t('displayRegexStatusOn', { count: displayRegexCount })
+                : t('displayRegexStatusOff', { count: displayRegexCount })
+            }}
+          </ActionButton>
 
           <ActionButton
             size="sm"
@@ -2477,6 +2596,13 @@ export const NovelReaderView = {
                       <h2 class="ktrp-reader-chapter-title">{{ chapterHeadingLabel(ch) }}</h2>
                     </div>
                     <div class="ktrp-inline-actions">
+                      <span
+                        v-if="isChapterFormatted(ch)"
+                        class="ktrp-chip"
+                        data-testid="kt-rp-reader-formatted-badge"
+                      >
+                        {{ t('novelReaderModeFormatted') }}
+                      </span>
                       <div
                         v-if="isRevisionChapter(ch) && revision.variantCount > 1"
                         class="ktrp-reader-variant-switcher"
@@ -2644,7 +2770,35 @@ export const NovelReaderView = {
                   </figcaption>
                 </figure>
 
-                <div class="ktrp-reader-prose">
+                <div
+                  v-if="isChapterFormatted(ch)"
+                  class="ktrp-reader-prose is-formatted"
+                  data-testid="kt-rp-reader-formatted-prose"
+                >
+                  <div
+                    v-if="!formattedChapterParagraphs(ch).length"
+                    class="ktrp-reader-para-row"
+                    data-testid="kt-rp-reader-formatted-empty"
+                  >
+                    <p class="ktrp-reader-paragraph ktrp-reader-para ktrp-muted">
+                      {{ t('displayRegexEmptyOutput') }}
+                    </p>
+                  </div>
+                  <template v-else>
+                    <div
+                      v-for="(para, pIdx) in formattedChapterParagraphs(ch)"
+                      :key="'fmt-' + ch.number + '-' + pIdx"
+                      class="ktrp-reader-para-row"
+                    >
+                      <p class="ktrp-reader-paragraph ktrp-reader-para">{{ para }}</p>
+                    </div>
+                  </template>
+                </div>
+                <div
+                  v-else
+                  class="ktrp-reader-prose"
+                  data-testid="kt-rp-reader-raw-prose"
+                >
                   <div
                     v-for="(para, pIdx) in chapterParagraphs(ch)"
                     :key="ch.number + '-' + para.start + '-' + pIdx"

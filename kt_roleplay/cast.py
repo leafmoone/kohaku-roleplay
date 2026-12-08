@@ -39,7 +39,7 @@ from .novel import (
     story_chapters,
 )
 from .portraits import PortraitRule, chosen_key, rules_for
-from .presets import SessionPreset, preset_state
+from .presets import PromptRegexRule, SessionPreset, preset_state
 from .rp_engine import render_prose_novel_head, render_scene_values
 from .scene_tools import CheckScene, CommitScene, DispatchScene, ReportScene
 from .worldbook import LoreBook
@@ -76,6 +76,8 @@ class NovelSettings(BaseModel):
     style: Narrator | None = None
     includeCardLore: bool = False
     enableStoryChoices: bool = True
+    apply_display_regex: bool = True
+    display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     initialActors: list[str] = Field(default_factory=list)
 
     def prose_reference(self) -> dict[str, object]:

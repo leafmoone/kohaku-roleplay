@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from .errors import CardError
+from .st_macros import MacroContext, clean_macros, has_unknown_macros, render_macros
 
 MAX_PRESET_BYTES = 4 * 1024 * 1024
 BUILTIN_IMMERSIVE_ID = '__builtin_immersive__'
@@ -67,6 +68,7 @@ class PresetSampling(Model):
 class PresetRuntimeOptions(Model):
     applySampling: bool = False
     applyPromptRegex: bool = False
+    applyDisplayRegex: bool = True
     allowPrefill: bool = False
     allowSystemRole: bool = False
 
@@ -75,6 +77,7 @@ class UpdatePresetRuntimeOptions(Model):
     expectedRevision: int = Field(ge=0)
     applySampling: bool = False
     applyPromptRegex: bool = False
+    applyDisplayRegex: bool | None = None
     allowPrefill: bool = False
     allowSystemRole: bool = False
 
@@ -127,7 +130,7 @@ def compile_rule(pattern: str):
         raise ValueError('Invalid preset regex') from exc
 
 
-class PresetRegexRule(Model):
+class PromptRegexRule(Model):
     id: Key
     name: Key
     pattern: str = Field(min_length=1, max_length=2000)
@@ -135,6 +138,8 @@ class PresetRegexRule(Model):
     placement: list[Literal['user', 'assistant']] = Field(default_factory=lambda: ['assistant'], min_length=1, max_length=2)
     minDepth: int | None = Field(default=None, ge=0)
     maxDepth: int | None = Field(default=None, ge=0)
+    promptOnly: bool = True
+    markdownOnly: bool = False
     enabled: bool = True
 
     @field_validator('pattern')
@@ -150,7 +155,19 @@ class PresetRegexRule(Model):
         return self
 
 
+PresetRegexRule = PromptRegexRule
+
+
+def regex_counts(rules: list[PromptRegexRule]) -> dict[str, int]:
+    return {'regexRuleCount': len(rules),
+            'promptRegexCount': sum(r.enabled and r.promptOnly for r in rules),
+            'displayRegexCount': sum(r.enabled and r.markdownOnly for r in rules)}
+
+
 class PresetDiagnostics(Model):
+    regexRuleCount: int = 0
+    promptRegexCount: int = 0
+    displayRegexCount: int = 0
     parsedSamplingFields: list[str] = Field(default_factory=list)
     importedRegexRules: int = 0
     skippedRegexRules: int = 0
@@ -212,7 +229,7 @@ class SessionPreset(PresetContent):
         return value
 
     def view(self):
-        return {**self.model_dump(), **active_counts(self.blocks)}
+        return {**self.model_dump(), **active_counts(self.blocks), **regex_counts(self.regexRules)}
 
 
 class PresetSummary(Model):
@@ -227,6 +244,8 @@ class PresetSummary(Model):
     depthBlocks: int = 0
     hasSampling: bool = False
     regexRuleCount: int = 0
+    promptRegexCount: int = 0
+    displayRegexCount: int = 0
     hasPrefill: bool = False
     flaggedBlocks: int
 
@@ -251,8 +270,6 @@ _MARKERS = {'chatHistory', 'charDescription', 'charPersonality', 'scenario', 'pe
 _SAMPLING = {'temperature', 'top_p', 'top_k', 'frequency_penalty', 'presence_penalty', 'assistant_prefill',
              'continue_prefill', 'min_p', 'top_a', 'seed', 'n', 'repetition_penalty', 'max_tokens',
              'openai_max_context', 'openai_max_tokens', 'reasoning_effort'}
-_SPECIAL = re.compile(r'\{\{\s*(?://|trim\s*\}\})', re.IGNORECASE)
-_BRACE = re.compile(r'\{\{|\}\}')
 _MACRO = re.compile(r'<<<\|(?:(?!>>>|<<<\|)[^\r\n])*>>>|<\|[a-zA-Z0-9_:-]+\|>')
 _SCRIPT = re.compile(r'<script\b|SPreset|TavernHelper|tavern_helper|ToolBindings|window\.top|localStorage', re.IGNORECASE)
 _TOOL = re.compile(r'<run_tool_replacement\b|\bdummy[\s_-]+(?:reply[\s_-]+tool|tool[\s_-]+reply)\b|\breply[\s_-]+(?:dummy[\s_-]+tool|tool[\s_-]+dummy)\b', re.IGNORECASE)
@@ -273,35 +290,8 @@ def _divider(title: str) -> str:
     return title[1:-1].strip() if title.startswith('【') and title.endswith('】') else ''
 
 
-def _st_macros(text: str):
-    """Yield complete outer macro spans without interpreting their arguments."""
-    depth = start = 0
-    for token in _BRACE.finditer(text):
-        if token[0] == '{{':
-            if not depth:
-                start = token.start()
-            depth += 1
-        elif depth:
-            depth -= 1
-            if not depth:
-                yield start, token.end()
-    if depth and _SPECIAL.match(text, start):
-        raise CardError('Unclosed SillyTavern preset comment')
-
-
-def _substitute_macros(text: str, names: dict[str, str], *, strip_unknown: bool = False) -> str:
-    parts = []
-    pos = 0
-    for start, end in _st_macros(text):
-        token = text[start:end]
-        replacement = '' if _SPECIAL.match(token) else names.get(token, '' if strip_unknown else token)
-        parts.extend((text[pos:start], replacement))
-        pos = end
-    return ''.join(parts) + text[pos:]
-
-
 def _plain(text: str) -> str:
-    return _substitute_macros(text, {}).strip()
+    return clean_macros(text, False).strip()
 
 
 def _issues(block: PresetBlock, text: str) -> list[PresetIssueCode]:
@@ -315,7 +305,7 @@ def _issues(block: PresetBlock, text: str) -> list[PresetIssueCode]:
         found.append('tool_hijack')
     if '<%' in text and '%>' in text:
         found.append('template_syntax')
-    if any(text[start:end] not in ('{{char}}', '{{user}}') for start, end in _st_macros(text)):
+    if has_unknown_macros(text):
         found.append('unsupported_macro')
     return found
 
@@ -412,14 +402,14 @@ def _sampling(source: dict) -> tuple[PresetSampling, bool]:
     return PresetSampling.model_validate(result), bool((_SAMPLING - {'assistant_prefill'}).intersection(source) - consumed)
 
 
-def _regex_rules(extensions: dict) -> tuple[list[PresetRegexRule], int]:
-    raw = extensions.get('regex_scripts', [])
+def parse_st_regex_rules(raw: object) -> tuple[list[PromptRegexRule], int]:
     if not isinstance(raw, list):
         return [], 1
     rules = []
     used = set()
     for i, row in enumerate(raw):
-        if (not isinstance(row, dict) or row.get('promptOnly') is not True or row.get('disabled') is True or len(rules) >= 128):
+        if (not isinstance(row, dict) or row.get('disabled') is True or len(rules) >= 128
+                or not (row.get('promptOnly') is True or row.get('markdownOnly') is True)):
             continue
         places = row.get('placement', [2])
         if not isinstance(places, list):
@@ -432,7 +422,8 @@ def _regex_rules(extensions: dict) -> tuple[list[PresetRegexRule], int]:
         try:
             rule = PresetRegexRule.model_validate({'id': key, 'name': row.get('scriptName') or key, 'pattern': row.get('findRegex'),
                     'replacement': row.get('replaceString', ''), 'placement': [role for n, role in ((1, 'user'), (2, 'assistant')) if n in places],
-                    'minDepth': row.get('minDepth'), 'maxDepth': row.get('maxDepth')})
+                    'minDepth': row.get('minDepth'), 'maxDepth': row.get('maxDepth'),
+                    'promptOnly': row.get('promptOnly') is True, 'markdownOnly': row.get('markdownOnly') is True})
         except ValidationError:
             continue
         rules.append(rule)
@@ -491,7 +482,7 @@ def _from_st(source: dict, name: str) -> PresetDocument:
     if not isinstance(extensions, dict):
         raise CardError('Preset extensions must be an object')
     sampling, ignored = _sampling(source)
-    rules, skipped_rules = _regex_rules(extensions)
+    rules, skipped_rules = parse_st_regex_rules(extensions.get('regex_scripts', []))
     diag = PresetDiagnostics(parsedSamplingFields=list(sampling.model_dump(exclude_none=True)), importedRegexRules=len(rules),
                              skippedRegexRules=skipped_rules, format='sillytavern', totalEntries=len(sequence), skippedMarkers=markers,
                              skippedEmpty=empty, ignoredExtensions=sorted(set(extensions) - {'regex_scripts'}),
@@ -544,10 +535,9 @@ def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) 
         issues = _issues(block, text)
         counts.update(issues)
         flagged += bool(issues)
-        enabled = block.enabled and not {'script_dependency', 'tool_hijack'}.intersection(issues)
         if issues and clean_only:
             if set(issues) <= {'proprietary_macro', 'unsupported_macro'}:
-                text = _substitute_macros(_MACRO.sub('', text), {'{{char}}': '{{char}}', '{{user}}': '{{user}}'}, strip_unknown=True).strip()
+                text = clean_macros(_MACRO.sub('', text), True).strip()
                 remaining = _issues(block, text)
                 counts.update(k for k in remaining if k not in issues)
                 if not remaining and any(ch.isalnum() for ch in text):
@@ -556,13 +546,13 @@ def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) 
             if issues:
                 skipped += 1
                 continue
-        kept.append(block.model_copy(update={'content': text, 'issues': issues, 'enabled': enabled}))
+        kept.append(block.model_copy(update={'content': text, 'issues': issues}))
     used = {b.groupId for b in kept}
     prefill = _plain(doc.prefill)
     if clean_only and prefill:
-        prefill = _substitute_macros(_MACRO.sub('', prefill), {'{{char}}': '{{char}}', '{{user}}': '{{user}}'}, strip_unknown=True).strip()
+        prefill = clean_macros(_MACRO.sub('', prefill), True).strip()
     return doc.model_copy(update={'prefill': prefill, 'blocks': kept, 'groups': [g for g in doc.groups if g.id in used],
-        'diagnostics': diag.model_copy(update={'issueCounts': dict(counts), 'flaggedBlocks': flagged,
+        'diagnostics': diag.model_copy(update={**regex_counts(doc.regexRules), 'issueCounts': dict(counts), 'flaggedBlocks': flagged,
             'skippedFlagged': skipped, 'skippedEmpty': empty, 'cleanedMacroBlocks': cleaned, 'importedBlocks': len(kept)})})
 
 
@@ -591,7 +581,7 @@ def export_preset_st_json(doc: PresetDocument) -> bytes:
         payload['assistant_prefill'] = doc.prefill
     if doc.regexRules:
         payload['extensions'] = {'regex_scripts': [{'id': r.id, 'scriptName': r.name, 'findRegex': r.pattern, 'replaceString': r.replacement,
-            'placement': [1 if role == 'user' else 2 for role in r.placement], 'promptOnly': True, 'markdownOnly': False,
+            'placement': [1 if role == 'user' else 2 for role in r.placement], 'promptOnly': r.promptOnly, 'markdownOnly': r.markdownOnly,
             'disabled': not r.enabled, 'minDepth': r.minDepth, 'maxDepth': r.maxDepth} for r in doc.regexRules]}
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
     if len(raw) > MAX_PRESET_BYTES:
@@ -609,14 +599,14 @@ def active_counts(blocks: list[PresetBlock]) -> dict[str, int]:
 
 def render_preset_slots(preset: SessionPreset, *, char_name: str, player_name: str) -> tuple[str, str, dict[str, int]]:
     parts: dict[Slot, list[str]] = {'head': [], 'tail': [], 'at_depth': []}
-    names = {'{{char}}': char_name, '{{user}}': player_name}
+    context = MacroContext({'char': char_name, 'user': player_name})
     for block in sorted((b for b in preset.blocks if b.enabled), key=lambda b: b.order):
-        parts[block.slot].append(_substitute_macros(block.content, names).strip())
+        parts[block.slot].append(render_macros(block.content, context, block.order)[0].strip())
     return '\n\n'.join(parts['head']), '\n\n'.join(parts['tail']), active_counts(preset.blocks)
 
 
 def same_tavern_inputs(before: dict, after: dict) -> bool:
-    ignored = {'preset', 'preset_revision'}
+    ignored = {'preset', 'preset_revision', 'apply_display_regex'}
     return (before.keys() - ignored == after.keys() - ignored
             and all(value == after[key] for key, value in before.items() if key not in ignored))
 

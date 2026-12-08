@@ -55,14 +55,15 @@ def _remote_body_loader_url(html: str) -> str | None:
         return None
 
 
-def opening_web_rules(extensions: object, openings: list[str], warnings: list[str]) -> tuple[list[LegacyWebRule], LegacyRemoteOpening | None]:
+def opening_web_rules(extensions: object, openings: list[str], warnings: list[str]) -> tuple[list[LegacyWebRule], LegacyRemoteOpening | None, set[int]]:
     """Find self-contained opening pages and one declared external source; never load it here."""
     rules = extensions.get('regex_scripts') if isinstance(extensions, dict) else None
     matches: list[LegacyWebRule] = []
     remote = None
+    consumed: set[int] = set()
     if not isinstance(rules, list):
-        return matches, remote
-    for rule in rules:
+        return matches, remote, consumed
+    for index, rule in enumerate(rules):
         if len(matches) >= 4 and remote is not None:
             break
         if (not isinstance(rule, dict) or rule.get('disabled') or rule.get('markdownOnly') is not True
@@ -98,6 +99,7 @@ def opening_web_rules(extensions: object, openings: list[str], warnings: list[st
                         warnings.append(UNSUPPORTED_REMOTE_PAGE_WARNING)
                     continue
                 remote = LegacyRemoteOpening(marker=marker, title=name.strip(), url=url)
+                consumed.add(index)
             continue
         if len(matches) >= 4:
             continue
@@ -108,7 +110,8 @@ def opening_web_rules(extensions: object, openings: list[str], warnings: list[st
         except UnicodeEncodeError:
             continue
         matches.append(LegacyWebRule(marker=marker, panel=WebPanel(title=name.strip(), html=html)))
-    return matches, remote
+        consumed.add(index)
+    return matches, remote, consumed
 
 
 def has_mvu_status_adapter(marker: str, scripts: list[CardScript]) -> bool:

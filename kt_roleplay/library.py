@@ -91,8 +91,7 @@ def get_card(directory: Path, key: str, *, with_scripts: bool = False) -> Parsed
         missing = {'scripts', 'web_panel', 'legacy_web_rules'} - card.model_fields_set
         if any('buttons_enabled' not in script.model_fields_set for script in card.scripts):
             missing.add('scripts')
-    if 'legacy_remote_opening' not in card.model_fields_set:
-        missing.add('legacy_remote_opening')
+    missing.update({'legacy_remote_opening', 'display_regex_rules'} - card.model_fields_set)
     if missing == {'scripts'}:
         card = card.model_copy(update={'scripts': read_card_scripts(original_card(directory, key))})
     elif missing:

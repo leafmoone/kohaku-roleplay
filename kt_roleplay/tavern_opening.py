@@ -133,5 +133,5 @@ async def prepare_tavern_opening(
         mvu=mvu, mvu_legacy=legacy_mvu,
         gameplay_pack=card.gameplay_pack, web_panel=web_panel, web_panel_ready=web_panel is None,
         web_panel_issue=web_panel_issue, legacy_opening_web=legacy_state, scripts=scripts,
-        script_state=script_state,
+        script_state=script_state, display_regex_rules=card.display_regex_rules,
     ), enable_scripts

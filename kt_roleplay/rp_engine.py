@@ -3,23 +3,23 @@
 import json
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
-from urllib.parse import urlsplit
 
-from kohakuterrarium.llm.anthropic.provider import model_accepts_sampling
 from pydantic import Field
 
 from .presets import (
     SAMPLING_KEYS,
     Model,
+    PromptRegexRule,
     SessionPreset,
-    _substitute_macros,
     compile_rule,
     get_builtin_preset,
 )
 from .projections import render_tavern_text
+from .st_macros import MacroContext, canonical_text, history_values, render_macros
 
 
 class ProviderCapabilities(Model):
@@ -29,27 +29,6 @@ class ProviderCapabilities(Model):
     assistantPrefill: bool
     samplingParams: bool
     notes: list[str] = Field(default_factory=list)
-
-
-def _custom_chat_endpoint(llm) -> bool:
-    # OpenAI exposes base_url directly; LiteLLM may keep the configured URL in adapter kwargs.
-    address = getattr(llm, "base_url", None)
-    options = getattr(llm, "_extra_kwargs", None)
-    if not address and isinstance(options, dict):
-        address = options.get("api_base") or options.get("base_url")
-    if not address:
-        return False
-    try:
-        url = urlsplit(str(address).strip())
-        host = (url.hostname or "").rstrip(".").lower()
-        return (
-            url.scheme in ("http", "https")
-            and bool(host)
-            and not any(c.isspace() for c in host)
-            and host != "api.openai.com"
-        )
-    except ValueError:
-        return False
 
 
 def _transport(llm) -> str:
@@ -80,21 +59,7 @@ def _transport(llm) -> str:
 
 def detect_provider_capabilities(llm, model_name: str) -> ProviderCapabilities:
     transport = _transport(llm)
-    model = (model_name or "").lower()
-    ext = getattr(llm, "extra_body", {}) or {}
-    thinking = bool(
-        re.search(
-            r"(?:^|/)(?:o[134](?:-|$)|deepseek-(?:reasoner|r1\b))|-thinking", model
-        )
-        or ext.get("enable_thinking") is True
-        or isinstance(ext.get("chat_template_kwargs"), dict)
-        and ext["chat_template_kwargs"].get("enable_thinking") is True
-        or re.search(r"(?:^|/)gpt-5", model)
-        and "chat" not in model
-        and ext.get("reasoning_effort") != "none"
-        or isinstance(ext.get("thinking"), dict)
-        and ext["thinking"].get("type") in ("adaptive", "enabled")
-    )
+
     tier: Literal["full", "anthropic", "antigravity", "codex"] = "full"
     if transport == "antigravity":
         tier = "antigravity"
@@ -102,45 +67,18 @@ def detect_provider_capabilities(llm, model_name: str) -> ProviderCapabilities:
         tier = "codex"
     elif transport == "anthropic":
         tier = "anthropic"
-    known = transport != "unknown"
-    sampling = (
-        known
-        and tier in ("full", "anthropic")
-        and not thinking
-        and (transport != "anthropic" or model_accepts_sampling(model))
-    )
-    # Custom chat endpoints may implement continuation. Standard OpenAI chat does not.
-    custom_prefill = (
-        transport in ("chat_completions", "litellm")
-        and not thinking
-        and _custom_chat_endpoint(llm)
-    )
-    prefill = custom_prefill or (
-        tier == "anthropic"
-        and not thinking
-        and bool(
-            re.search(
-                r"claude-(?:3(?:-|$)|(?:sonnet|opus)-4(?:-0|-1|-5)?(?:-20\d{6}|$))",
-                model,
-            )
-        )
-    )
+    multi_system = transport in ("chat_completions", "litellm")
+    prefill = multi_system or transport == "anthropic"
+    sampling = prefill or transport == "responses_ws"
     notes = []
-    multi_system = transport in ("chat_completions", "litellm") and not thinking
     if not multi_system:
         notes.append("Role-separated story notes are placed as user context.")
     if not sampling:
-        notes.append(
-            "Sampling overrides are not supported by this provider/model configuration."
-        )
-    if custom_prefill:
-        notes.append(
-            "Opt-in assistant prefill sends a trailing assistant message; continuation depends on the endpoint."
-        )
-    if not prefill:
-        notes.append(
-            "Assistant continuation is not advertised for this provider/model."
-        )
+        notes.append(f"Sampling overrides are unavailable on the {transport} transport.")
+    if prefill:
+        notes.append("Assistant prefill continuation depends on the endpoint.")
+    else:
+        notes.append(f"Assistant prefill is unavailable on the {transport} transport.")
     return ProviderCapabilities(
         tier=tier,
         multiSystem=multi_system,
@@ -281,11 +219,11 @@ class CompiledRequest:
 _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
 
 
-def _rewrite(text, rule, deadline):
+def _rewrite(text: str, rule: PromptRegexRule, deadline: float, replacement: str) -> tuple[str, int]:
     pattern = compile_rule(rule.pattern)
     parts = []
     pos = matches = written = 0
-    tokens = list(_JS_REFERENCE.finditer(rule.replacement))
+    tokens = list(_JS_REFERENCE.finditer(replacement))
 
     def append(value):
         nonlocal written
@@ -300,7 +238,7 @@ def _rewrite(text, rule, deadline):
         append(text[pos : match.start()])
         last = 0
         for ref in tokens:
-            append(rule.replacement[last : ref.start()])
+            append(replacement[last : ref.start()])
             key = ref[0][1:]
             if key == "$":
                 value = "$"
@@ -321,7 +259,7 @@ def _rewrite(text, rule, deadline):
                         value = ref[0]
             append(value)
             last = ref.end()
-        append(rule.replacement[last:])
+        append(replacement[last:])
         matches += 1
         pos = match.end()
         if rule.pattern.startswith("/") and "g" not in rule.pattern.rpartition("/")[2]:
@@ -337,7 +275,7 @@ def _filtered(history, rules, notes):
     result = history.copy()
     total = 0
     for rule in rules:
-        if not rule.enabled:
+        if not rule.enabled or not rule.promptOnly:
             continue
         if perf_counter() >= end:
             notes.append("Prompt regex budget exhausted.")
@@ -360,7 +298,7 @@ def _filtered(history, rules, notes):
                     and depth > rule.maxDepth
                 ):
                     continue
-                changed, n = _rewrite(text, rule, deadline)
+                changed, n = _rewrite(text, rule, deadline, rule.replacement)
                 if n:
                     edits.append(
                         (len(result) - depth - 1, {**message, "content": changed}, n)
@@ -374,6 +312,46 @@ def _filtered(history, rules, notes):
     return result, total
 
 
+_DISPLAY_BINDING = re.compile(r'\{\{\s*(\w+)\s*\}\}')
+
+
+def apply_display_regex(
+    text: str, rules: list[PromptRegexRule], *, role: str, depth: int, bindings: Mapping[str, str]
+) -> tuple[str, int]:
+    return _display_regex(text, rules, role, depth, bindings, perf_counter() + 0.20)
+
+
+def project_display_chapters(
+    chapters: list[str], rules: list[PromptRegexRule], bindings: Mapping[str, str]
+) -> list[str]:
+    end = perf_counter() + 0.20
+    return [_display_regex(text, rules, 'assistant', depth, bindings, end)[0]
+            for depth, text in enumerate(chapters)]
+
+
+def _display_regex(
+    text: str, rules: list[PromptRegexRule], role: str, depth: int,
+    bindings: Mapping[str, str], end: float,
+) -> tuple[str, int]:
+    total = 0
+    for rule in rules:
+        if perf_counter() >= end:
+            break
+        if (not rule.enabled or not rule.markdownOnly or role not in rule.placement
+                or rule.minDepth is not None and depth < rule.minDepth
+                or rule.maxDepth is not None and depth > rule.maxDepth):
+            continue
+        replacement = _DISPLAY_BINDING.sub(
+            lambda m: bindings.get(m[1].casefold(), m[0]).replace('$', '$$'), rule.replacement
+        )
+        try:
+            text, matches = _rewrite(text, rule, min(end, perf_counter() + 0.04), replacement)
+        except TimeoutError:
+            continue
+        total += matches
+    return text, total
+
+
 def compile_rp_messages(
     messages,
     *,
@@ -384,6 +362,7 @@ def compile_rp_messages(
     char_name: str,
     player_name: str,
     world_depth=(),
+    macro_context: MacroContext | None,
     system_prompt_clean: bool = True,
     imported_system_restriction: str
     | None = "Dedicated RP isolation has not been verified.",
@@ -403,7 +382,11 @@ def compile_rp_messages(
         history, matches = _filtered(history, preset.regexRules, notes)
     head, depth, tail = [], [], []
     preset_assistants = []
-    bindings = {"{{char}}": char_name, "{{user}}": player_name}
+    context = macro_context if macro_context is not None else MacroContext({
+        'char': char_name, 'user': player_name,
+        **history_values((m.get('role', ''), canonical_text(m.get('content'))) for m in messages),
+    })
+    volatile_head = False
     # Imported authority needs a separate host decision, never a role label supplied by the file.
     builtin = get_builtin_preset(preset.presetId) if preset else None
     trusted = (
@@ -416,7 +399,9 @@ def compile_rp_messages(
         if preset
         else ()
     ):
-        text = _substitute_macros(block.content, bindings).strip()
+        text, volatile = render_macros(block.content, context, block.order)
+        volatile_head |= block.slot == 'head' and volatile
+        text = text.strip()
         if not text:
             continue
         role = "user"
@@ -457,6 +442,8 @@ def compile_rp_messages(
             tail.append(row)
         else:
             depth.append((block.depth, block.order, row))
+    if volatile_head:
+        notes.append('Volatile head macro evaluated; prompt prefix cache may refresh.')
     preset_depth = "\n\n".join(r["content"] for _, _, r in depth)
     depth.extend(
         (d, order, {"role": "user", "content": text})
@@ -541,15 +528,17 @@ def compile_rp_messages(
         else:
             compiled[-1] = {**compiled[-1], "role": "user"}
     if preset and preset.prefill and can_prefill:
-        text = explicit_prefill = _substitute_macros(preset.prefill, bindings)
-        if trailing:
-            compiled[-1] = {
-                "role": "assistant",
-                "content": compiled[-1]["content"] + "\n\n" + text,
-            }
-        else:
-            compiled.append({"role": "assistant", "content": text})
-        applied = True
+        text, _ = render_macros(preset.prefill, context, len(preset.blocks))
+        if text.strip():
+            explicit_prefill = text
+            if trailing:
+                compiled[-1] = {
+                    "role": "assistant",
+                    "content": compiled[-1]["content"] + "\n\n" + text,
+                }
+            else:
+                compiled.append({"role": "assistant", "content": text})
+            applied = True
     if requested and (trailing or (preset and preset.prefill)) and not can_prefill:
         notes.append("Assistant prefill omitted for this provider or tool turn.")
     return CompiledRequest(
@@ -580,42 +569,20 @@ def sync_session_sampling(preset, capabilities, llm):
     if not values:
         return {}, {}, []
     if not capabilities.samplingParams:
-        return {}, {}, ["Sampling overrides omitted for this provider/model."]
+        return {}, {}, ["Sampling overrides omitted for this transport."]
     kwargs, extra, applied, notes = {}, {}, {}, []
     transport = _transport(llm)
     for key, field in SAMPLING_KEYS.items():
         if field not in values:
             continue
         value = values[field]
-        if transport in ("responses_ws", "litellm") and key not in (
-            "temperature",
-            "max_tokens",
-        ):
-            notes.append(f"Sampling field not forwarded on this transport: {field}")
-            continue
-        if capabilities.tier == "anthropic" and (
-            key not in ("temperature", "max_tokens", "top_p", "top_k")
-            or key == "temperature"
-            and value > 1
-            or key == "top_p"
-            and "temperature" in applied
-        ):
-            notes.append(f"Unsupported sampling field: {field}")
-            continue
-        if (
-            key in ("top_k", "repetition_penalty")
-            and getattr(llm, "base_url", "").rstrip("/") == "https://api.openai.com/v1"
-        ):
-            notes.append(f"Unsupported sampling field: {field}")
-            continue
-        if (
-            key in ("max_tokens", "temperature")
-            or key == "top_p"
-            and capabilities.tier != "anthropic"
-        ):
+        if key in ("max_tokens", "temperature"):
             kwargs[key] = value
-        else:
+        elif transport == "chat_completions" and key in ("top_p", "frequency_penalty", "presence_penalty") or transport == "anthropic" and key in ("top_p", "top_k"):
             extra[key] = value
+        else:
+            notes.append(f"Sampling field not forwarded on the {transport} transport: {field}")
+            continue
         applied[field] = value
     if extra:
         kwargs["extra_body"] = extra

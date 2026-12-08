@@ -2,6 +2,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { ActionButton, openTab } from "@kohakuterrarium/ui-sdk";
 
 import {
+  buildProviderCapabilityChips,
   formatIsolationBadgeLabel,
   formatPresetIssueLabel,
   formatSamplingEntries,
@@ -253,25 +254,30 @@ export const PresetControls = {
         hasTrailingAssistantBlock.value
       );
     });
-    const regexRuleCount = computed(() => normalizedPreset.value?.regexRules.length || 0);
-    const providerAllowsSampling = computed(
-      () => !normalizedProviderCaps.value || normalizedProviderCaps.value.samplingParams,
+    const promptRegexCount = computed(() => normalizedPreset.value?.promptRegexCount || 0);
+    const displayRegexCount = computed(() => normalizedPreset.value?.displayRegexCount || 0);
+    const regexRuleCount = computed(() => promptRegexCount.value);
+    const samplingCapabilityState = computed(() =>
+      normalizedProviderCaps.value
+        ? normalizedProviderCaps.value.samplingState
+        : "forwardable",
     );
-    const providerAllowsPrefill = computed(
-      () => !normalizedProviderCaps.value || normalizedProviderCaps.value.assistantPrefill,
+    const prefillCapabilityState = computed(() =>
+      normalizedProviderCaps.value
+        ? normalizedProviderCaps.value.prefillState
+        : "forwardable",
     );
     const canToggleSampling = computed(
-      () =>
-        runtimeOptions.value.applySampling ||
-        (samplingEntries.value.length > 0 && providerAllowsSampling.value),
+      () => runtimeOptions.value.applySampling || samplingEntries.value.length > 0,
     );
     const canToggleRegex = computed(
-      () => runtimeOptions.value.applyPromptRegex || regexRuleCount.value > 0,
+      () => runtimeOptions.value.applyPromptRegex || promptRegexCount.value > 0,
+    );
+    const canToggleDisplayRegex = computed(
+      () => !runtimeOptions.value.applyDisplayRegex || displayRegexCount.value > 0,
     );
     const canTogglePrefill = computed(
-      () =>
-        runtimeOptions.value.allowPrefill ||
-        (hasPrefillContent.value && providerAllowsPrefill.value),
+      () => runtimeOptions.value.allowPrefill || hasPrefillContent.value,
     );
     const isBuiltInPreset = computed(() => {
       const pid = normalizedPreset.value?.presetId || "";
@@ -309,16 +315,9 @@ export const PresetControls = {
       if (tier === "codex") return t("presetTierCodex");
       return tier;
     });
-    const capabilityChips = computed(() => {
-      const caps = normalizedProviderCaps.value;
-      if (!caps) return [];
-      return [
-        { key: "multiSystem", label: t("presetCapMultiSystem"), supported: caps.multiSystem },
-        { key: "depthInjection", label: t("presetCapDepth"), supported: caps.depthInjection },
-        { key: "samplingParams", label: t("presetCapSampling"), supported: caps.samplingParams },
-        { key: "assistantPrefill", label: t("presetCapPrefill"), supported: caps.assistantPrefill },
-      ];
-    });
+    const capabilityChips = computed(() =>
+      buildProviderCapabilityChips(t, normalizedProviderCaps.value),
+    );
     const isolationTooltip = computed(() => {
       const iso = normalizedIsolation.value;
       if (!iso) return "";
@@ -562,10 +561,13 @@ export const PresetControls = {
       runtimeOptions,
       hasPrefillContent,
       regexRuleCount,
-      providerAllowsSampling,
-      providerAllowsPrefill,
+      promptRegexCount,
+      displayRegexCount,
+      samplingCapabilityState,
+      prefillCapabilityState,
       canToggleSampling,
       canToggleRegex,
+      canToggleDisplayRegex,
       canTogglePrefill,
       isBuiltInPreset,
       hasSystemBlocks,
@@ -690,7 +692,8 @@ export const PresetControls = {
             v-for="cap in capabilityChips"
             :key="cap.key"
             class="ktrp-chip ktrp-kv-pill ktrp-rp-cap-chip"
-            :class="cap.supported ? 'is-ok' : 'is-muted'"
+            :class="cap.toneClass"
+            :title="cap.title"
             :data-test="'preset-cap-' + cap.key"
           >
             {{ cap.label }}
@@ -828,8 +831,26 @@ export const PresetControls = {
               >
                 <span class="ktrp-preset-btn-dot" aria-hidden="true" />
                 <span>{{ t('presetOptPromptRegex') }}</span>
-                <span v-if="regexRuleCount > 0" class="ktrp-chip ktrp-preset-flag-badge">
-                  {{ regexRuleCount }}
+                <span v-if="promptRegexCount > 0" class="ktrp-chip ktrp-preset-flag-badge">
+                  {{ promptRegexCount }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="String(runtimeOptions.applyDisplayRegex)"
+                class="ktrp-preset-chip-switch"
+                :class="{ 'is-active': runtimeOptions.applyDisplayRegex }"
+                :disabled="disabled || mutating || !canToggleDisplayRegex"
+                data-testid="kt-rp-preset-opt-display-regex"
+                data-test="preset-opt-display-regex"
+                @click="toggleRuntimeOption('applyDisplayRegex')"
+              >
+                <span class="ktrp-preset-btn-dot" aria-hidden="true" />
+                <span>{{ t('presetOptDisplayRegex') }}</span>
+                <span v-if="displayRegexCount > 0" class="ktrp-chip ktrp-preset-flag-badge">
+                  {{ displayRegexCount }}
                 </span>
               </button>
 
@@ -883,19 +904,43 @@ export const PresetControls = {
               <p v-if="!samplingEntries.length" class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptSamplingEmptyHint') }}
               </p>
-              <p v-else-if="!providerAllowsSampling" class="ktrp-muted ktrp-director-hint">
+              <p v-else-if="samplingCapabilityState === 'forwardable'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSamplingForwardableHint') }}
+              </p>
+              <p v-else-if="samplingCapabilityState === 'endpoint_dependent'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSamplingEndpointHint') }}
+              </p>
+              <p v-else-if="samplingCapabilityState === 'unmapped'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptSamplingUnmappedHint') }}
+              </p>
+              <p v-else class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptSamplingUnsupportedHint') }}
               </p>
-              <p v-if="!regexRuleCount" class="ktrp-muted ktrp-director-hint">
+              <p v-if="!promptRegexCount" class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptRegexEmptyHint') }}
               </p>
               <p v-else class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptRegexKvHint') }}
               </p>
+              <p v-if="!displayRegexCount" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptDisplayRegexEmptyHint') }}
+              </p>
+              <p v-else class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptDisplayRegexHint') }}
+              </p>
               <p v-if="!hasPrefillContent" class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptPrefillEmptyHint') }}
               </p>
-              <p v-else-if="!providerAllowsPrefill" class="ktrp-muted ktrp-director-hint">
+              <p v-else-if="prefillCapabilityState === 'forwardable'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptPrefillForwardableHint') }}
+              </p>
+              <p v-else-if="prefillCapabilityState === 'endpoint_dependent'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptPrefillEndpointHint') }}
+              </p>
+              <p v-else-if="prefillCapabilityState === 'unmapped'" class="ktrp-muted ktrp-director-hint">
+                {{ t('presetOptPrefillUnmappedHint') }}
+              </p>
+              <p v-else class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptPrefillUnsupportedHint') }}
               </p>
               <p v-if="isBuiltInPreset" class="ktrp-muted ktrp-director-hint">

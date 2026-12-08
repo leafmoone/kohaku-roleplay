@@ -2,6 +2,7 @@ import { computed, ref, watch } from "vue";
 import { ActionButton } from "@kohakuterrarium/ui-sdk";
 
 import {
+  buildProviderCapabilityChips,
   formatIsolationBadgeLabel,
   formatSamplingEntries,
   normalizeIsolationState,
@@ -182,20 +183,19 @@ export const TelemetryPanel = {
     const showRegexBadge = computed(() =>
       Boolean(
         presetSnapshot.value &&
-          (presetSnapshot.value.regexEnabled || presetSnapshot.value.regexMatches > 0),
+          (presetSnapshot.value.applyPromptRegex ||
+            presetSnapshot.value.regexEnabled ||
+            presetSnapshot.value.promptRegexCount > 0 ||
+            presetSnapshot.value.regexMatches > 0),
       ),
     );
+    const showDisplayRegexBadge = computed(() =>
+      Boolean(presetSnapshot.value && presetSnapshot.value.displayRegexCount > 0),
+    );
 
-    const capabilityChips = computed(() => {
-      const caps = providerCapsSnapshot.value;
-      if (!caps) return [];
-      return [
-        { key: "multiSystem", label: t("presetCapMultiSystem"), supported: caps.multiSystem },
-        { key: "depthInjection", label: t("presetCapDepth"), supported: caps.depthInjection },
-        { key: "samplingParams", label: t("presetCapSampling"), supported: caps.samplingParams },
-        { key: "assistantPrefill", label: t("presetCapPrefill"), supported: caps.assistantPrefill },
-      ];
-    });
+    const capabilityChips = computed(() =>
+      buildProviderCapabilityChips(t, providerCapsSnapshot.value),
+    );
 
     async function loadTelemetry() {
       if (typeof props.fetchTelemetry !== "function") return;
@@ -304,6 +304,7 @@ export const TelemetryPanel = {
       degradationNotes,
       showSystemRoleBadge,
       showRegexBadge,
+      showDisplayRegexBadge,
       capabilityChips,
       isolationBadgeLabel: computed(() =>
         formatIsolationBadgeLabel(t, isolationSnapshot.value),
@@ -480,7 +481,8 @@ export const TelemetryPanel = {
                   v-for="cap in capabilityChips"
                   :key="cap.key"
                   class="ktrp-chip ktrp-kv-pill ktrp-rp-cap-chip"
-                  :class="cap.supported ? 'is-ok' : 'is-muted'"
+                  :class="cap.toneClass"
+                  :title="cap.title"
                 >
                   {{ cap.label }}
                 </span>
@@ -548,6 +550,7 @@ export const TelemetryPanel = {
                 v-if="
                   showSystemRoleBadge ||
                   showRegexBadge ||
+                  showDisplayRegexBadge ||
                   presetSnapshot.prefillApplied ||
                   presetSamplingApplied.length
                 "
@@ -569,10 +572,34 @@ export const TelemetryPanel = {
                 <span
                   v-if="showRegexBadge"
                   class="ktrp-chip ktrp-chip--info"
+                  :title="
+                    presetSnapshot.promptRegexCount > 0
+                      ? t('presetPromptRegexCountBadge', { count: presetSnapshot.promptRegexCount })
+                      : ''
+                  "
                   data-testid="kt-rp-telemetry-preset-regex"
                   data-test="telemetry-preset-regex"
                 >
                   {{ t('telemetryPresetRegexMatches', { count: presetSnapshot.regexMatches }) }}
+                </span>
+                <span
+                  v-if="showDisplayRegexBadge"
+                  class="ktrp-chip"
+                  data-testid="kt-rp-telemetry-preset-display-regex"
+                  data-test="telemetry-preset-display-regex"
+                >
+                  {{
+                    presetSnapshot.applyDisplayRegex === null
+                      ? t('telemetryPresetDisplayRegexRuleCount', {
+                          count: presetSnapshot.displayRegexCount,
+                        })
+                      : t('telemetryPresetDisplayRegexCount', {
+                          count: presetSnapshot.displayRegexCount,
+                          state: presetSnapshot.applyDisplayRegex
+                            ? t('displayRegexStateOn')
+                            : t('displayRegexStateOff'),
+                        })
+                  }}
                 </span>
                 <span
                   v-if="presetSnapshot.prefillApplied"

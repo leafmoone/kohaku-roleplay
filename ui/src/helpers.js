@@ -815,6 +815,7 @@ export function normalizeNovelChapter(rawChapter, fallbackIndex) {
   const number = Number.isInteger(parsedNum) && parsedNum >= 0 ? parsedNum : fallbackIndex;
   const prose = typeof src.prose === "string" ? src.prose : "";
   const cleanProse = typeof src.cleanProse === "string" ? src.cleanProse : prose;
+  const displayProse = typeof src.displayProse === "string" ? src.displayProse : null;
   const actors = Array.isArray(src.actors)
     ? src.actors.map((a) => String(a ?? "").trim()).filter(Boolean)
     : [];
@@ -823,6 +824,7 @@ export function normalizeNovelChapter(rawChapter, fallbackIndex) {
     title: typeof src.title === "string" ? src.title.trim() : "",
     prose,
     cleanProse,
+    displayProse,
     actors,
     imageUrl: typeof src.imageUrl === "string" && src.imageUrl.trim() ? src.imageUrl.trim() : "",
     imageCaption: typeof src.imageCaption === "string" ? src.imageCaption.trim() : "",
@@ -1183,6 +1185,16 @@ export function projectNovelView(state) {
     chapters,
     mediaPool,
     revision: normalizeNovelRevision(src.revision),
+    applyDisplayRegex:
+      src.applyDisplayRegex !== undefined
+        ? Boolean(src.applyDisplayRegex)
+        : src.preset?.runtimeOptions?.applyDisplayRegex !== undefined
+          ? Boolean(src.preset.runtimeOptions.applyDisplayRegex)
+          : true,
+    displayRegexCount:
+      src.displayRegexCount !== undefined && src.displayRegexCount !== null
+        ? nonNegativeInt(src.displayRegexCount)
+        : nonNegativeInt(src.preset?.displayRegexCount),
     latestProse: typeof src.latestProse === "string" ? src.latestProse : "",
     blockedReason: typeof src.blockedReason === "string" ? src.blockedReason : "",
   };
@@ -1386,6 +1398,9 @@ export function normalizePresetRegexRules(rawRules) {
         placement.push(place);
       }
     }
+    const markdownOnly = item.markdownOnly === true;
+    const promptOnly =
+      item.promptOnly !== undefined ? Boolean(item.promptOnly) : !markdownOnly;
     out.push({
       id,
       name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
@@ -1394,6 +1409,8 @@ export function normalizePresetRegexRules(rawRules) {
       placement: placement.length ? placement : ["assistant"],
       minDepth: normalizeOptionalDepthBound(item.minDepth),
       maxDepth: normalizeOptionalDepthBound(item.maxDepth),
+      promptOnly,
+      markdownOnly,
       enabled: item.enabled !== undefined ? Boolean(item.enabled) : true,
     });
   }
@@ -1401,7 +1418,54 @@ export function normalizePresetRegexRules(rawRules) {
 }
 
 /**
- * Normalize PresetRuntimeOptions flags (all default to false).
+ * Resolve prompt-only, display-only, and total regex rule counts consistently across
+ * SessionPresetView, PresetDetail, preview_preset, and legacy preset payloads.
+ */
+export function resolvePresetRegexCounts(rawSource, regexRules) {
+  const rules = Array.isArray(regexRules) ? regexRules : [];
+  const rulesPromptCount = rules.filter((rule) => rule.enabled && rule.promptOnly).length;
+  const rulesDisplayCount = rules.filter((rule) => rule.enabled && rule.markdownOnly).length;
+  const diag =
+    rawSource &&
+    typeof rawSource === "object" &&
+    rawSource.diagnostics &&
+    typeof rawSource.diagnostics === "object" &&
+    !Array.isArray(rawSource.diagnostics)
+      ? rawSource.diagnostics
+      : null;
+  const promptRegexCount =
+    rawSource?.promptRegexCount !== undefined
+      ? nonNegativeInt(rawSource.promptRegexCount)
+      : rules.length > 0
+        ? rulesPromptCount
+        : diag?.promptRegexCount !== undefined
+          ? nonNegativeInt(diag.promptRegexCount)
+          : 0;
+  const displayRegexCount =
+    rawSource?.displayRegexCount !== undefined
+      ? nonNegativeInt(rawSource.displayRegexCount)
+      : rules.length > 0
+        ? rulesDisplayCount
+        : diag?.displayRegexCount !== undefined
+          ? nonNegativeInt(diag.displayRegexCount)
+          : 0;
+  const regexRuleCount =
+    rawSource?.regexRuleCount !== undefined
+      ? nonNegativeInt(rawSource.regexRuleCount)
+      : rules.length > 0
+        ? rules.length
+        : diag?.regexRuleCount !== undefined
+          ? nonNegativeInt(diag.regexRuleCount)
+          : promptRegexCount + displayRegexCount;
+  return {
+    promptRegexCount,
+    displayRegexCount,
+    regexRuleCount,
+  };
+}
+
+/**
+ * Normalize PresetRuntimeOptions flags (applyDisplayRegex defaults to true; others default to false).
  */
 export function normalizePresetRuntimeOptions(rawOptions) {
   const src =
@@ -1411,6 +1475,8 @@ export function normalizePresetRuntimeOptions(rawOptions) {
   return {
     applySampling: Boolean(src.applySampling),
     applyPromptRegex: Boolean(src.applyPromptRegex),
+    applyDisplayRegex:
+      src.applyDisplayRegex !== undefined ? Boolean(src.applyDisplayRegex) : true,
     allowPrefill: Boolean(src.allowPrefill),
     allowSystemRole: Boolean(src.allowSystemRole),
   };
@@ -1447,6 +1513,10 @@ export function normalizePresetDiagnostics(raw) {
     parsedSamplingFields,
     importedRegexRules: nonNegativeInt(raw.importedRegexRules),
     skippedRegexRules: nonNegativeInt(raw.skippedRegexRules),
+    promptRegexCount:
+      raw.promptRegexCount !== undefined ? nonNegativeInt(raw.promptRegexCount) : null,
+    displayRegexCount:
+      raw.displayRegexCount !== undefined ? nonNegativeInt(raw.displayRegexCount) : null,
     issueCounts,
     ignoredExtensions,
     ignoredSamplingParams: Boolean(raw.ignoredSamplingParams),
@@ -1462,6 +1532,15 @@ export function normalizePresetSummary(rawSummary) {
   }
   const id = typeof rawSummary.id === "string" ? rawSummary.id : "";
   if (!id.length) return null;
+  const promptRegexCount =
+    rawSummary.promptRegexCount !== undefined
+      ? nonNegativeInt(rawSummary.promptRegexCount)
+      : nonNegativeInt(rawSummary.regexRuleCount);
+  const displayRegexCount = nonNegativeInt(rawSummary.displayRegexCount);
+  const regexRuleCount =
+    rawSummary.regexRuleCount !== undefined
+      ? nonNegativeInt(rawSummary.regexRuleCount)
+      : promptRegexCount + displayRegexCount;
   return {
     id,
     name: typeof rawSummary.name === "string" && rawSummary.name.trim() ? rawSummary.name.trim() : id,
@@ -1478,7 +1557,9 @@ export function normalizePresetSummary(rawSummary) {
     tailBlocks: nonNegativeInt(rawSummary.tailBlocks),
     depthBlocks: nonNegativeInt(rawSummary.depthBlocks),
     hasSampling: Boolean(rawSummary.hasSampling),
-    regexRuleCount: nonNegativeInt(rawSummary.regexRuleCount),
+    regexRuleCount,
+    promptRegexCount,
+    displayRegexCount,
     hasPrefill: Boolean(rawSummary.hasPrefill),
     flaggedBlocks: nonNegativeInt(rawSummary.flaggedBlocks),
   };
@@ -1602,6 +1683,11 @@ export function normalizeSessionPreset(rawPreset) {
     rawPreset.defaultEnabled && typeof rawPreset.defaultEnabled === "object" && !Array.isArray(rawPreset.defaultEnabled)
       ? { ...rawPreset.defaultEnabled }
       : null;
+  const regexRules = normalizePresetRegexRules(rawPreset.regexRules);
+  const { promptRegexCount, displayRegexCount, regexRuleCount } = resolvePresetRegexCounts(
+    rawPreset,
+    regexRules,
+  );
   return {
     presetId,
     name: typeof rawPreset.name === "string" && rawPreset.name.trim() ? rawPreset.name.trim() : presetId,
@@ -1609,7 +1695,10 @@ export function normalizeSessionPreset(rawPreset) {
     groups,
     blocks,
     sampling: normalizePresetSampling(rawPreset.sampling),
-    regexRules: normalizePresetRegexRules(rawPreset.regexRules),
+    regexRules,
+    promptRegexCount,
+    displayRegexCount,
+    regexRuleCount,
     prefill: typeof rawPreset.prefill === "string" ? rawPreset.prefill : "",
     runtimeOptions: normalizePresetRuntimeOptions(rawPreset.runtimeOptions),
     defaultEnabled,
@@ -1669,6 +1758,138 @@ export function formatIsolationBadgeLabel(t, isolation) {
 }
 
 /**
+ * Normalize Tavern session displayPreview payloads ({ text, changed, matches } | null).
+ */
+export function normalizeDisplayPreview(rawPreview) {
+  if (!rawPreview || typeof rawPreview !== "object" || Array.isArray(rawPreview)) {
+    return null;
+  }
+  return {
+    text: typeof rawPreview.text === "string" ? rawPreview.text : "",
+    changed: Boolean(rawPreview.changed),
+    matches: nonNegativeInt(rawPreview.matches),
+  };
+}
+
+function normalizeExplicitCapabilityState(rawVal) {
+  if (typeof rawVal !== "string") return "";
+  const s = rawVal.trim().toLowerCase().replace(/-/g, "_");
+  if (s === "forwardable" || s === "supported") return "forwardable";
+  if (
+    s === "endpoint_dependent" ||
+    s === "endpoint" ||
+    s === "conditional" ||
+    s === "opt_in"
+  ) {
+    return "endpoint_dependent";
+  }
+  if (s === "unmapped" || s === "unknown") return "unmapped";
+  if (s === "unsupported" || s === "disabled" || s === "none") return "unsupported";
+  return "";
+}
+
+function inferCapabilitySupportState(rawState, rawFlag, tier, transport, capKey, notes) {
+  const explicit = normalizeExplicitCapabilityState(rawState);
+  if (explicit) return explicit;
+  const fromFlagString = normalizeExplicitCapabilityState(rawFlag);
+  if (fromFlagString) return fromFlagString;
+  const noteText = Array.isArray(notes) ? notes.join(" ").toLowerCase() : "";
+  if (rawFlag === true) {
+    if (
+      capKey === "assistantPrefill" &&
+      (tier === "full" ||
+        transport === "chat_completions" ||
+        transport === "litellm" ||
+        noteText.includes("endpoint"))
+    ) {
+      return "endpoint_dependent";
+    }
+    return "forwardable";
+  }
+  if (
+    transport === "unknown" ||
+    tier === "unknown" ||
+    noteText.includes("unmapped") ||
+    noteText.includes("on the unknown transport")
+  ) {
+    return "unmapped";
+  }
+  if (
+    (capKey === "samplingParams" && noteText.includes("sampling overrides are unavailable")) ||
+    (capKey === "assistantPrefill" && noteText.includes("assistant prefill is unavailable"))
+  ) {
+    return "unsupported";
+  }
+  if (tier === "antigravity" || tier === "codex" || transport === "responses_ws") {
+    return "unsupported";
+  }
+  if (rawFlag === false) {
+    return noteText.includes("endpoint") ? "endpoint_dependent" : "unsupported";
+  }
+  if (tier === "full" || tier === "anthropic") {
+    return "endpoint_dependent";
+  }
+  return "unmapped";
+}
+
+function capabilityToneClass(capState) {
+  if (capState === "forwardable") return "is-ok";
+  if (capState === "endpoint_dependent") return "is-info";
+  if (capState === "unmapped") return "is-warn";
+  return "is-muted";
+}
+
+function capabilityStateText(t, capState) {
+  if (capState === "forwardable") return t("presetCapStateForwardable");
+  if (capState === "endpoint_dependent") return t("presetCapStateEndpoint");
+  if (capState === "unmapped") return t("presetCapStateUnmapped");
+  return t("presetCapStateUnsupported");
+}
+
+/**
+ * Build localized transport capability chips for PresetControls and TelemetryPanel.
+ */
+export function buildProviderCapabilityChips(t, caps) {
+  if (!caps) return [];
+  const samplingState = caps.samplingState || (caps.samplingParams ? "forwardable" : "unsupported");
+  const prefillState = caps.prefillState || (caps.assistantPrefill ? "forwardable" : "unsupported");
+  return [
+    {
+      key: "multiSystem",
+      label: t("presetCapMultiSystem"),
+      supported: Boolean(caps.multiSystem),
+      state: caps.multiSystem ? "forwardable" : "unsupported",
+      toneClass: caps.multiSystem ? "is-ok" : "is-muted",
+      title: t("presetCapMultiSystem"),
+    },
+    {
+      key: "depthInjection",
+      label: t("presetCapDepth"),
+      supported: Boolean(caps.depthInjection),
+      state: caps.depthInjection ? "forwardable" : "unsupported",
+      toneClass: caps.depthInjection ? "is-ok" : "is-muted",
+      title: t("presetCapDepth"),
+    },
+    {
+      key: "samplingParams",
+      label: `${t("presetCapSampling")} · ${capabilityStateText(t, samplingState)}`,
+      supported: samplingState === "forwardable",
+      state: samplingState,
+      toneClass: capabilityToneClass(samplingState),
+      title: `${t("presetCapSampling")}: ${capabilityStateText(t, samplingState)}`,
+    },
+    {
+      key: "assistantPrefill",
+      label: `${t("presetCapPrefill")} · ${capabilityStateText(t, prefillState)}`,
+      supported: prefillState === "forwardable",
+      state: prefillState,
+      toneClass: capabilityToneClass(prefillState),
+      title: `${t("presetCapPrefill")}: ${capabilityStateText(t, prefillState)}`,
+    },
+  ];
+}
+
+/**
  * Normalize session/telemetry provider capability payloads.
  */
 export function normalizeProviderCapabilities(rawCaps) {
@@ -1683,14 +1904,44 @@ export function normalizeProviderCapabilities(rawCaps) {
     rawTier === "codex"
       ? rawTier
       : rawTier || "full";
+  const transport =
+    typeof rawCaps.transport === "string" ? rawCaps.transport.trim().toLowerCase() : "";
+  const notes = normalizeStringList(rawCaps.notes);
+  const samplingState = inferCapabilitySupportState(
+    rawCaps.samplingState ?? rawCaps.samplingStatus ?? rawCaps.samplingSupport ?? rawCaps.samplingMode,
+    rawCaps.samplingParams,
+    tier,
+    transport,
+    "samplingParams",
+    notes,
+  );
+  const prefillState = inferCapabilitySupportState(
+    rawCaps.prefillState ?? rawCaps.prefillStatus ?? rawCaps.prefillSupport ?? rawCaps.prefillMode,
+    rawCaps.assistantPrefill,
+    tier,
+    transport,
+    "assistantPrefill",
+    notes,
+  );
+  const samplingParams =
+    typeof rawCaps.samplingParams === "string"
+      ? samplingState === "forwardable" || samplingState === "endpoint_dependent"
+      : Boolean(rawCaps.samplingParams);
+  const assistantPrefill =
+    typeof rawCaps.assistantPrefill === "string"
+      ? prefillState === "forwardable" || prefillState === "endpoint_dependent"
+      : Boolean(rawCaps.assistantPrefill);
   return {
     tier,
+    transport,
     multiSystem: Boolean(rawCaps.multiSystem),
     depthInjection:
       rawCaps.depthInjection !== undefined ? Boolean(rawCaps.depthInjection) : true,
-    assistantPrefill: Boolean(rawCaps.assistantPrefill),
-    samplingParams: Boolean(rawCaps.samplingParams),
-    notes: normalizeStringList(rawCaps.notes),
+    assistantPrefill,
+    samplingParams,
+    samplingState,
+    prefillState,
+    notes,
   };
 }
 
@@ -1711,6 +1962,10 @@ export function normalizePresetTelemetry(rawTelemetry) {
     rawTelemetry.regexEnabled !== undefined
       ? Boolean(rawTelemetry.regexEnabled)
       : Boolean(rawTelemetry.applyPromptRegex);
+  const applyDisplayRegex =
+    typeof rawTelemetry.applyDisplayRegex === "boolean"
+      ? rawTelemetry.applyDisplayRegex
+      : null;
   return {
     presetId: typeof rawTelemetry.presetId === "string" ? rawTelemetry.presetId : "",
     name: typeof rawTelemetry.name === "string" ? rawTelemetry.name : "",
@@ -1724,8 +1979,11 @@ export function normalizePresetTelemetry(rawTelemetry) {
     activeCount: nonNegativeInt(rawTelemetry.activeCount),
     prefillApplied: Boolean(rawTelemetry.prefillApplied),
     regexMatches: nonNegativeInt(rawTelemetry.regexMatches),
+    promptRegexCount: nonNegativeInt(rawTelemetry.promptRegexCount),
+    displayRegexCount: nonNegativeInt(rawTelemetry.displayRegexCount),
     regexEnabled,
     applyPromptRegex: Boolean(rawTelemetry.applyPromptRegex),
+    applyDisplayRegex,
     hasSystemBlocks:
       typeof rawTelemetry.hasSystemBlocks === "boolean"
         ? rawTelemetry.hasSystemBlocks
@@ -1800,28 +2058,59 @@ export function shouldApplyPresetStateReply(curState, nextState, allowInactiveRe
   return true;
 }
 
+function normalizeSessionDisplaySlice(state) {
+  if (!state || typeof state !== "object" || (state.mode !== "tavern" && state.mode !== "novel")) {
+    return state;
+  }
+  const presetDisplayCount = state.preset ? nonNegativeInt(state.preset.displayRegexCount) : 0;
+  const applyDisplayRegex =
+    state.applyDisplayRegex !== undefined
+      ? Boolean(state.applyDisplayRegex)
+      : state.preset?.runtimeOptions?.applyDisplayRegex !== undefined
+        ? Boolean(state.preset.runtimeOptions.applyDisplayRegex)
+        : true;
+  const displayRegexCount =
+    state.displayRegexCount !== undefined && state.displayRegexCount !== null
+      ? nonNegativeInt(state.displayRegexCount)
+      : presetDisplayCount;
+  const displayPreview =
+    state.mode === "tavern" ? normalizeDisplayPreview(state.displayPreview) : null;
+  return {
+    ...state,
+    applyDisplayRegex,
+    displayRegexCount,
+    displayPreview,
+  };
+}
+
 /**
- * Preserve fresher preset, presetRevision, isolation, and providerCapabilities slices
- * on concurrent state replies so out-of-order responses never roll back newer engine state.
+ * Preserve fresher preset, presetRevision, isolation, providerCapabilities, and display-regex
+ * slices on concurrent state replies so out-of-order responses never roll back newer engine state.
  * Pass allowInactiveReset=true only for confirmed current-generation or live push resets.
  */
 export function preserveFresherPresetSlice(curState, nextState, allowInactiveReset) {
   const canResetInactive = allowInactiveReset === true;
   if (!nextState || typeof nextState !== "object") return nextState;
   if (!curState || typeof curState !== "object" || curState.mode !== nextState.mode) {
-    return nextState;
+    return normalizeSessionDisplaySlice(nextState);
   }
   if (canResetInactive && nextState.active === false) {
     return {
       ...nextState,
       preset: null,
       presetRevision: 0,
+      applyDisplayRegex: true,
+      displayRegexCount: 0,
+      displayPreview: null,
     };
   }
   const curRev = extractExplicitPresetRevision(curState);
   const nextRev = extractExplicitPresetRevision(nextState);
   const isStaleRev = curRev !== null && nextRev !== null && nextRev < curRev;
   const merged = { ...nextState };
+  const sameSessionCard =
+    (curState.cardId || "") === (nextState.cardId || "") &&
+    curState.active === nextState.active;
   if (isStaleRev) {
     merged.preset = curState.preset;
     merged.presetRevision = curRev;
@@ -1830,6 +2119,15 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
     }
     if (curState.providerCapabilities !== undefined) {
       merged.providerCapabilities = curState.providerCapabilities;
+    }
+    if (sameSessionCard && curState.applyDisplayRegex !== undefined) {
+      merged.applyDisplayRegex = Boolean(curState.applyDisplayRegex);
+    }
+    if (sameSessionCard && curState.displayRegexCount !== undefined) {
+      merged.displayRegexCount = nonNegativeInt(curState.displayRegexCount);
+    }
+    if (sameSessionCard && curState.displayPreview !== undefined) {
+      merged.displayPreview = normalizeDisplayPreview(curState.displayPreview);
     }
   } else {
     const isTransitionToDormant =
@@ -1847,8 +2145,30 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
     ) {
       merged.providerCapabilities = curState.providerCapabilities;
     }
+    if (merged.applyDisplayRegex === undefined) {
+      if (!isTransitionToDormant && sameSessionCard && curState.applyDisplayRegex !== undefined) {
+        merged.applyDisplayRegex = Boolean(curState.applyDisplayRegex);
+      } else if (merged.preset?.runtimeOptions?.applyDisplayRegex !== undefined) {
+        merged.applyDisplayRegex = Boolean(merged.preset.runtimeOptions.applyDisplayRegex);
+      }
+    }
+    if (merged.displayRegexCount === undefined) {
+      if (!isTransitionToDormant && sameSessionCard && curState.displayRegexCount !== undefined) {
+        merged.displayRegexCount = nonNegativeInt(curState.displayRegexCount);
+      } else if (merged.preset?.displayRegexCount !== undefined) {
+        merged.displayRegexCount = nonNegativeInt(merged.preset.displayRegexCount);
+      }
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(nextState, "displayPreview") &&
+      !isTransitionToDormant &&
+      sameSessionCard &&
+      curState.displayPreview !== undefined
+    ) {
+      merged.displayPreview = normalizeDisplayPreview(curState.displayPreview);
+    }
   }
-  return merged;
+  return normalizeSessionDisplaySlice(merged);
 }
 
 /**
@@ -1863,6 +2183,7 @@ export function formatPresetIssueLabel(t, code, count) {
     case "script_dependency":
       return t("presetIssueScriptDependency", { count });
     case "tool_hijack":
+    case "tool_like_directive":
       return t("presetIssueToolHijack", { count });
     case "template_syntax":
       return t("presetIssueTemplateSyntax", { count });

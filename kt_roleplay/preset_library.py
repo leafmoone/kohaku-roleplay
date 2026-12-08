@@ -10,11 +10,13 @@ from .library import CardNotFound, _open
 from .presets import (
     PresetDocument,
     PresetSummary,
+    PromptRegexRule,
     SessionPreset,
     builtin_presets,
     export_preset_st_json,
     get_builtin_preset,
     parse_preset_bytes,
+    regex_counts,
 )
 
 
@@ -28,7 +30,7 @@ def _summary(key: str, doc: PresetDocument, built_in: bool) -> dict:
     return PresetSummary(id=key, name=doc.name, description=doc.description, builtIn=built_in,
                          format=doc.diagnostics.format, totalBlocks=len(doc.blocks), headBlocks=head,
                          tailBlocks=len(doc.blocks)-head-depth, depthBlocks=depth,
-                         hasSampling=bool(doc.sampling.model_dump(exclude_none=True)), regexRuleCount=len(doc.regexRules),
+                         hasSampling=bool(doc.sampling.model_dump(exclude_none=True)), **regex_counts(doc.regexRules),
                          hasPrefill=bool(doc.prefill), flaggedBlocks=sum(bool(b.issues) for b in doc.blocks)).model_dump()
 
 
@@ -36,8 +38,16 @@ def list_presets(directory: Path) -> tuple[list[dict], dict[str, str]]:
     items = [_summary(key, doc, True) for key, doc in builtin_presets().items()]
     with _open(directory) as db:
         # The catalog lists summaries; never send original uploads or full blocks here.
-        items.extend(PresetSummary.model_validate_json(row[0]).model_dump() for row in db.execute(
-            "SELECT json_extract(document, '$.summary') FROM presets ORDER BY name COLLATE NOCASE,id"))
+        for stored, legacy_rules in db.execute("""
+            SELECT json_extract(document, '$.summary'),
+                   CASE WHEN json_type(document, '$.summary.promptRegexCount') IS NULL
+                        THEN json_extract(document, '$.preset.regexRules') END
+              FROM presets ORDER BY name COLLATE NOCASE, id
+        """):
+            summary = PresetSummary.model_validate_json(stored).model_dump()
+            if legacy_rules is not None:
+                summary.update(regex_counts([PromptRegexRule.model_validate(r) for r in json.loads(legacy_rules)]))
+            items.append(summary)
         defaults = dict(db.execute('SELECT card_id,preset_id FROM card_presets'))
     return items, defaults
 

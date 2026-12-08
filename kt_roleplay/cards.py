@@ -21,6 +21,7 @@ from .legacy_web import LegacyRemoteOpening, LegacyWebRule, opening_web_rules
 from .lore import LoreBook
 from .panels import NativePanel, read_panels
 from .portraits import PortraitAsset, PortraitRule, read_portraits
+from .presets import PromptRegexRule, parse_st_regex_rules
 from .scene_media import read_scene_media
 from .worldbook import read_worldbook
 
@@ -86,6 +87,7 @@ class ParsedCard(BaseModel):
     gameplay_pack: GameplayPack | None = None
     web_panel: WebPanel | None = None
     legacy_web_rules: list[LegacyWebRule] = Field(default_factory=list)
+    display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     legacy_remote_opening: LegacyRemoteOpening | None = None
 
     @cached_property
@@ -209,13 +211,18 @@ def _parse_document(version: Literal[1, 2, 3], data: dict, portrait: bytes | Non
     if cover is not None:
         portrait = base64.b64decode(cover.data)
     openings = [fields.first_mes, *fields.alternate_greetings]
-    legacy_web, remote_opening = opening_web_rules(extensions, openings, warnings)
+    legacy_web, remote_opening, consumed = opening_web_rules(extensions, openings, warnings)
+    raw_regex = extensions.get('regex_scripts') if isinstance(extensions, dict) else None
+    display_regex, _ = parse_st_regex_rules([
+        row for i, row in enumerate(raw_regex) if i not in consumed
+        and isinstance(row, dict) and row.get('markdownOnly') is True
+    ] if isinstance(raw_regex, list) else [])
     card = ParsedCard(version=version, fields=fields, book=book, warnings=warnings,
                       portrait=portrait, state_fields=definitions, portraits=portraits, source_format=fmt,
                       native_panels=panels, invalid_native_panels=bad_panels,
                       scripts=inspect_card_scripts(extensions),
                       gameplay_pack=pack, legacy_web_rules=legacy_web,
-                      legacy_remote_opening=remote_opening)
+                      legacy_remote_opening=remote_opening, display_regex_rules=display_regex)
     if book is not None:
         _ = card.lore
     return card

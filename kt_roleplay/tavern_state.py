@@ -18,7 +18,7 @@ from .mvu import MvuInit
 from .opening_page_library import CALLBACK_RUNTIME, OpeningPageIssue, OpeningPageRuntime
 from .panels import NativePanel
 from .portraits import PortraitRule
-from .presets import SessionPreset
+from .presets import PromptRegexRule, SessionPreset
 from .projections import Player
 from .script_session import SessionScripts
 from .worldbook_library import WorldbookReference
@@ -82,6 +82,8 @@ class TavernSession(Arguments):
     openingSent: bool = False
     openingId: str | None = None
     enableStoryChoices: bool = True
+    apply_display_regex: bool = True
+    display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     hasPortrait: bool = False
     portrait_rules: list[PortraitRule] = Field(default_factory=list)
     state_fields: list[StateField] = Field(default_factory=list)

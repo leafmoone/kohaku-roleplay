@@ -929,7 +929,7 @@ const EN_FALLBACK = {
     "Flagged blocks inject plain text only when enabled; scripts and unsupported macros are never executed. Export converts to standard SillyTavern JSON format.",
   presetLibraryTitle: "Preset Library",
   presetLibraryScope:
-    "Manage roleplay & SillyTavern presets. Isolated RP sessions compile Head, @Depth, and Tail slots with optional sampling, promptOnly regex, and assistant prefill—without executing scripts.",
+    "Manage roleplay & SillyTavern presets. Isolated RP sessions compile Head, @Depth, and Tail slots with optional sampling, promptOnly/display regex, and assistant prefill—without executing scripts.",
   presetSupportedHint:
     "Import SillyTavern Chat Completion JSON or native preset JSON (up to {mb} MiB).",
   presetImportBtn: "Import Preset JSON",
@@ -966,13 +966,19 @@ const EN_FALLBACK = {
     "Extra unsupported sampling parameters (such as min_p, top_a, seed, reasoning_effort) were ignored.",
   presetDiagParsedSamplingLabel: "Parsed sampling:",
   presetDiagRegexSummary:
-    "promptOnly regex: {imported} imported, {skipped} skipped.",
+    "Regex rules: {imported} imported, {skipped} skipped.",
   presetCountsThreeSlots: "{head} head / {depth} @depth / {tail} tail",
   presetHasSamplingBadge: "Sampling",
   presetRegexCountBadge: "{count} regex",
+  presetPromptRegexCountBadge: "Prompt regex: {count}",
+  presetDisplayRegexCountBadge: "Display regex: {count}",
   presetHasPrefillBadge: "Prefill",
   presetSamplingSectionTitle: "Sampling Parameters",
-  presetRegexSectionTitle: "promptOnly Regex Rules",
+  presetRegexSectionTitle: "Regex Rules",
+  presetDisplayRegexDetailNote:
+    "markdownOnly display regex rules format rendered output only and never alter prompt messages or KV cache.",
+  presetRegexTypePrompt: "Prompt",
+  presetRegexTypeDisplay: "Display",
   presetRegexDepthRange: "depth {min}..{max}",
   presetRegexDepthMin: "depth >= {min}",
   presetRegexDepthMax: "depth <= {max}",
@@ -980,7 +986,7 @@ const EN_FALLBACK = {
   presetIssueProprietaryMacro: "Proprietary macro ({count})",
   presetIssueUnsupportedMacro: "Unsupported macro ({count})",
   presetIssueScriptDependency: "Script dependency ({count})",
-  presetIssueToolHijack: "Tool hijack ({count})",
+  presetIssueToolHijack: "Tool-like directive ({count})",
   presetIssueTemplateSyntax: "Template syntax ({count})",
   presetIssueUnknown: "{code} ({count})",
   presetTailSectionTitle: "Live Directives (tail)",
@@ -1035,19 +1041,39 @@ const EN_FALLBACK = {
   presetCapDepth: "@Depth",
   presetCapSampling: "Sampling",
   presetCapPrefill: "Prefill",
+  presetCapStateForwardable: "Forwardable",
+  presetCapStateEndpoint: "Endpoint",
+  presetCapStateUnmapped: "Unmapped",
+  presetCapStateUnsupported: "Off",
   presetOptApplySampling: "Apply Sampling",
   presetOptPromptRegex: "Prompt Regex",
+  presetOptDisplayRegex: "Display Regex",
   presetOptAllowPrefill: "Assistant Prefill",
   presetOptAllowSystemRole: "Allow System Role",
   presetOptSamplingEmptyHint: "Preset defines no sampling parameters.",
+  presetOptSamplingForwardableHint:
+    "Transport forwards active sampling overrides to the provider.",
+  presetOptSamplingEndpointHint:
+    "Opt-in sampling overrides are forwarded; acceptance depends on the endpoint/model.",
+  presetOptSamplingUnmappedHint:
+    "Provider transport is unmapped; sampling overrides are forwarded opt-in when enabled.",
   presetOptSamplingUnsupportedHint:
-    "Current provider/model does not accept sampling overrides.",
+    "Current transport does not advertise sampling overrides (toggle stays available opt-in).",
   presetOptRegexEmptyHint: "No promptOnly regex rules in this preset.",
   presetOptRegexKvHint:
     "Transforms compiled history before send; rewriting older turns invalidates KV cache prefix.",
+  presetOptDisplayRegexEmptyHint: "No markdownOnly display regex rules in this preset.",
+  presetOptDisplayRegexHint:
+    "Controls preset markdownOnly display rules locally (subject to session Display Regex switch; never mutates prompt or prose).",
   presetOptPrefillEmptyHint: "No assistant prefill defined in this preset.",
+  presetOptPrefillForwardableHint:
+    "Transport forwards trailing assistant prefill to guide continuation.",
+  presetOptPrefillEndpointHint:
+    "Opt-in assistant prefill sends a trailing assistant message; continuation depends on the endpoint.",
+  presetOptPrefillUnmappedHint:
+    "Provider transport is unmapped; trailing assistant prefill can still be forwarded opt-in.",
   presetOptPrefillUnsupportedHint:
-    "Current provider/model does not support assistant prefill.",
+    "Current transport does not advertise assistant prefill (omitted if unsupported).",
   presetOptSystemRoleBuiltInHint:
     "Built-in presets are trusted and honor head system framing automatically in pure RP.",
   presetOptSystemRoleEmptyHint:
@@ -1079,7 +1105,21 @@ const EN_FALLBACK = {
   telemetryPresetHeadStat: "Head ~{tokens} tok ({count} active)",
   telemetryPresetDepthStat: "@Depth ~{tokens} tok ({count} active)",
   telemetryPresetTailStat: "Tail ~{tokens} tok ({count} active)",
-  telemetryPresetRegexMatches: "Regex: {count} matches",
+  telemetryPresetRegexMatches: "Prompt regex: {count} matches",
+  telemetryPresetDisplayRegexCount: "Display regex: {count} ({state} · output only)",
+  telemetryPresetDisplayRegexRuleCount: "Display regex: {count} (output only)",
+  displayRegexEmptyOutput: "(Empty after display formatting)",
+  displayRegexStateOn: "On",
+  displayRegexStateOff: "Off",
+  displayRegexStatusOn: "Display Regex: On ({count})",
+  displayRegexStatusOff: "Display Regex: Off ({count})",
+  novelReaderDisplayModeLabel: "Reading display mode",
+  novelReaderModeFormatted: "Formatted",
+  novelReaderModeRawEdit: "Raw Edit",
+  tavernDisplayPreviewTitle: "Formatted Reply Preview",
+  tavernDisplayPreviewMatches: "{count} match(es)",
+  tavernDisplayPreviewHint:
+    "Safe plain-text preview after markdownOnly rules (host chat history stays unchanged).",
   telemetryPresetPrefillApplied: "Prefill applied",
   telemetryPresetSystemRoleHonored: "System Role: Honored",
   telemetryPresetSystemRoleDemoted: "System Role: Demoted to User",

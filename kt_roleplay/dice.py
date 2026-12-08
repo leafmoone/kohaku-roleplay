@@ -62,10 +62,14 @@ def parse_expression(expression: str) -> tuple[int, int, int]:
     return count, sides, modifier
 
 
+def roll_group(count: int, sides: int) -> list[int]:
+    return [_RANDOM.randint(1, sides) for _ in range(count)]
+
+
 def roll(args: DiceArgs, actor: str, replay_key: str | None, send: bool) -> SavedRoll:
     count, sides, modifier = parse_expression(args.expression)
     groups = [
-        [_RANDOM.randint(1, sides) for _ in range(count)]
+        roll_group(count, sides)
         for _ in range(1 if args.mode == "normal" else 2)
     ]
     totals = [sum(group) + modifier for group in groups]

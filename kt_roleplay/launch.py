@@ -177,18 +177,25 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
             if card.lore is not None:
                 books.append(WorldbookSnapshot(id=f"card:{key}", name=card.fields.name, book=card.lore))
     narrator_id = body.narratorCardId
+    display_rules = []
     if not narrator_id or narrator_id == DEFAULT_NARRATOR_ID:
         narrator = default_narrator_narrator()
     elif narrator_id == "__none__":
         narrator = None
     else:
-        narrator = card_voice(narrator_id, _library_card(narrator_id).fields)
+        narrator_card = _library_card(narrator_id)
+        narrator = card_voice(narrator_id, narrator_card.fields)
+        display_rules.extend(narrator_card.display_regex_rules)
     style_id = body.styleCardId
-    style = card_voice(style_id, _library_card(style_id).fields) if style_id else None
+    style_card = _library_card(style_id) if style_id else None
+    style = card_voice(style_id, style_card.fields) if style_id and style_card else None
+    if style_card is not None and style_id != narrator_id:
+        display_rules.extend(style_card.display_regex_rules)
     settings = NovelSettings(title=(body.name or "").strip() or "Roleplay Novel", playerMode=body.playerMode,
                             playerName=player_name, playerPersona=body.playerPersona,
                             premise=body.premise, sheetHint=body.sheetHint, narrator=narrator, style=style,
-                            includeCardLore=body.includeCardLore, enableStoryChoices=body.enableStoryChoices)
+                            includeCardLore=body.includeCardLore, enableStoryChoices=body.enableStoryChoices,
+                            display_regex_rules=display_rules)
     recipes = [director_recipe(directory / "recipes", root_name)]
     try:
         session = await host.sessions.start_creature(recipes[0], name=root_name)

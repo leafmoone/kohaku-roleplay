@@ -12,8 +12,8 @@ except ImportError:  # --no-deps installations can still use literal keywords.
 _DELIMITED = re.compile(r"/(.+)/([a-zA-Z]*)", re.DOTALL)
 _REPEAT = re.compile(r"(?<!\\)\{([0-9]+)(?:,([0-9]*))?\}")
 _EXTENSION = re.compile(r"\(\?(?![:=!]|<[=!])|\(\*|\)\{")
-_MAX_PATTERN = 256
-_MAX_TEXT = 8_192
+_MAX_PATTERN = 2000
+_MAX_TEXT = 65_536
 _FLAGS = frozenset("imsu")
 
 
@@ -48,12 +48,12 @@ class MatchBudget:
     """Limit total regex execution for one prompt, across books and recursion."""
 
     def __init__(self) -> None:
-        self.remaining = 0.025
+        self.remaining = 0.20
 
     def found(self, key: str, text: str) -> bool:
         if self.remaining <= 0 or (pattern := _compiled(key)) is None:
             raise TimeoutError("World-info regex unavailable or exhausted")
-        timeout = min(self.remaining, 0.005)
+        timeout = min(self.remaining, 0.04)
         start = perf_counter()
         try:
             result = bool(pattern.search(text[-_MAX_TEXT:], timeout=timeout))

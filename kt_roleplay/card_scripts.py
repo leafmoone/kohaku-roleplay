@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 _LOCAL_IMPORT = re.compile(r"(?m)(?:^|;)\s*(?:import\s*(?:\(|[\"'{*]|[\w$.]+\s+from\b)|export\s+[^\n]*\bfrom\b)")
 _MAX_CODE_BYTES = 64 * 1024
 _MAX_SCRIPTS = 12
+MAX_SCRIPT_BUTTONS = 32
+MAX_MESSAGE_SNIPPET = 16_384
 
 
 class ScriptButton(BaseModel):
@@ -22,7 +24,7 @@ class CardScript(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     content: str
     enabled: bool
-    buttons: list[str] = Field(default_factory=list, max_length=8)
+    buttons: list[str] = Field(default_factory=list, max_length=MAX_SCRIPT_BUTTONS)
     buttons_enabled: bool = True
     issue: str | None = None
     module: bool = False
@@ -80,7 +82,7 @@ def inspect_card_scripts(extensions: dict | None) -> list[CardScript]:
             buttons = buttons.get('buttons', [])
         visible = []
         if isinstance(buttons, list):
-            for button in buttons[:8]:
+            for button in buttons[:MAX_SCRIPT_BUTTONS]:
                 title = button.get("name") if isinstance(button, dict) else button
                 if isinstance(button, dict) and button.get("visible") is False:
                     continue

@@ -11,7 +11,7 @@ from typing import Protocol
 from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from .card_scripts import CardScript, ScriptButton
+from .card_scripts import MAX_SCRIPT_BUTTONS, CardScript, ScriptButton
 from .mvu import validate_updated_values
 from .script_values import CardScriptError, assert_js_numbers, validated_script_values
 from .tool_base import DirectTool
@@ -74,7 +74,7 @@ def _inactive(names: object) -> list[str]:
 
 
 def _appended_rows(buttons: list[ScriptButton], proposals: object) -> list[ScriptButton]:
-    if not isinstance(proposals, list) or len(proposals) > 8:
+    if not isinstance(proposals, list) or len(proposals) > MAX_SCRIPT_BUTTONS:
         raise CardScriptError('Invalid button list from card script worker')
     next_buttons = [ScriptButton.model_validate(row) for row in proposals]
     if next_buttons[:len(buttons)] != buttons or len({row.name for row in next_buttons}) != len(next_buttons):

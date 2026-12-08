@@ -16,6 +16,7 @@ import {
   extractSafePersonaDraft,
   findPrivilegedRootCreature,
   isRoleplayRuntimeActive,
+  normalizeDisplayPreview,
   normalizeStateFields,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
@@ -23,6 +24,7 @@ import {
   projectNovelView,
   resolveSessionPresetRevision,
   shouldApplyPresetStateReply,
+  splitNovelProseParagraphs,
 } from "./helpers.js";
 import { CardMediaGallery } from "./CardMediaGallery.js";
 import { CardWebPanel } from "./CardWebPanel.js";
@@ -166,6 +168,9 @@ export const RoleplayDockPanel = {
     const resumeError = ref("");
     const storyChoicesBusy = ref(false);
     let storyChoicesSeq = 0;
+    const displayRegexBusy = ref(false);
+    let displayRegexSeq = 0;
+    const displayPreviewExpanded = ref(true);
 
     const authoritativeState = shallowRef(owner.state.value || null);
     const state = computed(() => authoritativeState.value || {});
@@ -182,6 +187,32 @@ export const RoleplayDockPanel = {
     const active = computed(() => Boolean(state.value.active));
     const runtimeActive = computed(() => isRoleplayRuntimeActive(state.value));
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
+    const sessionApplyDisplayRegex = computed(() => {
+      if (state.value?.applyDisplayRegex !== undefined) {
+        return Boolean(state.value.applyDisplayRegex);
+      }
+      if (state.value?.preset?.runtimeOptions?.applyDisplayRegex !== undefined) {
+        return Boolean(state.value.preset.runtimeOptions.applyDisplayRegex);
+      }
+      return true;
+    });
+    const sessionDisplayRegexCount = computed(() => {
+      if (state.value?.displayRegexCount !== undefined && state.value?.displayRegexCount !== null) {
+        const raw = Number(state.value.displayRegexCount);
+        if (Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+      }
+      return Number(state.value?.preset?.displayRegexCount) || 0;
+    });
+    const sessionDisplayPreview = computed(() =>
+      mode.value === "tavern" ? normalizeDisplayPreview(state.value?.displayPreview) : null,
+    );
+    const displayPreviewParagraphs = computed(() => {
+      const preview = sessionDisplayPreview.value;
+      if (!preview) return [];
+      const paras = splitNovelProseParagraphs(preview.text);
+      if (paras.length) return paras;
+      return preview.text.trim() ? [preview.text] : [];
+    });
     const greetings = computed(() => collectGreetings(selectedDetail.value?.fields));
     const selectedCardSummary = computed(
       () => cards.value.find((card) => card.id === selectedCardId.value) || null,
@@ -704,10 +735,19 @@ export const RoleplayDockPanel = {
       }
       return map;
     });
+    const novelLatestFormattedEmpty = computed(() => {
+      const chapters = novelView.value.chapters;
+      if (!chapters.length || !sessionApplyDisplayRegex.value) return false;
+      const last = chapters[chapters.length - 1];
+      return typeof last.displayProse === "string" && last.displayProse.length === 0;
+    });
     const novelLatestDisplayProse = computed(() => {
       const chapters = novelView.value.chapters;
       if (chapters.length) {
         const last = chapters[chapters.length - 1];
+        if (sessionApplyDisplayRegex.value && typeof last.displayProse === "string") {
+          return last.displayProse;
+        }
         return last.cleanProse || last.prose || novelView.value.latestProse;
       }
       return novelView.value.latestProse;
@@ -939,6 +979,7 @@ export const RoleplayDockPanel = {
       scriptMutationSeq += 1;
       headerPinsSeq += 1;
       storyChoicesSeq += 1;
+      displayRegexSeq += 1;
       worldbookError.value = "";
       scriptBusy.value = false;
       scriptError.value = "";
@@ -950,6 +991,8 @@ export const RoleplayDockPanel = {
       headerPinsError.value = "";
       headerPinsSaved.value = false;
       storyChoicesBusy.value = false;
+      displayRegexBusy.value = false;
+      displayPreviewExpanded.value = true;
       panelMoreExpanded.value = false;
       resetSlotInspector();
     });
@@ -1574,6 +1617,33 @@ export const RoleplayDockPanel = {
       }
     }
 
+    async function toggleDisplayRegex() {
+      if (busy.value || displayRegexBusy.value || !active.value) return;
+      if (mode.value !== "tavern" && mode.value !== "novel") return;
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++displayRegexSeq;
+      const pushSnap = livePushSeq;
+      displayRegexBusy.value = true;
+      actionError.value = "";
+      try {
+        const nextView = await owner.call("set_display_regex", {
+          enabled: !sessionApplyDisplayRegex.value,
+        });
+        if (seq !== displayRegexSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (nextView && typeof nextView === "object") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        }
+      } catch (err) {
+        if (seq === displayRegexSeq && tavernScopeKey.value === scopeSnap) {
+          actionError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === displayRegexSeq) {
+          displayRegexBusy.value = false;
+        }
+      }
+    }
+
     function openLibraryTab() {
       try {
         openTab("kohaku-roleplay/studio");
@@ -1720,7 +1790,15 @@ export const RoleplayDockPanel = {
       enableStoryChoices,
       storyChoicesBusy,
       toggleStoryChoices,
+      sessionApplyDisplayRegex,
+      sessionDisplayRegexCount,
+      sessionDisplayPreview,
+      displayPreviewParagraphs,
+      displayPreviewExpanded,
+      displayRegexBusy,
+      toggleDisplayRegex,
       novelView,
+      novelLatestFormattedEmpty,
       novelLatestDisplayProse,
       formatNovelActorsList,
       busy,
@@ -1897,6 +1975,21 @@ export const RoleplayDockPanel = {
               >
                 {{ enableStoryChoices ? t('storyChoicesStatusOn') : t('storyChoicesStatusOff') }}
               </ActionButton>
+              <ActionButton
+                v-if="sessionDisplayRegexCount > 0"
+                size="sm"
+                :variant="sessionApplyDisplayRegex ? 'secondary' : 'ghost'"
+                :aria-pressed="String(sessionApplyDisplayRegex)"
+                :disabled="busy || displayRegexBusy"
+                data-testid="kt-rp-dock-display-regex-toggle"
+                @click="toggleDisplayRegex"
+              >
+                {{
+                  sessionApplyDisplayRegex
+                    ? t('displayRegexStatusOn', { count: sessionDisplayRegexCount })
+                    : t('displayRegexStatusOff', { count: sessionDisplayRegexCount })
+                }}
+              </ActionButton>
             </div>
 
             <div
@@ -2031,9 +2124,18 @@ export const RoleplayDockPanel = {
               :disabled="busy"
             />
 
-            <div v-if="novelLatestDisplayProse" class="ktrp-field-block" data-testid="kt-rp-novel-latest-prose">
+            <div
+              v-if="novelLatestDisplayProse || novelLatestFormattedEmpty"
+              class="ktrp-field-block"
+              data-testid="kt-rp-novel-latest-prose"
+            >
               <h4>{{ t('novelLatestChapterTitle') }}</h4>
-              <p class="ktrp-quote-box ktrp-pre">{{ novelLatestDisplayProse }}</p>
+              <p
+                v-if="novelLatestFormattedEmpty"
+                class="ktrp-quote-box ktrp-muted"
+                data-testid="kt-rp-novel-latest-prose-empty"
+              >{{ t('displayRegexEmptyOutput') }}</p>
+              <p v-else class="ktrp-quote-box ktrp-pre">{{ novelLatestDisplayProse }}</p>
             </div>
           </template>
         </section>
@@ -2062,11 +2164,77 @@ export const RoleplayDockPanel = {
                 >
                   {{ enableStoryChoices ? t('storyChoicesStatusOn') : t('storyChoicesStatusOff') }}
                 </ActionButton>
+                <ActionButton
+                  v-if="sessionDisplayRegexCount > 0"
+                  size="sm"
+                  :variant="sessionApplyDisplayRegex ? 'secondary' : 'ghost'"
+                  :aria-pressed="String(sessionApplyDisplayRegex)"
+                  :disabled="busy || displayRegexBusy"
+                  data-testid="kt-rp-dock-display-regex-toggle"
+                  @click="toggleDisplayRegex"
+                >
+                  {{
+                    sessionApplyDisplayRegex
+                      ? t('displayRegexStatusOn', { count: sessionDisplayRegexCount })
+                      : t('displayRegexStatusOff', { count: sessionDisplayRegexCount })
+                  }}
+                </ActionButton>
               </div>
             </div>
           </div>
 
           <RoleplayHeaderSummary />
+
+          <div
+            v-if="sessionDisplayPreview && sessionDisplayPreview.changed"
+            class="ktrp-card-box ktrp-display-preview-card"
+            data-testid="kt-rp-tavern-display-preview"
+          >
+            <div class="ktrp-row-between">
+              <div class="ktrp-inline-actions">
+                <strong class="ktrp-box-head" data-testid="kt-rp-display-preview-title">
+                  {{ t('tavernDisplayPreviewTitle') }}
+                </strong>
+                <span
+                  v-if="sessionDisplayPreview.matches > 0"
+                  class="ktrp-chip ktrp-chip--info"
+                  data-testid="kt-rp-display-preview-matches"
+                >
+                  {{ t('tavernDisplayPreviewMatches', { count: sessionDisplayPreview.matches }) }}
+                </span>
+              </div>
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                :aria-expanded="String(displayPreviewExpanded)"
+                data-testid="kt-rp-display-preview-toggle"
+                @click="displayPreviewExpanded = !displayPreviewExpanded"
+              >
+                {{ displayPreviewExpanded ? t('collapseFieldBtn') : t('expandFieldBtn') }}
+              </ActionButton>
+            </div>
+            <p class="ktrp-muted ktrp-director-hint">
+              {{ t('tavernDisplayPreviewHint') }}
+            </p>
+            <div
+              v-if="displayPreviewExpanded"
+              class="ktrp-quote-box ktrp-display-preview-body"
+              data-testid="kt-rp-display-preview-body"
+            >
+              <p
+                v-if="!displayPreviewParagraphs.length"
+                class="ktrp-muted ktrp-display-preview-para"
+                data-testid="kt-rp-display-preview-empty"
+              >{{ t('displayRegexEmptyOutput') }}</p>
+              <template v-else>
+                <p
+                  v-for="(para, pIdx) in displayPreviewParagraphs"
+                  :key="'dp-' + pIdx"
+                  class="ktrp-display-preview-para ktrp-pre"
+                >{{ para }}</p>
+              </template>
+            </div>
+          </div>
 
           <div
             v-if="runnableScriptButtonGroups.length"

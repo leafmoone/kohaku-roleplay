@@ -3578,3 +3578,19 @@ html.dark .ktrp-role-badge.is-assistant {
 .ktrp-reader-dormant-banner .ktrp-muted {
   color: var(--ktrp-reader-muted, var(--color-text-muted));
 }
+
+.ktrp-display-preview-card {
+  gap: 0.35rem;
+}
+
+.ktrp-display-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.ktrp-display-preview-para {
+  margin: 0;
+}

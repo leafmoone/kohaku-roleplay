@@ -25,7 +25,7 @@ _BRIDGE = r"""
     return 'button:' + name;
   };
   const on = (name, fn) => {
-    if (firing || typeof fn !== 'function' || handlers.length >= 32)
+    if (firing || typeof fn !== 'function' || handlers.length >= 128)
       throw new Error('Unsupported card script event registration');
     if (deferred.has(name)) { inactive.add(name); return; }
     if (!allowed.has(name) && !(typeof name === 'string' && name.startsWith('button:') && validButton(name.slice(7))))
@@ -33,14 +33,14 @@ _BRIDGE = r"""
     handlers.push([name, fn]);
   };
   const appendButtons = rows => {
-    if (!Array.isArray(rows) || rows.length > 8) throw new Error('Expected up to eight card script buttons');
+    if (!Array.isArray(rows) || rows.length > 32) throw new Error('Expected up to 32 card script buttons');
     const next = buttonRows.slice();
     for (const row of rows) {
       if (!row || !validButton(row.name) || typeof row.visible !== 'boolean')
         throw new Error('Expected button name and visibility');
       if (!next.some(button => button.name === row.name)) next.push({name:row.name, visible:row.visible});
     }
-    if (next.length > 8) throw new Error('Only eight buttons per card script can be published');
+    if (next.length > 32) throw new Error('Only 32 buttons per card script can be published');
     if (next.length === buttonRows.length) return;
     buttonRows.splice(0, buttonRows.length, ...next);
     published = true;
@@ -144,7 +144,7 @@ class VmFailure(ValueError):
 
 
 def drain(context, deadline):
-    for _ in range(64):
+    for _ in range(256):
         if perf_counter() >= deadline:
             break
         if not context.execute_pending_job():

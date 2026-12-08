@@ -6,7 +6,7 @@ from asyncio import Lock, Task, create_task, current_task, to_thread
 from collections.abc import Callable
 from contextvars import ContextVar
 from copy import copy
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from kohakuterrarium.builtins.plugins.ui_declarative.plugin import attached_renderers
@@ -32,7 +32,11 @@ from kohakuterrarium.terrarium.tools.context import (
 )
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
-from .card_scripts import script_fingerprint, visible_script_buttons
+from .card_scripts import (
+    MAX_MESSAGE_SNIPPET,
+    script_fingerprint,
+    visible_script_buttons,
+)
 from .card_state import FieldUpdate, model_fields, public_fields
 from .cards import CardError
 from .cast import NovelBinding
@@ -140,6 +144,7 @@ from .preset_library import (
 )
 from .presets import (
     BindSessionPreset,
+    PromptRegexRule,
     ResetPresetBlocks,
     SessionPreset,
     TogglePresetBlock,
@@ -147,6 +152,7 @@ from .presets import (
     active_counts,
     apply_block_toggle,
     preset_state,
+    regex_counts,
     same_tavern_inputs,
 )
 from .projections import (
@@ -161,8 +167,10 @@ from .projections import (
 )
 from .recovery import resume_scene
 from .rp_engine import (
+    apply_display_regex,
     compile_rp_messages,
     detect_provider_capabilities,
+    project_display_chapters,
     render_prose_tavern_head,
     render_prose_tavern_tail,
     sync_session_sampling,
@@ -175,6 +183,7 @@ from .script_session import (
     upgrade_script_clock,
 )
 from .script_tool import CardScriptError, RunCardScript
+from .st_macros import MacroContext, canonical_text, history_values
 from .state_tool import SetCardState
 from .tavern_media import (
     attach_scene_image,
@@ -210,6 +219,10 @@ class MvuSelection(Arguments):
     ids: list[str] = Field(max_length=128)
 
 
+class DisplayRegexToggle(Arguments):
+    enabled: bool
+
+
 class PanelSelection(Arguments):
     panelId: str
     index: int = Field(ge=0)
@@ -222,6 +235,11 @@ def _text(message: dict[str, object]) -> str:
     if isinstance(body, list):
         return "\n".join(p["text"] for p in body if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
     return ""
+
+
+def _display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> list[PromptRegexRule]:
+    rules = [*card, *preset.regexRules] if preset and preset.runtimeOptions.applyDisplayRegex else card
+    return [rule for rule in rules if rule.enabled and rule.markdownOnly]
 
 
 def _cost(text: str) -> int:
@@ -1108,12 +1126,25 @@ class RoleplayPlugin(BasePlugin):
                 view["mediaPool"] = media_pool(self.binding, self.novel.members(self.binding))
                 view["revision"] = revision_view(self, self.story(), bool(view["isProcessing"]))
                 view.update(self._controls_view(self.story()))
+                settings = self.novel.settings(self.binding)
+                preset, _ = self.novel.preset_state(self.binding)
+                rules = _display_rules(settings.display_regex_rules, preset)
+                view.update(applyDisplayRegex=settings.apply_display_regex, displayRegexCount=len(rules))
+                if settings.apply_display_regex and rules:
+                    bindings = {'char': settings.narrator.name if settings.narrator else settings.title,
+                                'user': settings.playerName}
+                    chapters = list(reversed(cast(list[dict[str, object]], view['chapters'])))
+                    prose = [cast(str, chapter['prose']) for chapter in chapters]
+                    for chapter, raw, display in zip(chapters, prose, project_display_chapters(prose, rules, bindings), strict=True):
+                        if display != raw:
+                            chapter['displayProse'] = display
             elif self.mode == 'novel':
-                view.update(preset=None, presetRevision=0)
+                view.update(preset=None, presetRevision=0, applyDisplayRegex=True, displayRegexCount=0)
             return view
         record = self._record()
         if record is None:
-            return {"mode": self.mode, "active": False, **({'preset': None, 'presetRevision': 0} if self.mode == 'tavern' else {})}
+            return {"mode": self.mode, "active": False, **({'preset': None, 'presetRevision': 0,
+                'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None} if self.mode == 'tavern' else {})}
         if self.mode == "persona":
             return {"mode": self.mode, "active": True, **Attach.model_validate(record).model_dump()}
         play = TavernSession.model_validate(record)
@@ -1164,6 +1195,17 @@ class RoleplayPlugin(BasePlugin):
             view["invalidNativePanels"] = play.invalid_native_panels
         if play.mvu is not None:
             view["mvu"] = mvu_view(self, play, full=False)
+        preset, _ = preset_state(play.preset, play.preset_revision)
+        rules = _display_rules(play.display_regex_rules, preset)
+        view.update(applyDisplayRegex=play.apply_display_regex, displayRegexCount=len(rules), displayPreview=None)
+        if play.apply_display_regex and rules:
+            controller = self.binding.controller if self.binding else None
+            reply = next((m for m in reversed(controller.conversation.get_messages())
+                          if m.role == 'assistant' and not m.tool_calls), None) if controller else None
+            if reply is not None and (raw := reply.get_text_content()):
+                text, matches = apply_display_regex(raw, rules, role='assistant', depth=0,
+                                                     bindings={'char': play.card.name, 'user': play.player.name})
+                view['displayPreview'] = {'text': text, 'changed': text != raw, 'matches': matches}
         view.update(self._controls_view(play))
         view["headerSummary"] = header_summary(view, play.header_pins)
         return view
@@ -1180,6 +1222,15 @@ class RoleplayPlugin(BasePlugin):
             "telemetrySummary": summary(self._prompt_telemetry),
             'memoryTablesSummary': memory_view(self,state.memory_tables),
         }
+
+    def _history_macros(self) -> dict[str, str]:
+        controller = self.binding.controller if self.binding else None
+        if controller is None:
+            return {}
+        return history_values(
+            (m.role, m.get_text_content()) for m in controller.conversation.get_messages()
+            if m.role in ('user', 'assistant') and (m.metadata or {}).get('kind') != TOOL_FEEDBACK_KIND
+        )
 
     def _lore_clock(self) -> int | None:
         controller = self.binding.controller if self.binding else None
@@ -1233,7 +1284,7 @@ class RoleplayPlugin(BasePlugin):
         elif current is None:
             raise OwnerArgumentError('Bind a session preset first')
         elif isinstance(request, UpdatePresetRuntimeOptions):
-            changes = request.model_dump(exclude_unset=True, exclude={'expectedRevision'})
+            changes = request.model_dump(exclude_none=True, exclude_unset=True, exclude={'expectedRevision'})
             updated = current.model_copy(update={'revision': next_revision, 'runtimeOptions': current.runtimeOptions.model_copy(update=changes)})
         elif isinstance(request, TogglePresetBlock):
             try:
@@ -1270,7 +1321,7 @@ class RoleplayPlugin(BasePlugin):
         # A stopped graph may expose saved state, not a model turn, script, or external panel action.
         if not self._runtime_active and action not in {
             'start_tavern', 'resume_scene', 'cards', 'detail', 'portrait', 'media', 'novel_worldbook_detail',
-            'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices',
+            'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
             'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
             'card_web_panel', 'card_web_state', 'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
             'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
@@ -1286,6 +1337,20 @@ class RoleplayPlugin(BasePlugin):
                 return {'presets': presets}
             if self.mode in ('tavern', 'novel') and action in ('bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options'):
                 self._change_preset(action, args)
+                view = self.ui_state()
+                self.ui_emit('state', view)
+                return view
+            if action == 'set_display_regex' and self.mode in ('tavern', 'novel'):
+                if binding is None or binding.session_store is None:
+                    raise OwnerArgumentError('Start a persistent roleplay session first')
+                toggle = DisplayRegexToggle.model_validate(args)
+                if self.novel:
+                    settings = self.novel.settings(binding)
+                    binding.set_state('novelSettings', settings.model_copy(update={'apply_display_regex': toggle.enabled}).model_dump())
+                elif (record := self._record()) is not None:
+                    self._save({**record, 'apply_display_regex': toggle.enabled})
+                else:
+                    raise OwnerArgumentError('Start a tavern before changing display regex')
                 view = self.ui_state()
                 self.ui_emit('state', view)
                 return view
@@ -1679,7 +1744,7 @@ class RoleplayPlugin(BasePlugin):
         ):
             return
         if (active := self._script_turn()) is not None:
-            await self._scripts.fire('assistant', sequence=active[1], args={'text':response[:900]})
+            await self._scripts.fire('assistant', sequence=active[1], args={'text':response[:MAX_MESSAGE_SNIPPET]})
         record = self._record()
         if not self._runtime_active or not record or self.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
             return None
@@ -1712,6 +1777,10 @@ class RoleplayPlugin(BasePlugin):
                 )
                 self._note_ticket = None
                 self.ui_emit("state", self.ui_state())
+        if (self._runtime_active and self.binding is binding and controller._completed_assistant_message is message
+                and not controller._interrupted
+                and (record.get('display_regex_rules') or (record.get('preset') or {}).get('regexRules'))):
+            self.ui_emit('state', self.ui_state())
         # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
         if (
             rewritten
@@ -1750,6 +1819,9 @@ class RoleplayPlugin(BasePlugin):
         llm = getattr(self.binding.host_agent, 'llm', None) if self.binding else None
         if not self.binding or not self.binding.host_agent:
             return None
+        macro_history = self._history_macros() if self.binding.controller is not None else history_values(
+            (row.get('role', ''), canonical_text(row.get('content'))) for row in messages
+        )
         messages, outbound_mcp = without_mcp_section(messages)
         self.check_isolation(self.binding.host_agent, outbound_mcp=outbound_mcp)
         self._request_options.set(None)
@@ -1763,6 +1835,9 @@ class RoleplayPlugin(BasePlugin):
         elif self.mode == 'novel' and self.novel and self.binding:
             preset, _ = self.novel.preset_state(self.binding)
         char_name = player_name = ''
+        macro_fields = {}
+        card_display_rules = []
+        display_enabled = True
         note = AuthorNote()
         segments = {"dynamicLore": "", "stateAndMvu": "", "objectivesAndDirector": "", "chaptersOrOther": "", "memoryTables": ""}
         if (active := self._script_turn()) is not None:
@@ -1771,7 +1846,7 @@ class RoleplayPlugin(BasePlugin):
             if history:
                 message = history[-1]
                 if message.role == "user" and (message.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND:
-                    await self._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()[:900]})
+                    await self._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()[:MAX_MESSAGE_SNIPPET]})
                     self.require_runtime(ticket)
                     record = self._record()
                     play = TavernSession.model_validate(record) if record is not None else None
@@ -1793,6 +1868,11 @@ class RoleplayPlugin(BasePlugin):
                 settings = self.novel.settings(self.binding)
                 char_name = settings.narrator.name if settings.narrator else settings.title
                 player_name = settings.playerName
+                macro_fields = {'persona': settings.playerPersona, 'scenario': settings.premise,
+                                'description': settings.narrator.description if settings.narrator else '',
+                                'personality': settings.narrator.personality if settings.narrator else ''}
+                card_display_rules = settings.display_regex_rules
+                display_enabled = settings.apply_display_regex
                 shelves = self.novel.worldbooks(self.binding)
                 timed = [
                     row.id for row in shelves if any(e.sticky_messages or e.cooldown_messages for e in row.book.entries)
@@ -1828,6 +1908,10 @@ class RoleplayPlugin(BasePlugin):
         else:
             assert play is not None
             char_name, player_name = play.card.name, play.player.name
+            macro_fields = {'persona': play.player.description, 'scenario': play.card.scenario,
+                            'description': play.card.description, 'personality': play.card.personality}
+            card_display_rules = play.display_regex_rules
+            display_enabled = play.apply_display_regex
             messages = without_scene_images(messages)
             history = [_text(m) for m in messages if m.get("role") in ("user", "assistant")]
             sources: dict[Literal["lore", "worldbook"], LoreBook] = {}
@@ -1848,7 +1932,7 @@ class RoleplayPlugin(BasePlugin):
             authored, recursive = [], []
             scan = {}
             base_matches: dict[str, BaseMatches] = {}
-            template_match_budget = MatchBudget()
+            regex_budget = MatchBudget()
             has_templates = False
             for kind, book in sources.items():
                 for index, entry in enumerate(book.entries):
@@ -1860,7 +1944,7 @@ class RoleplayPlugin(BasePlugin):
                         scan[depth] = "\n".join(history[-depth:]) if depth else ""
                     matched_keys: list[str] = []
                     try:
-                        score = entry.match_score(scan[depth], template_match_budget, matched_keys=matched_keys)
+                        score = entry.match_score(scan[depth], regex_budget, matched_keys=matched_keys)
                     except TimeoutError:
                         score = None
                     base_matches.setdefault(kind, {})[index] = score, matched_keys
@@ -1885,7 +1969,6 @@ class RoleplayPlugin(BasePlugin):
             def lore_cost(text: str) -> int:
                 return _cost(render_tavern_text(text, play.card, play.player))
 
-            regex_budget = MatchBudget()
             outlets = tavern_outlets(play.card)
             head_ids = tavern_head_ids(books, outlets)
             trace.total = sum(len(book.entries) for book in books)
@@ -1986,8 +2069,11 @@ class RoleplayPlugin(BasePlugin):
             raise PluginBlockError("The session stopped during prompt assembly")
         tail += segments['objectivesAndDirector'] + segments['memoryTables']
         caps = self._capabilities()
+        macro_context = MacroContext({'char': char_name, 'user': player_name, **macro_fields, **macro_history},
+                                     play.mvu.values if play and play.mvu else {},
+                                     {f.key: play.values.get(f.key, f.initial) for f in play.state_fields} if play else {})
         compiled = compile_rp_messages(messages, preset=preset, capabilities=caps, prose_head=head, prose_tail=tail,
-                                       char_name=char_name, player_name=player_name, world_depth=world_depth,
+                                       char_name=char_name, player_name=player_name, world_depth=world_depth, macro_context=macro_context,
                                        system_prompt_clean=not self._mcp_prompt_dirty,
                                        imported_system_restriction=self._role_restriction(preset, play, messages))
         options, applied, notes = sync_session_sampling(preset, caps, llm)
@@ -2004,7 +2090,7 @@ class RoleplayPlugin(BasePlugin):
         preset_info = None if preset is None else {'presetId':preset.presetId, 'name':preset.name, 'revision':preset.revision,
             'headTokens':_cost(compiled.head_text) if compiled.head_text else 0, 'depthTokens':_cost(compiled.depth_text) if compiled.depth_text else 0,
             'tailTokens':_cost(compiled.tail_text) if compiled.tail_text else 0, **active_counts(preset.blocks),
-            'prefillApplied':compiled.prefill_applied, 'regexMatches':compiled.regex_matches, 'samplingApplied':applied,
+            **regex_counts(preset.regexRules), 'prefillApplied':compiled.prefill_applied, 'regexMatches':compiled.regex_matches, 'samplingApplied':applied,
             'regexEnabled': preset.runtimeOptions.applyPromptRegex, 'hasSystemBlocks': any(b.enabled and b.sourceRole == 'system' for b in preset.blocks),
             'providerTier':caps.tier, 'systemRoleHonored':compiled.system_role_honored, 'degradations':[*self._isolation_notes, *compiled.degradations, *notes]}
         self._note_ticket = self._note_key(note) if note.once and note.text else None
@@ -2013,6 +2099,9 @@ class RoleplayPlugin(BasePlugin):
             self.mode, compiled.static_key, self._previous_head, compiled.history, trace, mvu_summary(play), segments, _text,
             preset_info=preset_info, isolation=self._isolation, capabilities=caps.model_dump(), compiled=compiled
         )
+        self._prompt_telemetry.update({**regex_counts(preset.regexRules if preset else []),
+            'applyDisplayRegex': display_enabled,
+            'displayRegexCount': len(_display_rules(card_display_rules, preset)), 'regexMatches': compiled.regex_matches})
         self._prompt_telemetry['degradations'] = list(dict.fromkeys([*self._isolation_notes, *compiled.degradations, *notes]))
         self._previous_head = compiled.static_key
         if summary(self._prompt_telemetry) != previous:
