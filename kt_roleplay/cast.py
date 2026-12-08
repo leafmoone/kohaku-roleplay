@@ -20,7 +20,7 @@ from .card_state import (
 from .cards import CardFields, ParsedCard
 from .charx import CardMedia
 from .default_narrator import DEFAULT_NARRATOR_PORTRAIT_URL, Narrator
-from .isolation import dedicated_config
+from .isolation import dedicated_config, dedicated_npc_config
 from .novel import (
     CHOICE_SHAPE,
     PLAYER,
@@ -113,9 +113,27 @@ def member_from_card(actor: str, card_id: str, card: ParsedCard, note: str) -> C
 
 
 def creature_spec(mode: str) -> dict:
-    return {**dedicated_config(), "fork_enabled": False, "output": {"type": "stdout", "controller_direct": True},
-            "plugins": [{"name": "ui.apps", "enabled": False}, {"name": "ui.declarative", "enabled": False},
-                        {"name": "roleplay", "type": "package", "module": "kt_roleplay.runtime", "class": "RoleplayPlugin", "options": {"mode": mode}}]}
+    base = dedicated_npc_config() if mode == "npc" else dedicated_config()
+    plugins = (
+        [{"name": "ui.apps", "enabled": False}, {"name": "ui.declarative", "enabled": False}]
+        if mode == "npc"
+        else []
+    )
+    return {
+        **base,
+        "fork_enabled": False,
+        "output": {"type": "stdout", "controller_direct": True},
+        "plugins": [
+            *plugins,
+            {
+                "name": "roleplay",
+                "type": "package",
+                "module": "kt_roleplay.runtime",
+                "class": "RoleplayPlugin",
+                "options": {"mode": mode},
+            },
+        ],
+    }
 
 
 def npc_spec(actor: str) -> dict:

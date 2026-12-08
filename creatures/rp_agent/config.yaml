@@ -7,7 +7,12 @@ output:
   type: stdout
   controller_direct: true
 fork_enabled: false
-tools: []
+tools:
+  - {name: ask_user, type: builtin}
+  - {name: info, type: builtin}
+  - {name: scratchpad, type: builtin}
+  - {name: search_memory, type: builtin}
+  - {name: show_card, type: builtin}
 subagents: []
 mcp_servers: []
 skills: []
@@ -19,8 +24,6 @@ framework_hint_overrides:
   framework.call_syntax: ''
   framework.output_model: ''
 plugins:
-  - {name: ui.apps, enabled: false}
-  - {name: ui.declarative, enabled: false}
   - name: roleplay
     type: package
     module: kt_roleplay.runtime

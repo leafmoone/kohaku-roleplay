@@ -386,7 +386,7 @@ def compile_rp_messages(
     world_depth=(),
     system_prompt_clean: bool = True,
     imported_system_restriction: str
-    | None = "Dedicated tavern isolation has not been verified.",
+    | None = "Dedicated RP isolation has not been verified.",
 ) -> CompiledRequest:
     split = next(
         (
@@ -425,11 +425,6 @@ def compile_rp_messages(
             and preset is not None
             and preset.runtimeOptions.allowSystemRole
             and imported_system_restriction is None
-            and not {
-                "script_dependency",
-                "tool_hijack",
-                "template_syntax",
-            }.intersection(block.issues)
         )
         if (
             block.sourceRole == "system"
@@ -438,12 +433,6 @@ def compile_rp_messages(
             and (block.slot == "head" or capabilities.multiSystem)
         ):
             role = "system"
-            if imported and text != block.content:
-                # The owner authorized the preset, not arbitrary text supplied later by a card or player name.
-                text = _substitute_macros(
-                    block.content,
-                    {"{{char}}": "the character", "{{user}}": "the player"},
-                ).strip()
         elif block.sourceRole == "assistant":
             role = "assistant"
         elif block.sourceRole == "system":

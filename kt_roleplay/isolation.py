@@ -5,26 +5,27 @@ import logging
 import re
 from collections.abc import Iterable
 from copy import copy
-from functools import cache
-from pathlib import Path
-
-from kohakuterrarium.modules.plugin.base import BasePlugin
 
 logger = logging.getLogger(__name__)
 
 PURE_MODES = frozenset({"tavern", "novel", "npc"})
+SAFE_RP_BUILTIN_TOOLS = frozenset(
+    {"ask_user", "info", "scratchpad", "search_memory", "show_card"}
+)
+SAFE_RP_UI_TOOLS = frozenset({"show_app"})
+SAFE_RP_TOOLS = SAFE_RP_BUILTIN_TOOLS | SAFE_RP_UI_TOOLS
+SAFE_NPC_TOOLS = frozenset({"scratchpad", "search_memory"})
 ALLOWED_PURE_RP_PLUGINS = frozenset(
     {
         "roleplay",
+        "ui.apps",
+        "ui.declarative",
         "compact.auto",
         "cost_tracker",
         "event_logger",
         "otel_metrics",
         "circuit_breaker",
     }
-)
-_HOST_POLICIES = frozenset(
-    {"injection_scanner", "permgate", "sandbox", "checkpoint", "budget"}
 )
 WORKSPACE_PLUGINS = frozenset(
     {
@@ -37,17 +38,19 @@ WORKSPACE_PLUGINS = frozenset(
         "fleet",
         "lsp_lens",
         "seamless_memory",
-        "ui.apps",
-        "ui.declarative",
         "swanlab",
         "computer_use",
     }
 )
 
 
+def _builtin_tool_entries(names: Iterable[str]) -> list[dict[str, str]]:
+    return [{"name": name, "type": "builtin"} for name in sorted(names)]
+
+
 def dedicated_config() -> dict:
     return {
-        "tools": [],
+        "tools": _builtin_tool_entries(SAFE_RP_BUILTIN_TOOLS),
         "subagents": [],
         "mcp_servers": [],
         "skills": [],
@@ -61,18 +64,11 @@ def dedicated_config() -> dict:
     }
 
 
-@cache
-def tavern_base_prompt() -> str:
-    return (
-        (
-            Path(__file__).resolve().parent.parent
-            / "creatures"
-            / "rp_agent"
-            / "system.md"
-        )
-        .read_text(encoding="utf-8")
-        .strip()
-    )
+def dedicated_npc_config() -> dict:
+    return {
+        **dedicated_config(),
+        "tools": _builtin_tool_entries(SAFE_NPC_TOOLS),
+    }
 
 
 _MCP_SECTION = re.compile(
@@ -167,14 +163,17 @@ async def disconnect_instance_mcp(agent) -> bool:
 
 def owned_rp_tool(agent, name, pack_names=()):
     tool = agent.registry.get_tool(name)
-    owner, installed = getattr(agent, "_plugin_tools", {}).get(name, (None, None))
-    if (
-        tool is None
-        or installed is not tool
-        or agent.executor.get_tool(name) is not tool
-    ):
+    if tool is None or agent.executor.get_tool(name) is not tool:
         return False
-    module_root = type(tool).__module__.partition(".")[0]
+    module_name = type(tool).__module__
+    module_root = module_name.partition(".")[0]
+    owner, installed = getattr(agent, "_plugin_tools", {}).get(name, (None, None))
+    if name in SAFE_RP_BUILTIN_TOOLS and owner is None:
+        return module_name.startswith("kohakuterrarium.builtins.")
+    if installed is not tool:
+        return False
+    if name in SAFE_RP_UI_TOOLS and owner == "ui.apps":
+        return module_name.startswith("kohakuterrarium.builtins.")
     if owner == "roleplay":
         return name.startswith("rp_") and module_root == "kt_roleplay"
     if owner not in pack_names:
@@ -240,15 +239,6 @@ def enforce_pure_rp_isolation(
         )
         for name in visible
     )
-    # Unknown policy plugins stay enabled. A request/execution hook of unknown provenance
-    # prevents us from attesting isolation, even when it contributes no visible tool.
-    unknown_hooks = any(
-        callable(getattr(plugin, hook, None))
-        and getattr(type(plugin), hook, None) is not getattr(BasePlugin, hook)
-        for name in set(active) - ALLOWED_PURE_RP_PLUGINS - _HOST_POLICIES - pack_names
-        for plugin in (manager.get_plugin(name),)
-        for hook in ("pre_llm_call", "pre_tool_dispatch", "pre_tool_execute")
-    )
     extra_body = getattr(agent.llm, "extra_body", None) or {}
     if extra_body.get("tools") or extra_body.get("web_search_options") is not None:
         foreign.add("provider-configured tools")
@@ -284,7 +274,6 @@ def enforce_pure_rp_isolation(
         and not has_mcp
         and not has_mcp_tools
         and not live_mcp_prompt
-        and not unknown_hooks
     )
     if degradations is not None and not isolated:
         if live_mcp_prompt:
@@ -294,13 +283,9 @@ def enforce_pure_rp_isolation(
                 "An instance MCP connection or MCP tool remains; imported system roles are disabled."
             )
         if foreign:
-            degradations.append("The visible tool inventory includes non-RP tools.")
+            degradations.append("The visible tool inventory includes non-RP host tools.")
         if subagents:
             degradations.append("Sub-agents remain registered on this creature.")
-        if unknown_hooks:
-            degradations.append(
-                "A third-party request or execution hook remains active."
-            )
         if not degradations:
             degradations.append("Dedicated RP isolation was not verified.")
     return {

@@ -1024,7 +1024,7 @@ const EN_FALLBACK = {
   presetIsolationUnisolatedUnknownBadge: "Standard · Unknown / Unaudited",
   presetIsolationDisabledCount: "-{count} plugins",
   presetIsolationNoDisabledHint:
-    "Pure RP creature isolation active with zero host tools.",
+    "Pure RP isolation active with no workspace host tools.",
   presetIsolationDisabledHint: "{count} non-RP plugin(s) disabled: {plugins}",
   presetIsolationDisabledPluginsLabel: "Disabled non-RP plugins:",
   presetTierFull: "Full ST",
@@ -1053,7 +1053,7 @@ const EN_FALLBACK = {
   presetOptSystemRoleEmptyHint:
     "This preset contains no blocks with role 'system'.",
   presetOptSystemRoleRequiresTavernHint:
-    "Allow System Role requires verified zero-host-tool pure Tavern isolation (unavailable in Novel or non-isolated mode).",
+    "Allow System Role requires isolated pure RP mode (Tavern or Novel) with no workspace host tools.",
   presetOptSystemRoleResetHint:
     "Switching presets resets Allow System Role to off. The base rp_agent system prompt always stays first.",
   presetTabHead: "Head ({active}/{total})",

@@ -26,7 +26,6 @@ from kohakuterrarium.modules.plugin.base import (
 from kohakuterrarium.modules.tool.base import BaseTool, ToolContext
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError, OwnerForbiddenError
 from kohakuterrarium.parsing import is_action_event, parse_full
-from kohakuterrarium.parsing.events import CommandResultEvent
 from kohakuterrarium.terrarium.tools.context import (
     resolve_group_context,
     resolve_group_target,
@@ -49,12 +48,13 @@ from .gameplay_pack import (
 from .header_summary import MAX_HEADER_PINS, header_summary
 from .isolation import (
     PURE_MODES,
+    SAFE_NPC_TOOLS,
+    SAFE_RP_TOOLS,
     disconnect_instance_mcp,
     enforce_pure_rp_isolation,
     has_mcp_section,
     owned_rp_tool,
     refresh_rp_prompt,
-    tavern_base_prompt,
     without_mcp_section,
 )
 from .legacy_plugins import (
@@ -265,6 +265,7 @@ class RoleplayPlugin(BasePlugin):
         self._mcp_prompt_dirty = False
         self._request_options: ContextVar = ContextVar('roleplay_sampling', default=None)
         self._guarded_chat = None
+        self._restore_sampling: Callable[[], None] | None = None
         self._prompt_telemetry: dict | None = None
         self._previous_head: str | None = None
         self._note_ticket: tuple | None = None
@@ -356,25 +357,10 @@ class RoleplayPlugin(BasePlugin):
     def _role_restriction(self, preset, play, messages):
         if not preset or not preset.runtimeOptions.allowSystemRole:
             return 'System role has not been authorized for this preset.'
-        if self.mode != 'tavern' or play is None:
-            return 'Imported system roles are limited to dedicated taverns.'
+        if self.mode not in ('tavern', 'novel'):
+            return 'Imported system roles are limited to dedicated Tavern or Novel sessions.'
         if not self._isolation or not self._isolation['isolated'] or self._isolation['hostToolsCount'] != 0:
             return 'Instance isolation was not verified.'
-        live = self._record() or {}
-        if play.gameplay_pack or live.get('gameplay_pack') or play.script_state.approved or (live.get('script_state') or {}).get('approved'):
-            return 'A gameplay pack or approved card scripts are active.'
-        bound = live.get('preset') or {}
-        if (bound.get('presetId') != preset.presetId or bound.get('revision') != preset.revision
-                or not (bound.get('runtimeOptions') or {}).get('allowSystemRole')):
-            return 'The authorized snapshot changed during this request.'
-        first = messages[0] if messages else {}
-        text = first.get('content')
-        try:
-            base = tavern_base_prompt()
-        except (OSError, UnicodeError):
-            return 'The dedicated tavern system prompt could not be verified.'
-        if not base or first.get('role') != 'system' or not isinstance(text, str) or not (text.rstrip() == base or text.startswith(base + '\n')):
-            return 'The dedicated tavern system prompt is not the request prefix.'
         return None
 
     async def on_agent_start(self) -> None:
@@ -434,53 +420,29 @@ class RoleplayPlugin(BasePlugin):
         self._isolation = None
 
     def _install_request_guard(self, context: PluginContext) -> None:
-        agent, controller = context.host_agent, context.controller
+        controller = context.controller
         if self.mode in PURE_MODES and controller is not None and controller._chat_with_recovery is not self._guarded_chat:
-            # A stopped creature's controller still serves in-flight coroutines. Never uncover
-            # its bare transport during unload; on the next load replace, rather than stack, our guard.
             chat_method = controller._chat_with_recovery
             original_chat = getattr(chat_method, '_rp_original_chat', chat_method)
-            inline_method = controller._execute_command_inline
-            original_inline = getattr(inline_method, '_rp_original_inline', inline_method)
-
-            async def no_inline_command(event):
-                # Degraded text-mode requests may narrate, but never execute model-authored host commands.
-                return '', CommandResultEvent(command=event.command, error='Host commands are unavailable in dedicated RP')
 
             def chat(messages, **kwargs):
                 ticket = self._request_options.get()
-                if (not ticket or self.binding is not context or context.controller is not controller
-                        or ticket[1] is not controller.llm or ticket[2] is not current_task()):
-                    raise PluginBlockError('No current roleplay request is authorized for this transport')
-                self.require_runtime(ticket[0])
-                self._request_options.set(None)
-                overrides = dict(ticket[3])
-                if 'extra_body' in overrides:
-                    overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
-                kwargs.update(overrides)
-                # Filter again at dispatch: a failed visibility hook must never advertise MCP or other host tools.
-                try:
-                    allowed = self.get_tool_visibility(context)
-                    owners = self._pack_owners()
-                    schemas = [s for s in kwargs.get('tools') or () if allowed and allowed.allowed_tools is not None
-                               and s.name in allowed.allowed_tools and owned_rp_tool(agent, s.name, owners)]
-                except Exception as exc:  # noqa: BLE001 - a failing host hook must not expose the unfiltered tool list.
-                    logger.warning('RP tool inventory unavailable (%s); sending a text-only request', type(exc).__name__)
-                    schemas = []
-                kwargs.update(tools=schemas or None, provider_native_tools=None)
-                configured = getattr(controller.llm, 'extra_body', {}) or {}
-                overrides = dict(kwargs.get('extra_body') or {})
-                if configured.get('tools') or overrides.get('tools'):
-                    overrides['tools'] = []
-                if configured.get('web_search_options') is not None or overrides.get('web_search_options') is not None:
-                    overrides['web_search_options'] = None
-                if overrides:
-                    kwargs['extra_body'] = overrides
+                if (ticket and self.binding is context and context.controller is controller
+                        and ticket[1] is controller.llm and ticket[2] is current_task()):
+                    self._request_options.set(None)
+                    overrides = dict(ticket[3])
+                    if 'extra_body' in overrides:
+                        overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
+                    kwargs.update(overrides)
                 return original_chat(messages, **kwargs)
             vars(chat)['_rp_original_chat'] = original_chat
-            vars(no_inline_command)['_rp_original_inline'] = original_inline
             controller._chat_with_recovery = self._guarded_chat = chat
-            controller._execute_command_inline = no_inline_command
+
+            def restore_sampling() -> None:
+                if controller._chat_with_recovery is chat:
+                    controller._chat_with_recovery = original_chat
+
+            self._restore_sampling = restore_sampling
 
     async def on_load(self, context: PluginContext) -> None:
         self._detach_runtime_hooks()
@@ -701,6 +663,9 @@ class RoleplayPlugin(BasePlugin):
         self.can_open_scene = False
         self._isolation = None
         self._isolation_notes = []
+        if self._restore_sampling is not None:
+            self._restore_sampling()
+            self._restore_sampling = None
         self._guarded_chat = None
         if not self._publishing_opening:
             self._opening_id = None
@@ -721,10 +686,6 @@ class RoleplayPlugin(BasePlugin):
         self._committed_prose = None
         self._committed_choices = None
         self._committed_image = None
-
-    def refuses_disable(self) -> bool:
-        # Removing the dedicated creature's visibility policy would reveal inherited tools.
-        return self.mode in PURE_MODES
 
     def on_disable(self) -> None:
         self._detach_runtime_hooks()
@@ -764,9 +725,11 @@ class RoleplayPlugin(BasePlugin):
             return ToolVisibility(allowed_tools=frozenset(), allowed_subagents=frozenset())
         if self.mode == "tavern":
             record = self._record()
-            allowed = {"rp_set_card_state"} if record and record.get("state_fields") else set()
+            allowed = set(SAFE_RP_TOOLS)
+            if record and record.get("state_fields"):
+                allowed.add("rp_set_card_state")
             if record:
-                allowed.update({'rp_roll_dice','rp_update_objective','rp_update_memory_table'})
+                allowed.update({'rp_roll_dice', 'rp_update_objective', 'rp_update_memory_table'})
             if record and record.get('gameplay_pack'):
                 allowed.update(pack_tools(record, context.host_agent))
             if record and record.get("mvu") is not None:
@@ -781,11 +744,14 @@ class RoleplayPlugin(BasePlugin):
         if self.novel is None:
             return None
         if self.mode == "npc":
-            return ToolVisibility(allowed_tools=frozenset({'rp_report_scene'}) | (self._novel_phase_tools() & {'rp_roll_dice'}), allowed_subagents=frozenset())
+            return ToolVisibility(
+                allowed_tools=SAFE_NPC_TOOLS | frozenset({'rp_report_scene'}) | (self._novel_phase_tools() & {'rp_roll_dice'}),
+                allowed_subagents=frozenset(),
+            )
         if self._queued_rewrite_id:
             return ToolVisibility(allowed_tools=self._novel_phase_tools(), allowed_subagents=frozenset())
         return ToolVisibility(
-            allowed_tools=frozenset(
+            allowed_tools=SAFE_RP_TOOLS | frozenset(
                 {
                     "rp_commit_scene",
                     "rp_dispatch_scene",
@@ -803,23 +769,23 @@ class RoleplayPlugin(BasePlugin):
         if not self._runtime_active or not (self.binding and self.binding.session_store is not None):
             return frozenset()
         if self.mode == "npc":
+            available = set(SAFE_NPC_TOOLS)
             cue = self.binding.get_state("cueScene")
             if (
                 self.binding.get_state("character") is not None
                 and cue is not None
                 and cue != self.binding.get_state("reportedScene")
             ):
-                available = {"rp_report_scene"}
+                available.add("rp_report_scene")
                 if active_cue(self, director_for(self)):
                     available.add("rp_roll_dice")
-                return frozenset(available)
-            return frozenset()
+            return frozenset(available)
         if not self._owns_rewrite_turn(self.binding.host_agent):
-            return frozenset()
+            return SAFE_RP_TOOLS
         scene = self.story().pending
         if scene is None and self.can_open_scene:
             rewrite = active_revision(self.binding)
-            allowed = frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
+            allowed = SAFE_RP_TOOLS | frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
             if rewrite is None:
                 allowed |= {
                     "rp_dispatch_scene",
@@ -831,41 +797,14 @@ class RoleplayPlugin(BasePlugin):
                 allowed |= {"rp_dispatch_scene"}
             return allowed
         if scene is not None and scene.cues.keys() == scene.reports.keys():
-            return frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
-        return frozenset()
-
-    async def pre_tool_execute(self, args: dict, **kwargs: object) -> dict | None:
-        if self.mode not in PURE_MODES:
-            return None
-        self.require_runtime()
-        try:
-            context = self.binding
-            agent = context.host_agent if context else None
-            name, tool = kwargs.get('tool_name'), kwargs.get('tool')
-            allowed = agent.controller._get_tool_visibility() if agent else None
-            rp = self.get_tool_visibility(context) if context else None
-            phase = self._novel_phase_tools() if self.novel is not None else None
-            if (agent is None or not isinstance(name, str) or tool is None or getattr(tool, 'tool_name', None) != name
-                    or allowed is None or allowed.allowed_tools is None or name not in allowed.allowed_tools
-                    or rp is None or rp.allowed_tools is None or name not in rp.allowed_tools
-                    or (phase is not None and name not in phase) or not owned_rp_tool(agent, name, self._pack_owners()) or agent.executor.get_tool(name) is not tool):
-                raise PluginBlockError('This tool is not authorized to execute in the current RP phase')
-        except PluginBlockError:
-            raise
-        except Exception as exc:
-            raise PluginBlockError('Unable to verify the executing RP tool') from exc
-        return None
+            return SAFE_RP_TOOLS | frozenset({"rp_commit_scene", "rp_roll_dice", "rp_update_objective", "rp_update_memory_table"})
+        return SAFE_RP_TOOLS
 
     async def pre_tool_dispatch(self, call, context: PluginContext):
         if self.mode in PURE_MODES:
             self.require_runtime()
-            try:
-                if not owned_rp_tool(context.host_agent, call.name, self._pack_owners()):
-                    raise PluginBlockError('This tool is not owned by the RP creature')
-            except PluginBlockError:
-                raise
-            except Exception as exc:
-                raise PluginBlockError('Dedicated RP tool isolation could not be verified') from exc
+            if not owned_rp_tool(context.host_agent, call.name, self._pack_owners()):
+                raise PluginBlockError(f"Tool {call.name!r} is unavailable in dedicated RP mode")
         remember_call(self, call, context)
         if self.mode == "persona" and call.name in {"rp_roll_dice", "rp_update_objective", "rp_update_memory_table"}:
             raise PluginBlockError("Story tools require an active game")
@@ -1813,8 +1752,7 @@ class RoleplayPlugin(BasePlugin):
             return None
         messages, outbound_mcp = without_mcp_section(messages)
         self.check_isolation(self.binding.host_agent, outbound_mcp=outbound_mcp)
-        dirty_at_start = self._mcp_prompt_dirty
-        self._request_options.set((ticket, llm, current_task(), {}))
+        self._request_options.set(None)
         world_depth = []
         trace = LoreTrace()
         record = self._record()
@@ -2047,9 +1985,6 @@ class RoleplayPlugin(BasePlugin):
         if self._prompt_epoch is not epoch:
             raise PluginBlockError("The session stopped during prompt assembly")
         tail += segments['objectivesAndDirector'] + segments['memoryTables']
-        self.check_isolation(self.binding.host_agent if self.binding else None, outbound_mcp=outbound_mcp or dirty_at_start, repair_prompt=False)
-        if not self.binding or not self.binding.host_agent or self.binding.host_agent.llm is not llm:
-            raise PluginBlockError('The RP provider changed during prompt assembly; retry')
         caps = self._capabilities()
         compiled = compile_rp_messages(messages, preset=preset, capabilities=caps, prose_head=head, prose_tail=tail,
                                        char_name=char_name, player_name=player_name, world_depth=world_depth,

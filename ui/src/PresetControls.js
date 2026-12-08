@@ -289,7 +289,12 @@ export const PresetControls = {
     );
     const isPureTavernZeroTool = computed(() => {
       const iso = normalizedIsolation.value;
-      return Boolean(iso && iso.isolated && iso.mode === "tavern" && iso.hostToolsCount === 0);
+      return Boolean(
+        iso &&
+          iso.isolated &&
+          (iso.mode === "tavern" || iso.mode === "novel") &&
+          iso.hostToolsCount === 0,
+      );
     });
     const canToggleSystemRole = computed(
       () =>
