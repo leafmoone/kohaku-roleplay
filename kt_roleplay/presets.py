@@ -137,7 +137,7 @@ class PromptRegexRule(Model):
     id: Key
     name: Key
     pattern: str = Field(min_length=1, max_length=2000)
-    replacement: str = Field(default='', max_length=16384)
+    replacement: str = ''
     placement: list[Literal['user', 'assistant']] = Field(default_factory=lambda: ['assistant'], min_length=1, max_length=2)
     minDepth: int | None = Field(default=None, ge=0)
     maxDepth: int | None = Field(default=None, ge=0)
@@ -420,14 +420,17 @@ def _sampling(source: dict, extensions: dict) -> tuple[PresetSampling, bool]:
     return PresetSampling.model_validate(result), invalid_stops or bool((_SAMPLING - {'assistant_prefill'}).intersection(source) - consumed)
 
 
+def st_display_rule(row: dict[str, object]) -> bool:
+    return row.get('markdownOnly') is True or row.get('promptOnly') is not True
+
+
 def parse_st_regex_rules(raw: object) -> tuple[list[PromptRegexRule], int]:
     if not isinstance(raw, list):
         return [], 1
     rules = []
     used = set()
     for i, row in enumerate(raw):
-        if (not isinstance(row, dict) or row.get('disabled') is True or len(rules) >= 128
-                or not (row.get('promptOnly') is True or row.get('markdownOnly') is True)):
+        if not isinstance(row, dict) or row.get('disabled') is True or len(rules) >= 128:
             continue
         places = row.get('placement', [2])
         if not isinstance(places, list):
@@ -441,7 +444,7 @@ def parse_st_regex_rules(raw: object) -> tuple[list[PromptRegexRule], int]:
             rule = PresetRegexRule.model_validate({'id': key, 'name': row.get('scriptName') or key, 'pattern': row.get('findRegex'),
                     'replacement': row.get('replaceString', ''), 'placement': [role for n, role in ((1, 'user'), (2, 'assistant')) if n in places],
                     'minDepth': row.get('minDepth'), 'maxDepth': row.get('maxDepth'),
-                    'promptOnly': row.get('promptOnly') is True, 'markdownOnly': row.get('markdownOnly') is True})
+                    'promptOnly': row.get('promptOnly') is True, 'markdownOnly': st_display_rule(row)})
         except ValidationError:
             continue
         rules.append(rule)

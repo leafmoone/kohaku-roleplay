@@ -178,7 +178,9 @@ export const RoleplayDockPanel = {
     const branchActionBusy = ref(false);
     let branchActionSeq = 0;
     const storyChoicesBusy = ref(false);
-    let storyChoicesSeq = 0;
+    const storyChoicesSeq = { value: 0 };
+    const chatStatusWidgetBusy = ref(false);
+    const chatStatusWidgetSeq = { value: 0 };
     const presentationStyleBusy = ref(false);
     let presentationStyleSeq = 0;
     const sessionPersonaBusy = ref(false);
@@ -209,6 +211,9 @@ export const RoleplayDockPanel = {
       () => mode.value === "tavern" && active.value && Boolean(state.value?.canSwipe),
     );
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
+    const enableChatStatusWidget = computed(
+      () => state.value?.enableChatStatusWidget !== false,
+    );
     const sessionPresentationStyle = computed(() =>
       normalizePresentationStyle(state.value?.presentationStyle),
     );
@@ -1013,7 +1018,8 @@ export const RoleplayDockPanel = {
       scriptMutationSeq += 1;
       headerPinsSeq += 1;
       branchActionSeq += 1;
-      storyChoicesSeq += 1;
+      storyChoicesSeq.value += 1;
+      chatStatusWidgetSeq.value += 1;
       presentationStyleSeq += 1;
       sessionPersonaSeq += 1;
       displayRegexSeq += 1;
@@ -1029,6 +1035,7 @@ export const RoleplayDockPanel = {
       headerPinsSaved.value = false;
       branchActionBusy.value = false;
       storyChoicesBusy.value = false;
+      chatStatusWidgetBusy.value = false;
       presentationStyleBusy.value = false;
       sessionPersonaBusy.value = false;
       displayRegexBusy.value = false;
@@ -1617,31 +1624,55 @@ export const RoleplayDockPanel = {
       void triggerTavernBranchAction("swipe_tavern");
     }
 
-    async function toggleStoryChoices() {
-      if (busy.value || storyChoicesBusy.value || !active.value) return;
-      if (mode.value !== "tavern" && mode.value !== "novel") return;
+    async function runBooleanSettingToggle({
+      action,
+      enabled,
+      allowedModes,
+      busyRef,
+      seqCounter,
+    }) {
+      if (busy.value || busyRef.value || !active.value) return;
+      if (!allowedModes.includes(mode.value)) return;
       const scopeSnap = tavernScopeKey.value;
-      const seq = ++storyChoicesSeq;
+      const seq = ++seqCounter.value;
       const pushSnap = livePushSeq;
-      storyChoicesBusy.value = true;
+      busyRef.value = true;
       actionError.value = "";
       try {
-        const nextView = await owner.call("set_story_choices", {
-          enabled: !enableStoryChoices.value,
-        });
-        if (seq !== storyChoicesSeq || tavernScopeKey.value !== scopeSnap) return;
+        const nextView = await owner.call(action, { enabled });
+        if (seq !== seqCounter.value || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
           commitMutationStateReply(nextView, false, pushSnap);
         }
       } catch (err) {
-        if (seq === storyChoicesSeq && tavernScopeKey.value === scopeSnap) {
+        if (seq === seqCounter.value && tavernScopeKey.value === scopeSnap) {
           actionError.value = err?.message || String(err);
         }
       } finally {
-        if (seq === storyChoicesSeq) {
-          storyChoicesBusy.value = false;
+        if (seq === seqCounter.value) {
+          busyRef.value = false;
         }
       }
+    }
+
+    async function toggleStoryChoices() {
+      await runBooleanSettingToggle({
+        action: "set_story_choices",
+        enabled: !enableStoryChoices.value,
+        allowedModes: ["tavern", "novel"],
+        busyRef: storyChoicesBusy,
+        seqCounter: storyChoicesSeq,
+      });
+    }
+
+    async function toggleChatStatusWidget() {
+      await runBooleanSettingToggle({
+        action: "set_chat_status_widget",
+        enabled: !enableChatStatusWidget.value,
+        allowedModes: ["tavern"],
+        busyRef: chatStatusWidgetBusy,
+        seqCounter: chatStatusWidgetSeq,
+      });
     }
 
     async function toggleDisplayRegex() {
@@ -1870,6 +1901,9 @@ export const RoleplayDockPanel = {
       presentationStyleLabel,
       presentationStyleBusy,
       setPresentationStyle,
+      enableChatStatusWidget,
+      chatStatusWidgetBusy,
+      toggleChatStatusWidget,
       storyChoicesBusy,
       toggleStoryChoices,
       catalogPersonas,
@@ -2296,6 +2330,27 @@ export const RoleplayDockPanel = {
                   }}
                 </ActionButton>
                 <ActionButton
+                  size="sm"
+                  :variant="enableChatStatusWidget ? 'secondary' : 'ghost'"
+                  :aria-pressed="String(enableChatStatusWidget)"
+                  :disabled="busy || chatStatusWidgetBusy"
+                  :title="
+                    enableChatStatusWidget && sessionPresentationStyle === 'prose'
+                      ? t('presentationStyleProseChatStatusPaused')
+                      : t('chatStatusWidgetToggleHint')
+                  "
+                  data-testid="kt-rp-chat-status-widget-toggle"
+                  @click="toggleChatStatusWidget"
+                >
+                  {{
+                    enableChatStatusWidget && sessionPresentationStyle === 'prose'
+                      ? t('chatStatusWidgetPausedStatus')
+                      : enableChatStatusWidget
+                        ? t('chatStatusWidgetStatusOn')
+                        : t('chatStatusWidgetStatusOff')
+                  }}
+                </ActionButton>
+                <ActionButton
                   v-if="sessionDisplayRegexCount > 0"
                   size="sm"
                   :variant="sessionApplyDisplayRegex ? 'secondary' : 'ghost'"
@@ -2331,6 +2386,13 @@ export const RoleplayDockPanel = {
                   {{ t('tavernSwipeBtn') }}
                 </ActionButton>
               </div>
+              <p
+                v-if="sessionPresentationStyle === 'prose' && enableChatStatusWidget"
+                class="ktrp-muted ktrp-director-hint"
+                data-testid="kt-rp-chat-status-widget-prose-paused-hint"
+              >
+                {{ t('presentationStyleProseChatStatusPaused') }}
+              </p>
               <p
                 v-if="canContinueTavern || canSwipeTavern"
                 class="ktrp-muted ktrp-director-hint"
@@ -2391,14 +2453,14 @@ export const RoleplayDockPanel = {
                 {{ displayPreviewExpanded ? t('collapseFieldBtn') : t('expandFieldBtn') }}
               </ActionButton>
             </div>
-            <p class="ktrp-muted ktrp-director-hint">
-              {{ t('tavernDisplayPreviewHint') }}
-            </p>
             <div
               v-if="displayPreviewExpanded"
               class="ktrp-quote-box ktrp-display-preview-body"
               data-testid="kt-rp-display-preview-body"
             >
+              <p class="ktrp-muted ktrp-director-hint">
+                {{ t('tavernDisplayPreviewHint') }}
+              </p>
               <p
                 v-if="!displayPreviewParagraphs.length"
                 class="ktrp-muted ktrp-display-preview-para"

@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from html import escape
 from time import perf_counter
 from typing import Literal
 
@@ -235,28 +236,50 @@ class CompiledRequest:
 _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
 
 
-def _rewrite(text: str, rule: PromptRegexRule, deadline: float, replacement: str) -> tuple[str, int]:
+_DISPLAY_TOKEN = re.compile(_JS_REFERENCE.pattern + r'|\{\{\s*(\w+)\s*\}\}')
+_Fragment = tuple[int, int, str]
+
+
+def _rewrite(text: str, rule: PromptRegexRule, deadline: float, bindings: Mapping[str, str] | None,
+             fragments: list[_Fragment] | None) -> tuple[str, int]:
     pattern = compile_rule(rule.pattern)
     parts = []
     pos = matches = written = 0
-    tokens = list(_JS_REFERENCE.finditer(replacement))
+    replacement = rule.replacement
+    tokens = list((_JS_REFERENCE if bindings is None else _DISPLAY_TOKEN).finditer(replacement))
+    previous = iter(fragments or ())
+    pending = next(previous, None)
+    surviving: list[_Fragment] = []
+    capture = fragments is not None and '<' in replacement
 
     def append(value):
         nonlocal written
         written += len(value)
-        if written > 262144 or perf_counter() >= deadline:
+        if perf_counter() >= deadline:
             raise TimeoutError
         parts.append(value)
 
-    for match in pattern.finditer(
-        text, timeout=max(0.000001, deadline - perf_counter())
-    ):
-        append(text[pos : match.start()])
+    def copy_unchanged(start: int, end: int) -> None:
+        nonlocal pending
+        shift = written - start
+        append(text[start:end])
+        while pending is not None and pending[0] < end:
+            left, right, fragment = pending
+            if start <= left and right <= end:
+                surviving.append((left + shift, right + shift, fragment))
+            pending = next(previous, None)
+
+    for match in pattern.finditer(text, timeout=max(0.000001, deadline - perf_counter())):
+        copy_unchanged(pos, match.start())
+        fragment_start = written
+        widget_parts: list[str] = []
         last = 0
         for ref in tokens:
             append(replacement[last : ref.start()])
             key = ref[0][1:]
-            if key == "$":
+            if bindings is not None and ref[1] is not None:
+                value = bindings.get(ref[1].casefold(), ref[0])
+            elif key == "$":
                 value = "$"
             else:
                 group = (
@@ -274,15 +297,22 @@ def _rewrite(text: str, rule: PromptRegexRule, deadline: float, replacement: str
                     else:
                         value = ref[0]
             append(value)
+            if capture:
+                widget_parts.extend((replacement[last:ref.start()], escape(value)))
             last = ref.end()
         append(replacement[last:])
+        if capture and written > fragment_start:
+            widget_parts.append(replacement[last:])
+            surviving.append((fragment_start, written, ''.join(widget_parts)))
         matches += 1
         pos = match.end()
         if rule.pattern.startswith("/") and "g" not in rule.pattern.rpartition("/")[2]:
             break
     if not matches:
         return text, 0
-    append(text[pos:])
+    copy_unchanged(pos, len(text))
+    if fragments is not None:
+        fragments[:] = surviving
     return "".join(parts), matches
 
 
@@ -314,7 +344,7 @@ def _filtered(history, rules, notes):
                     and depth > rule.maxDepth
                 ):
                     continue
-                changed, n = _rewrite(text, rule, deadline, rule.replacement)
+                changed, n = _rewrite(text, rule, deadline, None, None)
                 if n:
                     edits.append(
                         (len(result) - depth - 1, {**message, "content": changed}, n)
@@ -328,26 +358,23 @@ def _filtered(history, rules, notes):
     return result, total
 
 
-_DISPLAY_BINDING = re.compile(r'\{\{\s*(\w+)\s*\}\}')
-
-
 def apply_display_regex(
     text: str, rules: list[PromptRegexRule], *, role: str, depth: int, bindings: Mapping[str, str]
 ) -> tuple[str, int]:
-    return _display_regex(text, rules, role, depth, bindings, perf_counter() + 0.20)
+    return _display_regex(text, rules, role, depth, bindings, perf_counter() + 0.20, None)
 
 
 def project_display_chapters(
     chapters: list[str], rules: list[PromptRegexRule], bindings: Mapping[str, str]
 ) -> list[str]:
     end = perf_counter() + 0.20
-    return [_display_regex(text, rules, 'assistant', depth, bindings, end)[0]
+    return [_display_regex(text, rules, 'assistant', depth, bindings, end, None)[0]
             for depth, text in enumerate(chapters)]
 
 
 def _display_regex(
     text: str, rules: list[PromptRegexRule], role: str, depth: int,
-    bindings: Mapping[str, str], end: float,
+    bindings: Mapping[str, str], end: float, fragments: list[_Fragment] | None,
 ) -> tuple[str, int]:
     total = 0
     for rule in rules:
@@ -357,15 +384,19 @@ def _display_regex(
                 or rule.minDepth is not None and depth < rule.minDepth
                 or rule.maxDepth is not None and depth > rule.maxDepth):
             continue
-        replacement = _DISPLAY_BINDING.sub(
-            lambda m: bindings.get(m[1].casefold(), m[0]).replace('$', '$$'), rule.replacement
-        )
         try:
-            text, matches = _rewrite(text, rule, min(end, perf_counter() + 0.04), replacement)
+            text, matches = _rewrite(text, rule, min(end, perf_counter() + 0.04), bindings, fragments)
         except TimeoutError:
             continue
         total += matches
     return text, total
+
+
+def display_fragments(text: str, rules: list[PromptRegexRule], bindings: Mapping[str, str]) -> list[str]:
+    """Return only what matched templates inserted, not surrounding assistant prose."""
+    fragments: list[_Fragment] = []
+    _display_regex(text, rules, 'assistant', 0, bindings, perf_counter() + 0.20, fragments)
+    return [html for _, _, html in fragments]
 
 
 def squash_messages(messages: list[dict]) -> list[dict]:
@@ -588,6 +619,11 @@ def compile_rp_messages(
         matches,
         notes,
     )
+
+
+def expanded_stop_strings(stops: list[str], context: MacroContext) -> list[str]:
+    rendered = (render_macros(stop, context, i)[0] for i, stop in enumerate(stops))
+    return list(dict.fromkeys(stop for stop in rendered if stop))
 
 
 def sync_session_sampling(preset, capabilities, llm):

@@ -504,7 +504,12 @@ export const WorldbookLibraryView = {
     >
       <div class="ktrp-library-banner" data-testid="kt-rp-wb-discovery">
         <div class="ktrp-library-banner-copy">
-          <p class="ktrp-muted">{{ t('worldbookLibraryScope') }}</p>
+          <details class="ktrp-details-inline" data-testid="kt-rp-wb-discovery-details">
+            <summary class="ktrp-diag-summary">{{ t('studioDiscoverySummary') }}</summary>
+            <div class="ktrp-diag-body">
+              <p class="ktrp-muted">{{ t('worldbookLibraryScope') }}</p>
+            </div>
+          </details>
         </div>
         <div class="ktrp-library-banner-actions">
           <ActionButton
@@ -755,34 +760,38 @@ export const WorldbookLibraryView = {
                     <h3 data-testid="kt-rp-wb-detail-title">
                       {{ isPreviewMode ? (previewName || activeBook.name) : activeBook.name }}
                     </h3>
-                    <div v-if="activeDiagnostics" class="ktrp-stack" data-testid="kt-rp-wb-diagnostics">
-                      <span class="ktrp-muted" data-testid="kt-rp-wb-diag-summary">
-                        {{
-                          t('worldbookDiagSummary', {
-                            supported: activeDiagnostics.supportedEntries,
-                            total: activeDiagnostics.totalEntries,
-                            skipped: activeDiagnostics.skippedEntries,
-                          })
-                        }}
-                      </span>
-                      <div
-                        v-if="activeDiagnostics.issues.length"
-                        class="ktrp-chip-row"
-                        data-testid="kt-rp-wb-diag-issues"
-                      >
-                        <span
-                          v-for="issue in activeDiagnostics.issues"
-                          :key="issue.code"
-                          class="ktrp-chip"
-                          :data-testid="'kt-rp-wb-diag-issue-' + issue.code"
+                    <details v-if="activeDiagnostics" class="ktrp-diag-details" data-testid="kt-rp-wb-diagnostics">
+                      <summary class="ktrp-diag-summary">
+                        <span class="ktrp-muted" data-testid="kt-rp-wb-diag-summary">
+                          {{
+                            t('worldbookDiagSummary', {
+                              supported: activeDiagnostics.supportedEntries,
+                              total: activeDiagnostics.totalEntries,
+                              skipped: activeDiagnostics.skippedEntries,
+                            })
+                          }}
+                        </span>
+                      </summary>
+                      <div class="ktrp-diag-body ktrp-stack">
+                        <div
+                          v-if="activeDiagnostics.issues.length"
+                          class="ktrp-chip-row"
+                          data-testid="kt-rp-wb-diag-issues"
                         >
-                          {{ issueLabel(issue.code, issue.count) }}
+                          <span
+                            v-for="issue in activeDiagnostics.issues"
+                            :key="issue.code"
+                            class="ktrp-chip"
+                            :data-testid="'kt-rp-wb-diag-issue-' + issue.code"
+                          >
+                            {{ issueLabel(issue.code, issue.count) }}
+                          </span>
+                        </div>
+                        <span v-else class="ktrp-muted">
+                          {{ t('worldbookDiagAllSupported') }}
                         </span>
                       </div>
-                      <span v-else class="ktrp-muted">
-                        {{ t('worldbookDiagAllSupported') }}
-                      </span>
-                    </div>
+                    </details>
                   </div>
                   <div v-if="!isPreviewMode && selectedWorldbook" class="ktrp-detail-actions">
                     <ActionButton

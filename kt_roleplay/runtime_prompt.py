@@ -40,6 +40,7 @@ from .projections import (
 from .rp_engine import (
     compile_rp_messages,
     effective_story_choices,
+    expanded_stop_strings,
     render_presentation_guidance,
     render_prose_tavern_head,
     render_prose_tavern_tail,
@@ -371,7 +372,11 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                                    char_name=char_name, player_name=player_name, world_depth=world_depth, macro_context=macro_context,
                                    system_prompt_clean=not plugin._mcp_prompt_dirty,
                                    imported_system_restriction=plugin._role_restriction(preset, play, messages))
-    options, applied, notes = sync_session_sampling(preset, caps, llm)
+    sampling_preset = preset
+    if preset and preset.runtimeOptions.applySampling and preset.sampling.stopStrings:
+        stops = expanded_stop_strings(preset.sampling.stopStrings, macro_context)
+        sampling_preset = preset.model_copy(update={'sampling': preset.sampling.model_copy(update={'stopStrings': stops})})
+    options, applied, notes = sync_session_sampling(sampling_preset, caps, llm)
     if options and plugin._guarded_chat is not None:
         plugin._request_options.set((ticket, llm, current_task(), options))
     elif options:

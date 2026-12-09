@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from pydantic import JsonValue
 
 from .mvu import (
+    MvuChange,
     MvuDataError,
     MvuObserver,
     _json_mapping,
-    add_numbers,
+    apply_changes,
     check_path,
     check_value,
     scalar_target,
@@ -112,7 +113,47 @@ def _path(path: str) -> list[str]:
     return parts
 
 
+def _json_path(raw: object) -> list[str]:
+    if isinstance(raw, list) and all(isinstance(segment, str) for segment in raw):
+        path = list(raw)
+    elif isinstance(raw, str) and raw.startswith('/'):
+        if re.search(r'~(?![01])', raw):
+            raise MvuDataError('Invalid MVU JSON Pointer escape')
+        path = [part.replace('~1', '/').replace('~0', '~') for part in raw[1:].split('/')]
+    elif isinstance(raw, str):
+        path = _path(raw)
+    else:
+        raise MvuDataError('Expected an MVU path array, dotted name, or JSON Pointer')
+    check_path(path)
+    return path
+
+
+def _json_updates(body: str) -> list[LiteralUpdate]:
+    try:
+        rows = _JSON.decode(body)
+    except (ValueError, RecursionError) as exc:
+        raise MvuDataError('Invalid MVU JSON operation array') from exc
+    if not isinstance(rows, list) or len(rows) > _LIMIT:
+        raise MvuDataError('Expected a bounded MVU JSON operation array')
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or (op := row.get('op')) not in ('set', 'replace', 'add', 'insert', 'remove'):
+            raise MvuDataError('Unknown MVU JSON operation')
+        path = _json_path(row.get('path'))
+        if op != 'remove' and 'value' not in row:
+            raise MvuDataError(f'MVU {op} requires a value')
+        values = [] if op == 'remove' else [row['value']]
+        for value in values:
+            check_value(value)
+        command = {'type': op, 'full_match': json.dumps(row, ensure_ascii=False),
+                   'args': [json.dumps(arg, ensure_ascii=False) for arg in [row['path'], *values]], 'reason': ''}
+        result.append(LiteralUpdate(op, path, values, command))
+    return result
+
+
 def read_update(body: str) -> list[LiteralUpdate]:
+    if body.lstrip().startswith('['):
+        return _json_updates(body)
     result = []
     pos = 0
     while pos < len(body):
@@ -172,6 +213,8 @@ def read_update(body: str) -> list[LiteralUpdate]:
 
 def _apply(tree, item, observe):
     op, path, args = item.op, item.path, item.args
+    if op == 'replace':
+        return change_node(tree, 'replace', path, args[0], observe)
     if op in ("unset", "remove") and not args:
         return change_node(tree, "remove", path, None, observe)
     if op == "set":
@@ -182,18 +225,14 @@ def _apply(tree, item, observe):
                 raise MvuDataError("Expected MVU value is absent")
             return change_node(tree, "add", path, args[-1], observe)
     current = node_at(tree, path)
-    if op in ("set", "add"):
+    if op == 'set':
         path, current = scalar_target(tree, path, current, args[-1])
-    if op == "set":
         if len(args) == 2 and not json_equal(current, args[0]):
             raise MvuDataError("MVU update has a stale expected value")
         return change_node(tree, "replace", path, args[-1], observe)
     if op == "add":
-        if type(current) not in (int, float) or type(args[0]) not in (int, float):
-            raise MvuDataError("MVU add requires numbers")
-        return change_node(
-            tree, "replace", path, add_numbers(current, args[0]), observe
-        )
+        change = MvuChange(op='add', path=path, value=args[0])
+        return apply_changes(tree, [change], observe=observe)
     if not isinstance(current, (list, dict)):
         raise MvuDataError("Expected an MVU array or object")
     if op in ("assign", "insert") and len(args) == 1:

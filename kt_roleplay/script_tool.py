@@ -91,20 +91,22 @@ def _appended_rows(buttons: list[ScriptButton], proposals: object) -> list[Scrip
 
 
 def run_mvu_update(scripts: list[CardScript], values: dict[str, JsonValue], update,
-                   appended: dict[str, list[ScriptButton]]) -> tuple[dict[str, JsonValue], dict[str, list[str]], dict[str, list[ScriptButton]]]:
+                   appended: dict[str, list[ScriptButton]]) -> tuple[dict[str, JsonValue], dict[str, list[str]], dict[str, list[ScriptButton]], list[str]]:
     current = {s.id: effective_buttons(s, appended.get(s.id, [])) for s in scripts}
     bundle = [{'id': s.id, 'code': s.content, 'buttons': _button_rows(current[s.id]), 'module': s.module} for s in scripts]
     result = _worker_result({'scripts': bundle, 'values': values, 'update': update}, mvu=True)
     if not isinstance(result.get('values'), dict):
         raise CardScriptError('Invalid response from MVU worker')
     inactive = result.get('inactive')
-    if not isinstance(inactive, dict) or set(inactive) != {s.id for s in scripts}:
+    skipped = result['skippedListeners']
+    if not isinstance(inactive, dict) or set(inactive).union(skipped) != set(current):
         raise CardScriptError('Invalid event diagnostics from MVU worker')
     buttons = result.get('buttons')
     if not isinstance(buttons, dict) or not set(buttons).issubset(current):
         raise CardScriptError('Invalid published buttons from MVU worker')
     added = {key: _appended_rows(current[key], rows) for key, rows in buttons.items()}
-    return validate_updated_values(result['values']), {k: _inactive(names) for k, names in inactive.items()}, added
+    notices = {k: _inactive(names) for k, names in inactive.items()}
+    return validate_updated_values(result['values']), notices, added, skipped
 
 
 async def run_card_script(script: CardScript, values: dict[str, JsonValue], event: str, args: JsonValue,

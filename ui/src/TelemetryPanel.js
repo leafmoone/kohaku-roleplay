@@ -374,9 +374,12 @@ export const TelemetryPanel = {
       </div>
 
       <div v-if="expanded" class="ktrp-telemetry-body" data-testid="kt-rp-telemetry-body">
-        <p class="ktrp-muted ktrp-telemetry-note" data-testid="kt-rp-telemetry-disclaimer">
-          {{ t('telemetryDisclaimer') }}
-        </p>
+        <details class="ktrp-details-inline" data-testid="kt-rp-telemetry-note-details">
+          <summary class="ktrp-diag-summary">{{ t('diagnosticsNoteSummary') }}</summary>
+          <p class="ktrp-muted ktrp-telemetry-note ktrp-diag-body" data-testid="kt-rp-telemetry-disclaimer">
+            {{ t('telemetryDisclaimer') }}
+          </p>
+        </details>
 
         <div
           v-if="error"

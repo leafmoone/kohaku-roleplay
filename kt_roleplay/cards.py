@@ -21,7 +21,7 @@ from .legacy_web import LegacyRemoteOpening, LegacyWebRule, opening_web_rules
 from .lore import LoreBook
 from .panels import NativePanel, read_panels
 from .portraits import PortraitAsset, PortraitRule, read_portraits
-from .presets import PromptRegexRule, parse_st_regex_rules
+from .presets import PromptRegexRule, parse_st_regex_rules, st_display_rule
 from .scene_media import read_scene_media
 from .worldbook import read_worldbook
 
@@ -215,7 +215,7 @@ def _parse_document(version: Literal[1, 2, 3], data: dict, portrait: bytes | Non
     raw_regex = extensions.get('regex_scripts') if isinstance(extensions, dict) else None
     display_regex, _ = parse_st_regex_rules([
         row for i, row in enumerate(raw_regex) if i not in consumed
-        and isinstance(row, dict) and row.get('markdownOnly') is True
+        and isinstance(row, dict) and st_display_rule(row)
     ] if isinstance(raw_regex, list) else [])
     card = ParsedCard(version=version, fields=fields, book=book, warnings=warnings,
                       portrait=portrait, state_fields=definitions, portraits=portraits, source_format=fmt,

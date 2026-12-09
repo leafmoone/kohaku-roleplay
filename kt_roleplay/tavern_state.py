@@ -92,6 +92,7 @@ class TavernSession(Arguments):
     openingSent: bool = False
     openingId: str | None = None
     enableStoryChoices: bool = True
+    enableChatStatusWidget: bool = True
     apply_display_regex: bool = True
     display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     hasPortrait: bool = False

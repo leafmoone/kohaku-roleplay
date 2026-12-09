@@ -1553,8 +1553,13 @@ export const CardLibraryView = {
     >
       <div class="ktrp-library-banner" data-testid="kt-rp-studio-discovery">
         <div class="ktrp-library-banner-copy">
-          <p class="ktrp-muted">{{ t('scope') }}</p>
-          <p class="ktrp-muted">{{ t('studioDiscoverHint') }}</p>
+          <details class="ktrp-details-inline" data-testid="kt-rp-studio-discovery-details">
+            <summary class="ktrp-diag-summary">{{ t('libraryHint') }}</summary>
+            <div class="ktrp-diag-body ktrp-stack">
+              <p class="ktrp-muted">{{ t('scope') }}</p>
+              <p class="ktrp-muted">{{ t('studioDiscoverHint') }}</p>
+            </div>
+          </details>
         </div>
         <div class="ktrp-library-banner-actions">
           <ActionButton
@@ -2325,22 +2330,7 @@ export const CardLibraryView = {
                 data-testid="kt-rp-card-embedded-worldbook"
               >
                 <div class="ktrp-row-between">
-                  <div>
-                    <h4>{{ t('cardEmbeddedWorldbookTitle') }}</h4>
-                    <p
-                      v-if="embeddedDiagnostics"
-                      class="ktrp-muted"
-                      data-testid="kt-rp-card-embedded-diag-summary"
-                    >
-                      {{
-                        t('worldbookDiagSummary', {
-                          supported: embeddedDiagnostics.supportedEntries,
-                          total: embeddedDiagnostics.totalEntries,
-                          skipped: embeddedDiagnostics.skippedEntries,
-                        })
-                      }}
-                    </p>
-                  </div>
+                  <h4>{{ t('cardEmbeddedWorldbookTitle') }}</h4>
                   <ActionButton
                     size="sm"
                     :disabled="busy || embeddedLoading"
@@ -2355,20 +2345,40 @@ export const CardLibraryView = {
                   </ActionButton>
                 </div>
 
-                <div
-                  v-if="embeddedDiagnostics && embeddedDiagnostics.issues.length"
-                  class="ktrp-chip-row"
-                  data-testid="kt-rp-card-embedded-diag-issues"
+                <details
+                  v-if="embeddedDiagnostics"
+                  class="ktrp-diag-details"
+                  data-testid="kt-rp-card-embedded-diag"
                 >
-                  <span
-                    v-for="issue in embeddedDiagnostics.issues"
-                    :key="issue.code"
-                    class="ktrp-chip"
-                    :data-testid="'kt-rp-card-embedded-issue-' + issue.code"
-                  >
-                    {{ worldbookIssueLabel(issue.code, issue.count) }}
-                  </span>
-                </div>
+                  <summary class="ktrp-diag-summary">
+                    <span class="ktrp-muted" data-testid="kt-rp-card-embedded-diag-summary">
+                      {{
+                        t('worldbookDiagSummary', {
+                          supported: embeddedDiagnostics.supportedEntries,
+                          total: embeddedDiagnostics.totalEntries,
+                          skipped: embeddedDiagnostics.skippedEntries,
+                        })
+                      }}
+                    </span>
+                  </summary>
+                  <div class="ktrp-diag-body">
+                    <div
+                      v-if="embeddedDiagnostics.issues.length"
+                      class="ktrp-chip-row"
+                      data-testid="kt-rp-card-embedded-diag-issues"
+                    >
+                      <span
+                        v-for="issue in embeddedDiagnostics.issues"
+                        :key="issue.code"
+                        class="ktrp-chip"
+                        :data-testid="'kt-rp-card-embedded-issue-' + issue.code"
+                      >
+                        {{ worldbookIssueLabel(issue.code, issue.count) }}
+                      </span>
+                    </div>
+                    <p v-else class="ktrp-muted">{{ t('worldbookDiagAllSupported') }}</p>
+                  </div>
+                </details>
 
                 <div
                   v-if="embeddedInspectorOpen"
@@ -2625,17 +2635,21 @@ export const CardLibraryView = {
               </div>
 
               <!-- Card Script Module Dependencies & Saved Offline Snapshots -->
-              <div
+              <details
                 v-if="detailScriptDependencies.length || detailSavedModules.length"
-                class="ktrp-card-box"
+                class="ktrp-card-box ktrp-diag-details"
                 data-testid="kt-rp-card-script-deps"
               >
-                <div class="ktrp-row-between">
-                  <div>
+                <summary class="ktrp-diag-summary">
+                  <span class="ktrp-diag-summary-row">
                     <h4>{{ t('cardDepsDetailTitle') }}</h4>
-                    <p class="ktrp-muted">{{ t('cardDepsDetailHint') }}</p>
-                  </div>
-                </div>
+                    <span class="ktrp-chip">
+                      {{ t('cardDepsSavedModulesTitle', { count: detailSavedModules.length }) }}
+                    </span>
+                  </span>
+                </summary>
+                <div class="ktrp-diag-body ktrp-stack">
+                  <p class="ktrp-muted">{{ t('cardDepsDetailHint') }}</p>
 
                 <div class="ktrp-field-block" data-testid="kt-rp-card-saved-modules">
                   <span class="ktrp-label">
@@ -2745,36 +2759,39 @@ export const CardLibraryView = {
                     </div>
                   </div>
                 </div>
-              </div>
+                </div>
+              </details>
 
               <!-- Declared External Opening Page & Module Plan (only shown when detail.remoteOpeningPage exists) -->
-              <div
+              <details
                 v-if="detailRemoteOpeningPage"
-                class="ktrp-card-box"
+                class="ktrp-card-box ktrp-diag-details"
                 data-testid="kt-rp-card-opening-plan"
               >
+                <summary class="ktrp-diag-summary">
+                  <span class="ktrp-diag-summary-row">
+                    <h4 data-testid="kt-rp-card-opening-plan-title">
+                      {{ t('openingPlanSectionTitle') }}
+                    </h4>
+                    <span
+                      v-if="openingPlan"
+                      class="ktrp-chip"
+                      :class="{
+                        'ktrp-chip--accent':
+                          openingPlan.status === 'self_contained' ||
+                          openingPlan.status === 'static_graph_complete',
+                      }"
+                      :data-status="openingPlan.status"
+                      data-testid="kt-rp-card-opening-plan-status"
+                    >
+                      {{ openingPlanStatusLabel(openingPlan.status) }}
+                    </span>
+                  </span>
+                </summary>
+
+                <div class="ktrp-diag-body ktrp-stack">
                 <div class="ktrp-row-between">
-                  <div>
-                    <div class="ktrp-inline-actions">
-                      <h4 data-testid="kt-rp-card-opening-plan-title">
-                        {{ t('openingPlanSectionTitle') }}
-                      </h4>
-                      <span
-                        v-if="openingPlan"
-                        class="ktrp-chip"
-                        :class="{
-                          'ktrp-chip--accent':
-                            openingPlan.status === 'self_contained' ||
-                            openingPlan.status === 'static_graph_complete',
-                        }"
-                        :data-status="openingPlan.status"
-                        data-testid="kt-rp-card-opening-plan-status"
-                      >
-                        {{ openingPlanStatusLabel(openingPlan.status) }}
-                      </span>
-                    </div>
-                    <p class="ktrp-muted">{{ t('openingPlanSectionHint') }}</p>
-                  </div>
+                  <p class="ktrp-muted">{{ t('openingPlanSectionHint') }}</p>
                   <ActionButton
                     size="sm"
                     variant="ghost"
@@ -2942,7 +2959,8 @@ export const CardLibraryView = {
                     </div>
                   </div>
                 </template>
-              </div>
+                </div>
+              </details>
 
             <div class="ktrp-detail-sections">
                 <div
@@ -3295,11 +3313,18 @@ export const CardLibraryView = {
           @action-error="actionError = $event"
         />
 
-        <SettingsGroup :title="t('usageGuideTitle')">
-          <SettingsRow :title="t('modePersona')" :hint="t('usageGuidePersona')" />
-          <SettingsRow :title="t('modeTavern')" :hint="t('usageGuideTavern')" />
-          <SettingsRow :title="t('modeNovel')" :hint="t('usageGuideNovel')" />
-        </SettingsGroup>
+        <details class="ktrp-card-box ktrp-diag-details" data-testid="kt-rp-usage-guide-details">
+          <summary class="ktrp-diag-summary">
+            <strong>{{ t('usageGuideTitle') }}</strong>
+          </summary>
+          <div class="ktrp-diag-body">
+            <SettingsGroup :title="t('usageGuideTitle')">
+              <SettingsRow :title="t('modePersona')" :hint="t('usageGuidePersona')" />
+              <SettingsRow :title="t('modeTavern')" :hint="t('usageGuideTavern')" />
+              <SettingsRow :title="t('modeNovel')" :hint="t('usageGuideNovel')" />
+            </SettingsGroup>
+          </div>
+        </details>
       </template>
       <NovelReaderModalHost :host-id="overlayHostId" />
     </section>

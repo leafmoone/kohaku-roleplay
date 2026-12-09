@@ -917,7 +917,9 @@ export const PresetControls = {
               </span>
             </div>
 
-            <div class="ktrp-preset-runtime-hints">
+            <details class="ktrp-diag-details" data-testid="kt-rp-preset-runtime-hints-details">
+              <summary class="ktrp-diag-summary">{{ t('presetRuntimeHintsTitle') }}</summary>
+              <div class="ktrp-diag-body ktrp-preset-runtime-hints">
               <p v-if="!samplingEntries.length" class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptSamplingEmptyHint') }}
               </p>
@@ -975,7 +977,8 @@ export const PresetControls = {
               <p class="ktrp-muted ktrp-director-hint">
                 {{ t('presetOptSquashHint') }}
               </p>
-            </div>
+              </div>
+            </details>
           </div>
 
           <!-- 3-Slot Tabs: Head / @Depth / Tail -->

@@ -696,7 +696,12 @@ export const PresetLibraryView = {
     >
       <div class="ktrp-library-banner" data-testid="kt-rp-preset-discovery">
         <div class="ktrp-library-banner-copy">
-          <p class="ktrp-muted">{{ t('presetLibraryScope') }}</p>
+          <details class="ktrp-details-inline" data-testid="kt-rp-preset-discovery-details">
+            <summary class="ktrp-diag-summary">{{ t('studioDiscoverySummary') }}</summary>
+            <div class="ktrp-diag-body">
+              <p class="ktrp-muted">{{ t('presetLibraryScope') }}</p>
+            </div>
+          </details>
         </div>
         <div class="ktrp-library-banner-actions">
           <ActionButton
@@ -1077,24 +1082,28 @@ export const PresetLibraryView = {
                 </div>
 
                 <!-- Diagnostics Summary -->
-                <div
+                <details
                   v-if="activeDiagnostics"
-                  class="ktrp-stack ktrp-preset-diagnostics"
+                  class="ktrp-diag-details ktrp-preset-diagnostics"
                   data-testid="kt-rp-preset-diagnostics"
                 >
-                  <span class="ktrp-muted" data-testid="kt-rp-preset-diag-summary">
-                    {{
-                      t('presetDiagSummary', {
-                        total: activeDiagnostics.totalEntries,
-                        imported: activeDiagnostics.importedBlocks,
-                        markers: activeDiagnostics.skippedMarkers,
-                        empty: activeDiagnostics.skippedEmpty,
-                        flagged: activeDiagnostics.flaggedBlocks,
-                        skippedFlagged: activeDiagnostics.skippedFlagged,
-                        cleaned: activeDiagnostics.cleanedMacroBlocks,
-                      })
-                    }}
-                  </span>
+                  <summary class="ktrp-diag-summary">
+                    <span class="ktrp-muted" data-testid="kt-rp-preset-diag-summary">
+                      {{
+                        t('presetDiagSummary', {
+                          total: activeDiagnostics.totalEntries,
+                          imported: activeDiagnostics.importedBlocks,
+                          markers: activeDiagnostics.skippedMarkers,
+                          empty: activeDiagnostics.skippedEmpty,
+                          flagged: activeDiagnostics.flaggedBlocks,
+                          skippedFlagged: activeDiagnostics.skippedFlagged,
+                          cleaned: activeDiagnostics.cleanedMacroBlocks,
+                        })
+                      }}
+                    </span>
+                  </summary>
+
+                  <div class="ktrp-diag-body ktrp-stack">
                   <div
                     v-if="diagnosticIssueEntries.length"
                     class="ktrp-chip-row"
@@ -1172,7 +1181,8 @@ export const PresetLibraryView = {
                   >
                     {{ t('presetFlaggedManualHint') }}
                   </p>
-                </div>
+                  </div>
+                </details>
               </div>
 
               <!-- Parsed Sampling Parameters -->

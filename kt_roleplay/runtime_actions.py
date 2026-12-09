@@ -21,6 +21,7 @@ from pydantic import Field, ValidationError
 
 from .card_scripts import MAX_MESSAGE_SNIPPET, script_fingerprint
 from .cards import CardError
+from .chat_status_widget import emit_chat_status
 from .director_state import AuthorNote
 from .errors import SettlementRejected
 from .gameplay_pack import GameplayPackUnavailable, tavern_creature
@@ -228,7 +229,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
     if not plugin._runtime_active and action not in {
         'start_tavern', 'resume_scene', 'cards', 'detail', 'portrait', 'media', 'novel_worldbook_detail',
         'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
-        'list_personas', 'set_player_persona', 'set_presentation_style',
+        'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget',
         'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
         'card_web_panel', 'card_web_state', 'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
         'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
@@ -278,7 +279,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             return await call_mvu(plugin, action, args)
         if plugin.mode == "novel" and action in READER_ACTIONS:
             return await call_reader(plugin, action, args)
-        if action in ('set_story_choices', 'set_presentation_style') and plugin.mode == 'tavern':
+        if action in ('set_story_choices', 'set_presentation_style', 'set_chat_status_widget') and plugin.mode == 'tavern':
             set_tavern_presentation(plugin, action, args)
             return emit_state(plugin)
         if action == "resume_scene" and plugin.mode == "novel":
@@ -515,8 +516,11 @@ def set_tavern_presentation(plugin: RoleplayPlugin, action: str, args: dict[str,
     record = plugin._record()
     if record is None:
         raise OwnerArgumentError('Start a tavern before changing its presentation')
-    update = ({'enableStoryChoices': StoryChoicesToggle.model_validate(args).enabled}
-              if action == 'set_story_choices' else {'presentationStyle': PresentationSelection.model_validate(args).style})
+    if action == 'set_presentation_style':
+        update = {'presentationStyle': PresentationSelection.model_validate(args).style}
+    else:
+        key = 'enableChatStatusWidget' if action == 'set_chat_status_widget' else 'enableStoryChoices'
+        update = {key: StoryChoicesToggle.model_validate(args).enabled}
     plugin._save({**record, **update})
 
 
@@ -703,9 +707,11 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
             plugin._note_ticket = None
             plugin.ui_emit("state", plugin.ui_state())
     if (plugin._runtime_active and plugin.binding is binding and controller._completed_assistant_message is message
-            and not controller._interrupted
-            and (record.get('display_regex_rules') or (record.get('preset') or {}).get('regexRules'))):
-        plugin.ui_emit('state', plugin.ui_state())
+            and not controller._interrupted and (latest := plugin._record()) is not None):
+        if latest.get('display_regex_rules') or (latest.get('preset') or {}).get('regexRules'):
+            plugin.ui_emit('state', plugin.ui_state())
+        visible = rewritten if rewritten and isinstance(message.content, str) else response
+        await emit_chat_status(binding, TavernSession.model_validate(latest), visible, plugin._script_turn_index())
     # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
     if (
         rewritten

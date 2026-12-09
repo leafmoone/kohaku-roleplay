@@ -381,37 +381,41 @@ export const SessionWorldbookPanel = {
         />
       </div>
 
-      <div
+      <details
         v-if="sessionWorldbookDiag"
-        class="ktrp-diag-block"
+        class="ktrp-diag-block ktrp-diag-details"
         data-testid="kt-rp-session-worldbook-diag"
       >
-        <div class="ktrp-row-between">
-          <span class="ktrp-diag-title">{{ t('worldbookDiagSessionTitle') }}</span>
-          <span class="ktrp-chip" data-testid="kt-rp-session-worldbook-diag-summary">
-            {{
-              t('worldbookDiagSummary', {
-                supported: sessionWorldbookDiag.supportedEntries,
-                total: sessionWorldbookDiag.totalEntries,
-                skipped: sessionWorldbookDiag.skippedEntries,
-              })
-            }}
+        <summary class="ktrp-diag-summary">
+          <span class="ktrp-diag-summary-row">
+            <span class="ktrp-diag-title">{{ t('worldbookDiagSessionTitle') }}</span>
+            <span class="ktrp-chip" data-testid="kt-rp-session-worldbook-diag-summary">
+              {{
+                t('worldbookDiagSummary', {
+                  supported: sessionWorldbookDiag.supportedEntries,
+                  total: sessionWorldbookDiag.totalEntries,
+                  skipped: sessionWorldbookDiag.skippedEntries,
+                })
+              }}
+            </span>
           </span>
+        </summary>
+        <div class="ktrp-diag-body">
+          <p v-if="!sessionWorldbookDiag.issues.length" class="ktrp-muted">
+            {{ t('worldbookDiagAllSupported') }}
+          </p>
+          <div v-else class="ktrp-tag-list" data-testid="kt-rp-session-worldbook-diag-issues">
+            <span
+              v-for="issue in sessionWorldbookDiag.issues"
+              :key="issue.code"
+              class="ktrp-chip"
+              :data-testid="'kt-rp-session-worldbook-issue-' + issue.code"
+            >
+              {{ worldbookIssueLabel(issue, 1) }}
+            </span>
+          </div>
         </div>
-        <p v-if="!sessionWorldbookDiag.issues.length" class="ktrp-muted">
-          {{ t('worldbookDiagAllSupported') }}
-        </p>
-        <div v-else class="ktrp-tag-list" data-testid="kt-rp-session-worldbook-diag-issues">
-          <span
-            v-for="issue in sessionWorldbookDiag.issues"
-            :key="issue.code"
-            class="ktrp-chip"
-            :data-testid="'kt-rp-session-worldbook-issue-' + issue.code"
-          >
-            {{ worldbookIssueLabel(issue, 1) }}
-          </span>
-        </div>
-      </div>
+      </details>
 
       <div v-if="hasAttachedWorldbook" class="ktrp-row-end">
         <ActionButton
@@ -435,31 +439,37 @@ export const SessionWorldbookPanel = {
       class="ktrp-card-box"
       data-testid="kt-rp-card-lore-diag"
     >
-      <div class="ktrp-row-between">
-        <div class="ktrp-box-head">{{ t('worldbookDiagCardTitle') }}</div>
-        <span class="ktrp-chip" data-testid="kt-rp-card-lore-diag-summary">
-          {{
-            t('worldbookDiagSummary', {
-              supported: cardLoreDiag.supportedEntries,
-              total: cardLoreDiag.totalEntries,
-              skipped: cardLoreDiag.skippedEntries,
-            })
-          }}
-        </span>
-      </div>
-      <p v-if="!cardLoreDiag.issues.length" class="ktrp-muted">
-        {{ t('worldbookDiagAllSupported') }}
-      </p>
-      <div v-else class="ktrp-tag-list" data-testid="kt-rp-card-lore-diag-issues">
-        <span
-          v-for="issue in cardLoreDiag.issues"
-          :key="issue.code"
-          class="ktrp-chip"
-          :data-testid="'kt-rp-card-lore-issue-' + issue.code"
-        >
-          {{ worldbookIssueLabel(issue, 1) }}
-        </span>
-      </div>
+      <details class="ktrp-diag-details">
+        <summary class="ktrp-diag-summary">
+          <span class="ktrp-diag-summary-row">
+            <span class="ktrp-box-head">{{ t('worldbookDiagCardTitle') }}</span>
+            <span class="ktrp-chip" data-testid="kt-rp-card-lore-diag-summary">
+              {{
+                t('worldbookDiagSummary', {
+                  supported: cardLoreDiag.supportedEntries,
+                  total: cardLoreDiag.totalEntries,
+                  skipped: cardLoreDiag.skippedEntries,
+                })
+              }}
+            </span>
+          </span>
+        </summary>
+        <div class="ktrp-diag-body">
+          <p v-if="!cardLoreDiag.issues.length" class="ktrp-muted">
+            {{ t('worldbookDiagAllSupported') }}
+          </p>
+          <div v-else class="ktrp-tag-list" data-testid="kt-rp-card-lore-diag-issues">
+            <span
+              v-for="issue in cardLoreDiag.issues"
+              :key="issue.code"
+              class="ktrp-chip"
+              :data-testid="'kt-rp-card-lore-issue-' + issue.code"
+            >
+              {{ worldbookIssueLabel(issue, 1) }}
+            </span>
+          </div>
+        </div>
+      </details>
       <div v-if="hasEmbeddedWorldbook" class="ktrp-row-end">
         <ActionButton
           size="sm"

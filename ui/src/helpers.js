@@ -2265,6 +2265,8 @@ function normalizeSessionDisplaySlice(state) {
   });
   const canContinue = state.mode === "tavern" ? Boolean(state.canContinue) : false;
   const canSwipe = state.mode === "tavern" ? Boolean(state.canSwipe) : false;
+  const enableChatStatusWidget =
+    state.mode === "tavern" ? state.enableChatStatusWidget !== false : false;
   return {
     ...state,
     applyDisplayRegex,
@@ -2273,7 +2275,9 @@ function normalizeSessionDisplaySlice(state) {
     presentationStyle,
     playerPersonaId,
     effectiveStoryChoices,
-    ...(state.mode === "tavern" ? { canContinue, canSwipe } : {}),
+    ...(state.mode === "tavern"
+      ? { canContinue, canSwipe, enableChatStatusWidget }
+      : {}),
   };
 }
 
@@ -2299,7 +2303,13 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       presentationStyle: "interactive",
       playerPersonaId: null,
       effectiveStoryChoices: nextState.enableStoryChoices !== false,
-      ...(nextState.mode === "tavern" ? { canContinue: false, canSwipe: false } : {}),
+      ...(nextState.mode === "tavern"
+        ? {
+            canContinue: false,
+            canSwipe: false,
+            enableChatStatusWidget: nextState.enableChatStatusWidget !== false,
+          }
+        : {}),
     };
   }
   const curRev = extractExplicitPresetRevision(curState);
@@ -2348,6 +2358,9 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       }
       if (curState.canSwipe !== undefined) {
         merged.canSwipe = Boolean(curState.canSwipe);
+      }
+      if (curState.enableChatStatusWidget !== undefined) {
+        merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
       }
     }
   } else {
@@ -2421,6 +2434,12 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       }
       if (!Object.prototype.hasOwnProperty.call(nextState, "canSwipe") && curState.canSwipe !== undefined) {
         merged.canSwipe = Boolean(curState.canSwipe);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "enableChatStatusWidget") &&
+        curState.enableChatStatusWidget !== undefined
+      ) {
+        merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
       }
     }
   }

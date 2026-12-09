@@ -100,13 +100,14 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         return {"mode": plugin.mode, "active": False, **({'preset': None, 'presetRevision': 0,
             'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None,
             'presentationStyle': 'interactive', 'playerPersonaId': None,
-            'canContinue': False, 'canSwipe': False} if plugin.mode == 'tavern' else {})}
+            'canContinue': False, 'canSwipe': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
     if plugin.mode == "persona":
         return {"mode": plugin.mode, "active": True, **Attach.model_validate(record).model_dump()}
     play = TavernSession.model_validate(record)
     view = {"mode": plugin.mode, "active": True, "cardId": play.cardId, "name": play.card.name,
             "player": play.player.model_dump(), "greeting": play.greeting, "greetingIndex": play.greetingIndex,
             'playerPersonaId': play.personaId, 'presentationStyle': play.presentationStyle,
+            'enableChatStatusWidget': play.enableChatStatusWidget,
             'effectiveStoryChoices': effective_story_choices(play.enableStoryChoices, play.presentationStyle),
             "enableStoryChoices": play.enableStoryChoices, "openingSent": play.openingSent, "hasPortrait": play.hasPortrait, "notes": play.notes,
             "worldbookEntries": len(play.worldbook.entries) if play.worldbook else None,
