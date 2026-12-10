@@ -22,18 +22,24 @@ from .panels import public_panels
 from .paths import library_dir
 from .play_controls import recent_dice
 from .portraits import chosen_key
-from .presets import PromptRegexRule, SessionPreset, preset_state
+from .presets import preset_state
 from .projections import Persona
 from .quick_replies import list_quick_replies
 from .rp_engine import (
     apply_display_regex,
+    display_rules,
     effective_story_choices,
     project_display_chapters,
 )
 from .script_session import approved
 from .tavern_media import scene_image
 from .tavern_opening import SCRIPT_CLOCK_UNAVAILABLE
-from .tavern_state import Arguments, TavernSession
+from .tavern_state import (
+    Arguments,
+    TavernSession,
+    default_status_eligible,
+    effective_tavern_state_fields,
+)
 from .tavern_turns import completed_turns, greeting_turn, has_completed_reply
 from .telemetry import legacy_lore_view, summary
 
@@ -44,11 +50,6 @@ if TYPE_CHECKING:
 class Attach(Arguments):
     cardId: str
     persona: Persona
-
-
-def display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> list[PromptRegexRule]:
-    rules = [*card, *preset.regexRules] if preset and preset.runtimeOptions.applyDisplayRegex else card
-    return [rule for rule in rules if rule.enabled and rule.markdownOnly]
 
 
 def ui_state(plugin: RoleplayPlugin) -> dict[str, object]:
@@ -107,15 +108,19 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         return {"mode": plugin.mode, "active": False, **({'preset': None, 'presetRevision': 0,
             'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None,
             'presentationStyle': 'interactive', 'playerPersonaId': None,
+            'useDefaultStatusFields': True, 'usingDefaultStatusFields': False, 'defaultStatusFieldsEligible': False,
             'canContinue': False, 'canSwipe': False, 'guests': [], 'greetingCount': 0, 'canSwipeGreeting': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
     if plugin.mode == "persona":
         return {"mode": plugin.mode, "active": True, **Attach.model_validate(record).model_dump()}
     play = TavernSession.model_validate(record)
+    fields = effective_tavern_state_fields(play)
     view = {"mode": plugin.mode, "active": True, "cardId": play.cardId, "name": play.card.name,
             "player": play.player.model_dump(), "greeting": play.greeting, "greetingIndex": play.greetingIndex,
             'playerPersonaId': play.personaId, 'presentationStyle': play.presentationStyle,
             'enableChatStatusWidget': play.enableChatStatusWidget,
-            'guests': [guest.model_dump(include={'cardId', 'name', 'hasPortrait'}) for guest in play.guests],
+            'useDefaultStatusFields': play.useDefaultStatusFields, 'usingDefaultStatusFields': bool(fields and not play.state_fields),
+            'defaultStatusFieldsEligible': default_status_eligible(play),
+            'guests': [guest.model_dump(include={'cardId', 'name', 'hasPortrait', 'entryContext', 'introduced'}) for guest in play.guests],
             'effectiveStoryChoices': effective_story_choices(play.enableStoryChoices, play.presentationStyle),
             "enableStoryChoices": play.enableStoryChoices, "openingSent": play.openingSent, "hasPortrait": play.hasPortrait, "notes": play.notes,
             "worldbookEntries": len(play.worldbook.entries) if play.worldbook else None,
@@ -152,9 +157,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         selected_scene = scene_image(play)
         view["sceneMediaKey"] = selected_scene.key if selected_scene else next(
             (asset.key for asset in play.media if asset.kind == "icon"), None)
-    visible = public_fields(play.state_fields, play.values)
-    if visible:
-        view["stateFields"] = visible
+    view['stateFields'] = public_fields(fields, play.values)
     if play.native_panels or play.invalid_native_panels:
         view["nativePanels"] = public_panels(play.native_panels, play.state_fields, play.values)
         view["invalidNativePanels"] = play.invalid_native_panels

@@ -87,7 +87,11 @@ from .script_session import (
 from .script_tool import CardScriptError, RunCardScript
 from .state_tool import SetCardState
 from .tavern_opening import SCRIPT_CLOCK_UNAVAILABLE, WorldbookSnapshot
-from .tavern_state import TavernSession, normalize_saved_tavern_record
+from .tavern_state import (
+    TavernSession,
+    effective_tavern_state_fields,
+    normalize_saved_tavern_record,
+)
 
 # Keep the owner request models importable from their original module.
 Attach = runtime_views.Attach
@@ -580,7 +584,8 @@ class RoleplayPlugin(BasePlugin):
         if self.mode == "tavern":
             record = self._record()
             allowed = set(SAFE_RP_TOOLS)
-            if record and record.get("state_fields"):
+            play = TavernSession.model_validate(record) if record else None
+            if play and effective_tavern_state_fields(play):
                 allowed.add("rp_set_card_state")
             if record:
                 allowed.update({'rp_roll_dice', 'rp_update_objective', 'rp_update_memory_table'})
@@ -590,10 +595,9 @@ class RoleplayPlugin(BasePlugin):
                 allowed.update({"rp_update_mvu", "rp_apply_mvu_update"})
             if record and any(p.get("type") in ("inventory", "quest") for p in record.get("native_panels", [])):
                 allowed.add("rp_apply_gameplay")
-            if record and (record.get("script_state") or {}).get("approved") and record.get("mvu") is not None:
-                play = TavernSession.model_validate(record)
-                if self._script_turn_index() is not None and approved(play.scripts, play.script_state):
-                    allowed.add("rp_run_card_script")
+            if (play and play.mvu is not None and self._script_turn_index() is not None
+                    and approved(play.scripts, play.script_state)):
+                allowed.add("rp_run_card_script")
             return ToolVisibility(allowed_tools=frozenset(allowed), allowed_subagents=frozenset())
         if self.novel is None:
             return None
@@ -716,7 +720,7 @@ class RoleplayPlugin(BasePlugin):
             raise SceneError("Bind a card in a tavern session before changing state")
         play = TavernSession.model_validate(self._record())
         try:
-            values = apply_field_changes(play.native_panels, play.state_fields, play.values, changes)
+            values = apply_field_changes(play.native_panels, effective_tavern_state_fields(play), play.values, changes)
         except ValueError as exc:
             raise SettlementRejected(str(exc)) from exc
         self._save(play.model_copy(update={"values": values}).model_dump())

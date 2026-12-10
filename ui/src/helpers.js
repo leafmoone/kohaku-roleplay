@@ -2078,7 +2078,7 @@ export function normalizeTavernQuickReplies(rawList) {
 }
 
 /**
- * Normalize Tavern group-chat guest entries ({ cardId, name, hasPortrait }).
+ * Normalize Tavern group-chat guest entries ({ cardId, name, hasPortrait, entryContext, introduced }).
  */
 export function normalizeTavernGuests(rawList) {
   if (!Array.isArray(rawList)) return [];
@@ -2091,10 +2091,14 @@ export function normalizeTavernGuests(rawList) {
     seen.add(cardId);
     const name =
       typeof item.name === "string" && item.name.trim() ? item.name.trim() : cardId;
+    const entryContext =
+      typeof item.entryContext === "string" ? item.entryContext.trim() : "";
     out.push({
       cardId,
       name,
       hasPortrait: Boolean(item.hasPortrait),
+      entryContext,
+      introduced: Boolean(item.introduced),
     });
   }
   return out;
@@ -2418,6 +2422,12 @@ function normalizeSessionDisplaySlice(state) {
   const canSwipeGreeting = state.mode === "tavern" ? Boolean(state.canSwipeGreeting) : false;
   const enableChatStatusWidget =
     state.mode === "tavern" ? state.enableChatStatusWidget !== false : false;
+  const useDefaultStatusFields =
+    state.mode === "tavern" ? state.useDefaultStatusFields !== false : false;
+  const usingDefaultStatusFields =
+    state.mode === "tavern" ? Boolean(state.usingDefaultStatusFields) : false;
+  const defaultStatusFieldsEligible =
+    state.mode === "tavern" ? Boolean(state.defaultStatusFieldsEligible) : false;
   const quickReplies =
     state.mode === "tavern" ? normalizeTavernQuickReplies(state.quickReplies) : [];
   const guests = state.mode === "tavern" ? normalizeTavernGuests(state.guests) : [];
@@ -2439,6 +2449,9 @@ function normalizeSessionDisplaySlice(state) {
           greetingCount,
           canSwipeGreeting,
           enableChatStatusWidget,
+          useDefaultStatusFields,
+          usingDefaultStatusFields,
+          defaultStatusFieldsEligible,
           quickReplies,
           guests,
         }
@@ -2478,6 +2491,9 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
             greetingCount: 1,
             canSwipeGreeting: false,
             enableChatStatusWidget: nextState.enableChatStatusWidget !== false,
+            useDefaultStatusFields: true,
+            usingDefaultStatusFields: false,
+            defaultStatusFieldsEligible: false,
             quickReplies: [],
             guests: [],
           }
@@ -2544,6 +2560,15 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       }
       if (curState.enableChatStatusWidget !== undefined) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
+      }
+      if (curState.useDefaultStatusFields !== undefined) {
+        merged.useDefaultStatusFields = Boolean(curState.useDefaultStatusFields);
+      }
+      if (curState.usingDefaultStatusFields !== undefined) {
+        merged.usingDefaultStatusFields = Boolean(curState.usingDefaultStatusFields);
+      }
+      if (curState.defaultStatusFieldsEligible !== undefined) {
+        merged.defaultStatusFieldsEligible = Boolean(curState.defaultStatusFieldsEligible);
       }
       if (curState.quickReplies !== undefined) {
         merged.quickReplies = normalizeTavernQuickReplies(curState.quickReplies);
@@ -2650,6 +2675,24 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
         curState.enableChatStatusWidget !== undefined
       ) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "useDefaultStatusFields") &&
+        curState.useDefaultStatusFields !== undefined
+      ) {
+        merged.useDefaultStatusFields = Boolean(curState.useDefaultStatusFields);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "usingDefaultStatusFields") &&
+        curState.usingDefaultStatusFields !== undefined
+      ) {
+        merged.usingDefaultStatusFields = Boolean(curState.usingDefaultStatusFields);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "defaultStatusFieldsEligible") &&
+        curState.defaultStatusFieldsEligible !== undefined
+      ) {
+        merged.defaultStatusFieldsEligible = Boolean(curState.defaultStatusFieldsEligible);
       }
       if (
         !Object.prototype.hasOwnProperty.call(nextState, "quickReplies") &&

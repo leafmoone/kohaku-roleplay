@@ -1039,6 +1039,12 @@ const EN_FALLBACK = {
   cardWebPanelUnavailable: "Canvas web panel is unavailable.",
   openLibraryUnavailable: "Roleplay library navigation is unavailable here.",
   tavernActionNotStarted: "Could not start reply right now; session is busy or not ready.",
+  defaultStatusFieldsStatusOn: "Default Status: On",
+  defaultStatusFieldsStatusOff: "Default Status: Off",
+  defaultStatusFieldsToggleHint: "Auto-track time, place, cast, mood, and affinity.",
+  defaultStatusFieldsAutoHint: "Auto-tracking time, location, present cast, mood, and affinity.",
+  tavernGuestContextPlaceholder: "Entrance note (optional, e.g. knocks on the door)",
+  tavernGuestArrivingBadge: "Arriving",
 };
 
 export function isChineseLocale(localeValue) {

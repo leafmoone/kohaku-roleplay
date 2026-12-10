@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .card_scripts import CardScript
-from .card_state import StateField, Value
+from .card_state import StateField, Value, default_tavern_status_fields
 from .card_web import WebPanel
 from .cards import CardFields
 from .charx import CardMedia
@@ -19,7 +19,7 @@ from .persona_library import PersonaId
 from .portraits import PortraitRule
 from .presets import PromptRegexRule, SessionPreset
 from .projections import Player
-from .rp_engine import PresentationStyle
+from .rp_engine import PresentationStyle, display_rules
 from .script_session import SessionScripts
 from .worldbook_library import WorldbookReference
 
@@ -61,6 +61,9 @@ class TavernGuest(Arguments):
     personality: str
     mes_example: str
     hasPortrait: bool
+    scenario: str = ''
+    entryContext: str = ''
+    introduced: bool = False
 
 
 class TavernSession(Arguments):
@@ -84,6 +87,7 @@ class TavernSession(Arguments):
     openingId: str | None = None
     enableStoryChoices: bool = True
     enableChatStatusWidget: bool = True
+    useDefaultStatusFields: bool = True
     apply_display_regex: bool = True
     display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     hasPortrait: bool = False
@@ -115,3 +119,15 @@ class TavernSession(Arguments):
     web_panel_ready: bool = True
     scripts: list[CardScript] = Field(default_factory=list)
     script_state: SessionScripts = Field(default_factory=lambda: SessionScripts(clock="turn"))
+
+
+def default_status_eligible(play: TavernSession) -> bool:
+    return not play.state_fields and play.mvu is None and not display_rules(play.display_regex_rules, play.preset)
+
+
+def effective_tavern_state_fields(play: TavernSession) -> list[StateField]:
+    if play.state_fields:
+        return play.state_fields
+    if play.useDefaultStatusFields and play.enableChatStatusWidget and play.presentationStyle != 'prose' and default_status_eligible(play):
+        return default_tavern_status_fields([play.card.name, *(g.name for g in play.guests)])
+    return []

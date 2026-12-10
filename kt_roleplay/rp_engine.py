@@ -37,6 +37,11 @@ PresentationStyle = Literal['prose', 'interactive', 'game']
 _CATGODML_MARKERS = re.compile(r'<<<\|catgodml\|.*?>>>')
 
 
+def display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> list[PromptRegexRule]:
+    rules = [*card, *preset.regexRules] if preset and preset.runtimeOptions.applyDisplayRegex else card
+    return [rule for rule in rules if rule.enabled and rule.markdownOnly]
+
+
 def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
     return enabled and style != 'prose'
 
@@ -153,17 +158,29 @@ def _lore_sections(lore):
     ]
 
 
-def room_cast(guests: list['TavernGuest'], player_name: str) -> str:
+def room_cast(guests: list['TavernGuest'], primary: str, player_name: str) -> str:
     if not guests:
         return ''
     from .projections import expand
 
-    profiles = [{'name': g.name, **{k: expand(getattr(g, k), g.name, player_name, '')
-                 for k in ('description', 'personality', 'mes_example')}} for g in guests]
-    return 'Multiple characters share this scene. Guest profiles:\n' + json.dumps(profiles, ensure_ascii=False)
+    cast = ', '.join([f'{primary} (primary)', *(g.name for g in guests), f'{player_name} (player)'])
+    lines = ['## Room Cast & Shared Scene', f'Present: {cast}.',
+             (f'Shared-Scene Continuity Rule: guests join the ongoing scene; they never replace {primary}. '
+              'Keep everyone in the same physical space and conversation, noticing and reacting to one another.')]
+    for guest in guests:
+        profile = {k: expand(getattr(guest, k), guest.name, player_name, '')
+                   for k in ('description', 'personality', 'scenario', 'mes_example') if getattr(guest, k)}
+        if guest.entryContext:
+            profile['entryContext'] = guest.entryContext
+        lines.append(f'{guest.name}: ' + json.dumps(profile, ensure_ascii=False))
+        if not guest.introduced:
+            others = ', '.join([primary, *(g.name for g in guests if g.cardId != guest.cardId), player_name])
+            cue = guest.entryContext or 'Bridge the arrival naturally from the current location and conversation.'
+            lines.append(f'New Arrival Cue: weave {guest.name} into the scene with {others}. {cue}')
+    return '\n'.join(lines)
 
 
-def render_prose_tavern_head(card, player, notes, lore, guests):
+def render_prose_tavern_head(card, player, notes, lore):
     def render(text):
         return render_tavern_text(text, card, player)
 
@@ -178,7 +195,6 @@ def render_prose_tavern_head(card, player, notes, lore, guests):
             ("Player", f"{player.name}\n{player.description}"),
             *_lore_sections({k: v for k, v in lore.items() if k not in ('before_em', 'after_em')}),
             ("Session Notes", notes),
-            ('Room Cast', room_cast(guests, player.name)),
         ]
     )
 

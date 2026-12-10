@@ -990,5 +990,11 @@
   "cardWebPanelCanvasOpened": "已在画布中打开。",
   "cardWebPanelUnavailable": "当前无法打开画布面板。",
   "openLibraryUnavailable": "当前页面不支持跳转到角色卡库或设置。",
-  "tavernActionNotStarted": "当前会话忙碌或尚未就绪，未能触发回复。"
+  "tavernActionNotStarted": "当前会话忙碌或尚未就绪，未能触发回复。",
+  "defaultStatusFieldsStatusOn": "通用状态栏：开",
+  "defaultStatusFieldsStatusOff": "通用状态栏：关",
+  "defaultStatusFieldsToggleHint": "自动跟踪时间、地点、在场、心情与好感。",
+  "defaultStatusFieldsAutoHint": "已自动跟踪时间、地点、在场、心情与好感",
+  "tavernGuestContextPlaceholder": "出场背景（可选，如：路过走廊打招呼）",
+  "tavernGuestArrivingBadge": "待出场"
 }

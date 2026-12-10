@@ -12,12 +12,21 @@ CONTINUE_INPUT = ('[OOC: Continue seamlessly from your previous reply without re
 
 
 SPEAKER_SOURCE = 'roleplay:speaker:'
-_SPEAKER_PREFIX = '[OOC: Room speaker — reply strictly in character as '
-_SPEAKER_SUFFIX = ', sharing the scene without speaking or acting for the player.]'
+_SPEAKER_PREFIX = '[OOC: Room speaker — '
+_SPEAKER_SUFFIX = ']'
 
 
-def speaker_input(name: str) -> str:
-    return _SPEAKER_PREFIX + name + _SPEAKER_SUFFIX
+def speaker_input(name: str, others: list[str], player: str, entry_context: str, is_first_entry: bool, note: str) -> str:
+    present = ', '.join([*others, player])
+    lines = [f'Focus this reply beat on {name} in the ongoing shared scene alongside {present}.',
+             'Keep the others present and responsive; do not replace anyone or reset the scene.']
+    if is_first_entry:
+        lines.append(f'Weave in {name}’s arrival: {entry_context}' if entry_context else
+                     f'Bridge {name}’s arrival naturally into the current location and conversation.')
+    if note:
+        lines.append(f'Direction for this beat: {note}')
+    lines.append(f'Never speak or act for {player}.')
+    return _SPEAKER_PREFIX + ' '.join(lines) + _SPEAKER_SUFFIX
 
 
 def synthetic_input(text: str, metadata: dict | None) -> bool:

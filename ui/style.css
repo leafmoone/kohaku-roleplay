@@ -3269,3 +3269,26 @@ html.dark .ktrp-role-badge.is-assistant {
   gap: 0.25rem;
   max-width: 100%;
 }
+
+.ktrp-tavern-guest-item {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.18rem;
+  max-width: 100%;
+}
+
+.ktrp-tavern-guest-arriving {
+  font-size: var(--kt-fs-2xs, 0.68rem);
+}
+
+.ktrp-tavern-guest-context {
+  padding-left: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.ktrp-tavern-guest-add {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}

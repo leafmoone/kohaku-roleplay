@@ -25,8 +25,8 @@ from .card_state import FieldUpdate, Value
 from .mvu import check_value, is_described_value
 from .mvu_legacy import parse_mvu_path
 from .mvu_session import call_mvu
-from .rp_engine import display_fragments
-from .tavern_state import TavernSession
+from .rp_engine import display_fragments, display_rules
+from .tavern_state import TavernSession, effective_tavern_state_fields
 
 if TYPE_CHECKING:
     from .runtime import RoleplayPlugin
@@ -142,7 +142,7 @@ def _brief(value: JsonValue | Value) -> str:
 
 def status_data(play: TavernSession, turn: int | None) -> dict:
     return {'stat_data': play.mvu.values if play.mvu else {}, 'char': play.card.name, 'user': play.player.name,
-            'fields': {f.key: play.values.get(f.key, f.initial) for f in play.state_fields if f.visibility == 'public'},
+            'fields': {f.key: play.values.get(f.key, f.initial) for f in effective_tavern_state_fields(play) if f.visibility == 'public'},
             'turn': turn, 'diff': (play.mvu.last_diff or {}).get('changes', []) if play.mvu else []}
 
 
@@ -175,8 +175,9 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
                 raise ValueError('setvar requires a value')
             value = msg.data['value']
             check_value(value)
-            if len(path) == 1 and any(f.key == path[0] for f in play.state_fields):
-                if not any(f.key == path[0] and f.visibility == 'public' for f in play.state_fields):
+            field = next((f for f in effective_tavern_state_fields(play) if len(path) == 1 and f.key == path[0]), None)
+            if field is not None:
+                if field.visibility != 'public':
                     raise ValueError('The state field is not public')
                 plugin.apply_card_changes([FieldUpdate(key=path[0], value=value)])
             elif play.mvu is not None:
@@ -228,10 +229,11 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     title = f'{play.card.name} · 状态'
     data = status_data(play, turn)
     stats, diff, fields = data['stat_data'], data['diff'], data['fields']
-    declared = [f for f in play.state_fields if f.visibility == 'public']
+    declared = [f for f in effective_tavern_state_fields(play) if f.visibility == 'public']
     names = {'char': play.card.name, 'user': play.player.name}
-    if play.apply_display_regex and play.display_regex_rules and app_available(binding):
-        html = status_document(display_fragments(reply, play.display_regex_rules, names))
+    rules = display_rules(play.display_regex_rules, play.preset)
+    if play.apply_display_regex and rules and app_available(binding):
+        html = status_document(display_fragments(reply, rules, names))
         if html and await open_tavern_app(plugin, binding, html, title, 'chat', data):
             return
     if not (stats or fields):

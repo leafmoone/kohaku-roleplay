@@ -59,6 +59,16 @@ class StateField(BaseModel):
             raise ValueError(f"{self.key}: invalid {self.type} value")
 
 
+def default_tavern_status_fields(present_names: list[str]) -> list[StateField]:
+    return [
+        StateField(key='time', label='时间', type='text', initial='当前', visibility='public'),
+        StateField(key='location', label='地点', type='text', initial='当前场景', visibility='public'),
+        StateField(key='present', label='在场人物', type='list', initial=list(present_names), visibility='public'),
+        StateField(key='mood', label='氛围 / 心情', type='text', initial='平静', visibility='public'),
+        StateField(key='affection', label='关系 / 好感', type='number', initial=50, visibility='public', min=0, max=100),
+    ]
+
+
 class FieldUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     key: FieldKey

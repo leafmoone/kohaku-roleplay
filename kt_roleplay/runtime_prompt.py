@@ -39,18 +39,19 @@ from .projections import (
 )
 from .rp_engine import (
     compile_rp_messages,
+    display_rules,
     effective_story_choices,
     expanded_stop_strings,
     render_presentation_guidance,
     render_prose_tavern_head,
     render_prose_tavern_tail,
+    room_cast,
     sync_session_sampling,
 )
-from .runtime_views import display_rules
 from .script_session import approved
 from .st_macros import MacroContext, canonical_text, history_values
 from .tavern_media import without_scene_images
-from .tavern_state import TavernSession
+from .tavern_state import TavernSession, effective_tavern_state_fields
 from .tavern_turns import generation_trigger
 from .telemetry import LoreTrace, mvu_summary, snapshot, summary
 from .worldbook import TEMPLATE_BOOK_BUDGET
@@ -146,6 +147,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 plugin.require_runtime(ticket)
                 record = plugin._record()
                 play = TavernSession.model_validate(record) if record is not None else None
+    fields = effective_tavern_state_fields(play) if play else []
     if plugin.novel:
         head = plugin.novel.prompt_head(plugin.binding)
         tail = plugin.novel.prompt_tail(plugin.binding)
@@ -312,16 +314,20 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 static_lore[position] = [render_tavern_text(entry.content, play.card, play.player)
                                          for entry in entries if entry.position == position]
                 dynamic_lore.pop(position, None)
-        head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore, play.guests)
+        head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
         presentation = render_presentation_guidance(play.presentationStyle) + '\n' + tavern_choices_guidance(play, ticket[0])
-        state = []
-        if play.state_fields:
+        state = [room_cast(play.guests, play.card.name, play.player.name)] if play.guests else []
+        if fields:
             state.append(
                 "Use rp_set_card_state for changed declared fields only. Settle independent in-world actions "
                 "in separate tool calls, even in the same turn. Group only steps that must succeed together. "
                 "Do not replay successful calls if a different call fails. Keep private fields out of prose.\n"
-                + json.dumps(model_fields(play.state_fields, play.values), ensure_ascii=False)
+                + json.dumps(model_fields(fields, play.values), ensure_ascii=False)
             )
+            if not play.state_fields:
+                state.append('Use rp_set_card_state to keep time, location, present, mood and affection in sync with '
+                             'the scene. On the first turn replace 当前 and 当前场景 with the story time and location; '
+                             'afterwards update only what changes. Do not repeat the status card in prose.')
         gameplay = public_panels(
             [panel for panel in play.native_panels if isinstance(panel, (InventoryPanel, QuestPanel))],
             play.state_fields,
@@ -375,7 +381,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
     caps = plugin._capabilities()
     macro_context = MacroContext({'char': char_name, 'user': player_name, **macro_fields, **macro_history},
                                  play.mvu.values if play and play.mvu else {},
-                                 {f.key: play.values.get(f.key, f.initial) for f in play.state_fields} if play else {})
+                                 {f.key: play.values.get(f.key, f.initial) for f in fields} if play else {})
     compiled = compile_rp_messages(messages, preset=preset, capabilities=caps, prose_head=head, prose_tail=tail,
                                    char_name=char_name, player_name=player_name, world_depth=world_depth, macro_context=macro_context,
                                    system_prompt_clean=not plugin._mcp_prompt_dirty,

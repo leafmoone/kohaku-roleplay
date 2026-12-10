@@ -187,6 +187,8 @@ export const RoleplayDockPanel = {
     const storyChoicesSeq = { value: 0 };
     const chatStatusWidgetBusy = ref(false);
     const chatStatusWidgetSeq = { value: 0 };
+    const defaultStatusBusy = ref(false);
+    const defaultStatusSeq = { value: 0 };
     const presentationStyleBusy = ref(false);
     let presentationStyleSeq = 0;
     const sessionPersonaBusy = ref(false);
@@ -209,6 +211,7 @@ export const RoleplayDockPanel = {
     const tavernGuestBusy = ref(false);
     const tavernGuestSeq = { value: 0 };
     const selectedTavernGuestCardId = ref("");
+    const guestEntryContextDraft = ref("");
     const tavernGuestError = ref("");
     const tavernJsonlBusy = ref(false);
     let tavernJsonlSeq = 0;
@@ -257,6 +260,15 @@ export const RoleplayDockPanel = {
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
     const enableChatStatusWidget = computed(
       () => state.value?.enableChatStatusWidget !== false,
+    );
+    const useDefaultStatusFields = computed(
+      () => mode.value === "tavern" && state.value?.useDefaultStatusFields !== false,
+    );
+    const usingDefaultStatusFields = computed(
+      () => mode.value === "tavern" && Boolean(state.value?.usingDefaultStatusFields),
+    );
+    const defaultStatusFieldsEligible = computed(
+      () => mode.value === "tavern" && Boolean(state.value?.defaultStatusFieldsEligible),
     );
     const sessionPresentationStyle = computed(() =>
       normalizePresentationStyle(state.value?.presentationStyle),
@@ -1093,6 +1105,7 @@ export const RoleplayDockPanel = {
       greetingSwipeSeq.value += 1;
       storyChoicesSeq.value += 1;
       chatStatusWidgetSeq.value += 1;
+      defaultStatusSeq.value += 1;
       presentationStyleSeq += 1;
       sessionPersonaSeq += 1;
       displayRegexSeq += 1;
@@ -1111,6 +1124,7 @@ export const RoleplayDockPanel = {
       greetingSwipeBusy.value = false;
       storyChoicesBusy.value = false;
       chatStatusWidgetBusy.value = false;
+      defaultStatusBusy.value = false;
       presentationStyleBusy.value = false;
       sessionPersonaBusy.value = false;
       displayRegexBusy.value = false;
@@ -1129,6 +1143,7 @@ export const RoleplayDockPanel = {
       tavernGuestSeq.value += 1;
       tavernGuestBusy.value = false;
       selectedTavernGuestCardId.value = "";
+      guestEntryContextDraft.value = "";
       tavernGuestError.value = "";
       tavernJsonlSeq += 1;
       tavernJsonlBusy.value = false;
@@ -1957,9 +1972,10 @@ export const RoleplayDockPanel = {
     async function addTavernGuest() {
       const cardId = selectedTavernGuestCardId.value.trim();
       if (!cardId) return;
+      const context = guestEntryContextDraft.value.trim();
       const ok = await runScopedSessionAction({
         action: "add_tavern_guest",
-        payload: { cardId },
+        payload: { cardId, context },
         allowedModes: ["tavern"],
         requireRuntimeActive: false,
         busyRef: tavernGuestBusy,
@@ -1969,6 +1985,7 @@ export const RoleplayDockPanel = {
       });
       if (ok) {
         selectedTavernGuestCardId.value = "";
+        guestEntryContextDraft.value = "";
         notify(t("tavernGuestAddedToast"), "success");
       }
     }
@@ -2151,6 +2168,16 @@ export const RoleplayDockPanel = {
         allowedModes: ["tavern"],
         busyRef: chatStatusWidgetBusy,
         seqCounter: chatStatusWidgetSeq,
+      });
+    }
+
+    async function toggleDefaultStatusFields() {
+      await runBooleanSettingToggle({
+        action: "set_default_status_fields",
+        enabled: !useDefaultStatusFields.value,
+        allowedModes: ["tavern"],
+        busyRef: defaultStatusBusy,
+        seqCounter: defaultStatusSeq,
       });
     }
 
@@ -2404,6 +2431,7 @@ export const RoleplayDockPanel = {
       tavernGuests,
       availableTavernGuestCards,
       selectedTavernGuestCardId,
+      guestEntryContextDraft,
       tavernGuestBusy,
       tavernGuestError,
       addTavernGuest,
@@ -2427,6 +2455,11 @@ export const RoleplayDockPanel = {
       enableChatStatusWidget,
       chatStatusWidgetBusy,
       toggleChatStatusWidget,
+      useDefaultStatusFields,
+      usingDefaultStatusFields,
+      defaultStatusFieldsEligible,
+      defaultStatusBusy,
+      toggleDefaultStatusFields,
       storyChoicesBusy,
       toggleStoryChoices,
       catalogPersonas,
@@ -2953,6 +2986,22 @@ export const RoleplayDockPanel = {
                   }}
                 </ActionButton>
                 <ActionButton
+                  v-if="defaultStatusFieldsEligible"
+                  size="sm"
+                  :variant="useDefaultStatusFields ? 'secondary' : 'ghost'"
+                  :aria-pressed="String(useDefaultStatusFields)"
+                  :disabled="busy || defaultStatusBusy"
+                  :title="t('defaultStatusFieldsToggleHint')"
+                  data-testid="kt-rp-default-status-fields-toggle"
+                  @click="toggleDefaultStatusFields"
+                >
+                  {{
+                    useDefaultStatusFields
+                      ? t('defaultStatusFieldsStatusOn')
+                      : t('defaultStatusFieldsStatusOff')
+                  }}
+                </ActionButton>
+                <ActionButton
                   v-if="sessionDisplayRegexCount > 0"
                   size="sm"
                   :variant="sessionApplyDisplayRegex ? 'secondary' : 'ghost'"
@@ -3027,6 +3076,13 @@ export const RoleplayDockPanel = {
                 data-testid="kt-rp-chat-status-widget-prose-paused-hint"
               >
                 {{ t('presentationStyleProseChatStatusPaused') }}
+              </p>
+              <p
+                v-if="usingDefaultStatusFields"
+                class="ktrp-muted ktrp-director-hint"
+                data-testid="kt-rp-default-status-fields-hint"
+              >
+                {{ t('defaultStatusFieldsAutoHint') }}
               </p>
               <p
                 v-if="canContinueTavern || canSwipeTavern"
@@ -3168,62 +3224,89 @@ export const RoleplayDockPanel = {
                   {{ t('tavernSpeakBtn') }}
                 </ActionButton>
               </span>
-              <span
+              <div
                 v-for="guest in tavernGuests"
                 :key="guest.cardId"
-                class="ktrp-quick-reply-item ktrp-chip"
+                class="ktrp-tavern-guest-item"
               >
-                <span>{{ guest.name }}</span>
+                <span class="ktrp-quick-reply-item ktrp-chip">
+                  <span>{{ guest.name }}</span>
+                  <span
+                    v-if="!guest.introduced"
+                    class="ktrp-muted ktrp-tavern-guest-arriving"
+                    data-testid="kt-rp-tavern-guest-arriving-badge"
+                  >
+                    {{ t('tavernGuestArrivingBadge') }}
+                  </span>
+                  <ActionButton
+                    size="sm"
+                    variant="ghost"
+                    :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                    :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
+                    data-testid="kt-rp-tavern-speaker-btn"
+                    :data-card-id="guest.cardId"
+                    @click="triggerTavernSpeaker(guest.cardId)"
+                  >
+                    {{ t('tavernSpeakBtn') }}
+                  </ActionButton>
+                  <button
+                    type="button"
+                    class="ktrp-chip-x"
+                    :disabled="busy || tavernGuestBusy"
+                    :aria-label="t('tavernGuestRemoveBtn')"
+                    :title="t('tavernGuestRemoveBtn')"
+                    data-testid="kt-rp-tavern-guest-remove-btn"
+                    :data-card-id="guest.cardId"
+                    @click="removeTavernGuest(guest.cardId)"
+                  >
+                    ×
+                  </button>
+                </span>
+                <p
+                  v-if="guest.entryContext"
+                  class="ktrp-muted ktrp-director-hint ktrp-tavern-guest-context"
+                  data-testid="kt-rp-tavern-guest-context-note"
+                >
+                  {{ guest.entryContext }}
+                </p>
+              </div>
+            </div>
+            <div class="ktrp-tavern-guest-add">
+              <div class="ktrp-row-between">
+                <select
+                  v-model="selectedTavernGuestCardId"
+                  class="ktrp-select"
+                  :disabled="busy || tavernGuestBusy || cardsLoading"
+                  data-testid="kt-rp-tavern-guest-select"
+                >
+                  <option value="">{{ t('tavernGuestSelectPlaceholder') }}</option>
+                  <option
+                    v-for="card in availableTavernGuestCards"
+                    :key="card.id"
+                    :value="card.id"
+                  >
+                    {{ card.name }}
+                  </option>
+                </select>
                 <ActionButton
                   size="sm"
-                  variant="ghost"
-                  :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
-                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
-                  data-testid="kt-rp-tavern-speaker-btn"
-                  :data-card-id="guest.cardId"
-                  @click="triggerTavernSpeaker(guest.cardId)"
+                  variant="secondary"
+                  :disabled="busy || tavernGuestBusy || !selectedTavernGuestCardId"
+                  data-testid="kt-rp-tavern-guest-add-btn"
+                  @click="addTavernGuest"
                 >
-                  {{ t('tavernSpeakBtn') }}
+                  {{ t('tavernGuestAddBtn') }}
                 </ActionButton>
-                <button
-                  type="button"
-                  class="ktrp-chip-x"
-                  :disabled="busy || tavernGuestBusy"
-                  :aria-label="t('tavernGuestRemoveBtn')"
-                  :title="t('tavernGuestRemoveBtn')"
-                  data-testid="kt-rp-tavern-guest-remove-btn"
-                  :data-card-id="guest.cardId"
-                  @click="removeTavernGuest(guest.cardId)"
-                >
-                  ×
-                </button>
-              </span>
-            </div>
-            <div class="ktrp-row-between">
-              <select
-                v-model="selectedTavernGuestCardId"
-                class="ktrp-select"
-                :disabled="busy || tavernGuestBusy || cardsLoading"
-                data-testid="kt-rp-tavern-guest-select"
-              >
-                <option value="">{{ t('tavernGuestSelectPlaceholder') }}</option>
-                <option
-                  v-for="card in availableTavernGuestCards"
-                  :key="card.id"
-                  :value="card.id"
-                >
-                  {{ card.name }}
-                </option>
-              </select>
-              <ActionButton
-                size="sm"
-                variant="secondary"
-                :disabled="busy || tavernGuestBusy || !selectedTavernGuestCardId"
-                data-testid="kt-rp-tavern-guest-add-btn"
-                @click="addTavernGuest"
-              >
-                {{ t('tavernGuestAddBtn') }}
-              </ActionButton>
+              </div>
+              <input
+                v-model="guestEntryContextDraft"
+                type="text"
+                class="ktrp-input"
+                :placeholder="t('tavernGuestContextPlaceholder')"
+                :disabled="busy || tavernGuestBusy"
+                data-testid="kt-rp-tavern-guest-context-input"
+                @keyup.enter="addTavernGuest"
+              />
             </div>
             <p
               v-if="tavernGuestError"

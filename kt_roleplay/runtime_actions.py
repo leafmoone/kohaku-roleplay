@@ -131,8 +131,13 @@ class GuestId(Arguments):
     cardId: str
 
 
+class GuestEntry(GuestId):
+    context: str = ''
+
+
 class Speaker(Arguments):
     cardId: str | None = None
+    note: str = ''
 
 
 class TavernContinuation(Arguments):
@@ -249,14 +254,16 @@ async def set_player_persona(plugin: RoleplayPlugin, binding: PluginContext, sel
                     'player': player.model_dump() if player is not None else record['player']})
 
 
-def update_room(plugin: RoleplayPlugin, play: TavernSession, action: str, key: str) -> dict[str, object]:
+def update_room(plugin: RoleplayPlugin, play: TavernSession, action: str, args: dict[str, object]) -> dict[str, object]:
+    entry = GuestEntry.model_validate(args) if action == 'add_tavern_guest' else None
+    key = entry.cardId if entry else GuestId.model_validate(args).cardId
     guests = [g for g in play.guests if g.cardId != key]
-    if action == 'add_tavern_guest':
+    if entry:
         if key == play.cardId or len(guests) != len(play.guests) or len(guests) >= 6:
             raise OwnerArgumentError('Choose a different card; a room can hold at most six guests')
         card = get_card(library_dir(), key)
-        guests.append(TavernGuest(cardId=key, hasPortrait=card.portrait is not None,
-                      **card.fields.model_dump(include={'name', 'description', 'personality', 'mes_example'})))
+        guests.append(TavernGuest(cardId=key, hasPortrait=card.portrait is not None, entryContext=entry.context.strip(),
+                      **card.fields.model_dump(include={'name', 'description', 'personality', 'scenario', 'mes_example'})))
     elif len(guests) == len(play.guests):
         raise OwnerArgumentError('The selected card is not a guest in this room')
     plugin._save(play.model_copy(update={'guests': guests}).model_dump())
@@ -272,7 +279,7 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
         Arguments.model_validate(args)
         return export_file(binding, play)
     if action in ('add_tavern_guest', 'remove_tavern_guest'):
-        return update_room(plugin, play, action, GuestId.model_validate(args).cardId)
+        return update_room(plugin, play, action, args)
     if not idle_tavern(plugin._runtime_active, binding) or binding.host_agent is None or plugin._opening_id:
         raise OwnerArgumentError('This action requires an idle, running tavern')
     if action == 'import_tavern_jsonl':
@@ -285,11 +292,14 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
         if not text.strip():
             raise OwnerArgumentError('The quick reply cannot be empty')
     else:
-        key = Speaker.model_validate(args).cardId
-        name = play.card.name if key is None else next((g.name for g in play.guests if g.cardId == key), None)
-        if name is None:
+        selection = Speaker.model_validate(args)
+        guest = next((g for g in play.guests if g.cardId == selection.cardId), None)
+        if selection.cardId is not None and guest is None:
             raise OwnerArgumentError('The selected speaker is not in this room')
-        text = speaker_input(name)
+        name = guest.name if guest else play.card.name
+        others = ([play.card.name] if guest else []) + [g.name for g in play.guests if g.cardId != selection.cardId]
+        text = speaker_input(name, others, play.player.name, guest.entryContext if guest else '',
+                             guest is not None and not guest.introduced, selection.note.strip())
         source = SPEAKER_SOURCE + name
     accepted = await binding.host_agent.inject_input(text, source=source, branch_view=selected_branch_view(binding.host_agent))
     return {'started': bool(accepted), **emit_state(plugin)}
@@ -307,7 +317,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
         'bind_novel_worldbook', 'unbind_novel_worldbook', 'export_tavern_jsonl', 'open_card_web_app',
         'save_quick_reply', 'delete_quick_reply', 'add_tavern_guest', 'remove_tavern_guest',
         'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
-        'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget',
+        'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget', 'set_default_status_fields',
         'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
         'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
         'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
@@ -367,7 +377,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             return await call_mvu(plugin, action, args)
         if plugin.mode == "novel" and action in READER_ACTIONS:
             return await call_reader(plugin, action, args)
-        if action in ('set_story_choices', 'set_presentation_style', 'set_chat_status_widget') and plugin.mode == 'tavern':
+        if action in ('set_story_choices', 'set_presentation_style', 'set_chat_status_widget', 'set_default_status_fields') and plugin.mode == 'tavern':
             set_tavern_presentation(plugin, action, args)
             return emit_state(plugin)
         if action == "resume_scene" and plugin.mode == "novel":
@@ -571,7 +581,8 @@ def set_tavern_presentation(plugin: RoleplayPlugin, action: str, args: dict[str,
     if action == 'set_presentation_style':
         update = {'presentationStyle': PresentationSelection.model_validate(args).style}
     else:
-        key = 'enableChatStatusWidget' if action == 'set_chat_status_widget' else 'enableStoryChoices'
+        key = {'set_chat_status_widget': 'enableChatStatusWidget', 'set_story_choices': 'enableStoryChoices',
+               'set_default_status_fields': 'useDefaultStatusFields'}[action]
         update = {key: StoryChoicesToggle.model_validate(args).enabled}
     plugin._save({**record, **update})
     if update.get('enableChatStatusWidget') is False or update.get('presentationStyle') == 'prose':
@@ -834,10 +845,15 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
             plugin.ui_emit("state", plugin.ui_state())
     if (plugin._runtime_active and plugin.binding is binding and controller._completed_assistant_message is message
             and not controller._interrupted and (latest := plugin._record()) is not None):
-        if latest.get('display_regex_rules') or (latest.get('preset') or {}).get('regexRules'):
+        play = TavernSession.model_validate(latest)
+        arrivals = any(not guest.introduced for guest in play.guests)
+        if arrivals:
+            play = play.model_copy(update={'guests': [g.model_copy(update={'introduced': True}) for g in play.guests]})
+            plugin._save(play.model_dump())
+        if arrivals or play.display_regex_rules or (play.preset and play.preset.regexRules):
             plugin.ui_emit('state', plugin.ui_state())
         visible = rewritten if rewritten and isinstance(message.content, str) else response
-        await emit_chat_status(plugin, binding, TavernSession.model_validate(latest), visible, plugin._script_turn_index())
+        await emit_chat_status(plugin, binding, play, visible, plugin._script_turn_index())
     # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
     if (
         rewritten
