@@ -823,14 +823,8 @@
   flex-shrink: 0;
 }
 
-.ktrp-mvu-option span,
-.ktrp-mvu-value-label {
+.ktrp-mvu-option span {
   overflow-wrap: anywhere;
-}
-
-.ktrp-mvu-values,
-.ktrp-mvu-value {
-  margin: 0;
 }
 
 /* Generic MVU status bar, tree editor, paired meters, and diff badges */
@@ -883,81 +877,10 @@
   cursor: not-allowed;
 }
 
-.ktrp-mvu-status-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-}
-
-.ktrp-mvu-highlight-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.4rem;
-}
-
-.ktrp-mvu-stat-tile {
-  display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
-  padding: 0.4rem 0.5rem;
-  border-radius: 0.45rem;
-  border: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--color-surface-alt) 68%, transparent);
-  min-width: 0;
-}
-
-.ktrp-mvu-stat-tile.is-meter {
-  grid-column: span 2;
-}
-
-.ktrp-mvu-stat-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  min-width: 0;
-}
-
-.ktrp-mvu-stat-label {
-  font-size: var(--kt-fs-2xs, 0.72rem);
-  color: var(--color-text-muted);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ktrp-mvu-stat-val {
-  font-size: var(--kt-fs-xs, 0.8125rem);
-  font-weight: 600;
-  color: var(--color-text);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-.ktrp-mvu-stat-desc {
-  font-size: var(--kt-fs-2xs, 0.7rem);
-  color: var(--color-text-faint, var(--color-text-muted));
-  overflow-wrap: anywhere;
-}
-
-.ktrp-mvu-tree-scroll {
-  max-height: 18rem;
-  overflow-y: auto;
+.ktrp-mvu-group-list {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
-}
-
-.ktrp-mvu-branch {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  min-width: 0;
-}
-
-.ktrp-mvu-node {
-  min-width: 0;
 }
 
 .ktrp-mvu-meter-row,
@@ -1018,6 +941,16 @@
 
 .ktrp-mvu-meter-track {
   height: 0.4rem;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-border);
+}
+
+.ktrp-mvu-meter-fill {
+  height: 100%;
+  transition: width 160ms ease;
 }
 
 .ktrp-mvu-meter-fill.is-ok {
@@ -1081,54 +1014,18 @@ html.dark .ktrp-mvu-diff-badge.is-down {
   padding: 0.3rem 0.45rem;
 }
 
-.ktrp-mvu-group-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--color-text);
-  font: inherit;
-  font-size: var(--kt-fs-xs, 0.8rem);
-  font-weight: 600;
-  cursor: pointer;
-  min-width: 0;
-  flex: 1;
-  text-align: left;
-}
-
-.ktrp-mvu-caret {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 1rem;
-  height: 1rem;
-  border-radius: 0.25rem;
-  border: 1px solid var(--color-border);
-  font-size: 0.7rem;
-  line-height: 1;
-  flex-shrink: 0;
-}
-
 .ktrp-mvu-group-title {
   overflow-wrap: anywhere;
+  font-size: var(--kt-fs-xs, 0.8rem);
+  font-weight: 600;
 }
 
 .ktrp-mvu-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
   padding: 0.35rem 0.4rem 0.45rem 0.65rem;
   border-top: 1px solid var(--color-border);
-}
-
-.ktrp-mvu-tag-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3rem;
-}
-
-.ktrp-mvu-empty-inline {
-  margin: 0;
-  font-size: var(--kt-fs-2xs, 0.72rem);
 }
 
 .ktrp-mvu-icon-btn {
@@ -1203,10 +1100,6 @@ html.dark .ktrp-mvu-bool-pill.is-on {
 
 .ktrp-mvu-search {
   width: 100%;
-}
-
-.ktrp-mvu-add-row {
-  padding-top: 0.2rem;
 }
 
 .ktrp-native-panels {
@@ -2668,13 +2561,12 @@ html.dark .ktrp-objective-status-pill.is-failed {
   gap: 0.35rem;
 }
 
-/* Phase 3: Structured Memory Tables & Wide Spreadsheet Modal */
+/* Structured Memory Tables */
 
 .ktrp-mem-panel,
 .ktrp-mem-body,
 .ktrp-mem-row-list,
 .ktrp-mem-row-form,
-.ktrp-mem-schema-cols,
 .ktrp-mem-archive-form,
 .ktrp-mem-cell-field {
   display: flex;
@@ -2785,88 +2677,6 @@ html.dark .ktrp-objective-status-pill.is-failed {
 .ktrp-mem-row-actions {
   flex-wrap: wrap;
   padding-top: 0.15rem;
-}
-
-.ktrp-mem-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 2420;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1.25rem;
-  background: rgba(16, 14, 12, 0.56);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-}
-
-.ktrp-mem-modal-sheet {
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-  width: min(960px, 94vw);
-  max-height: 86vh;
-  padding: 1rem 1.1rem;
-  border-radius: 0.75rem;
-  border: 1px solid var(--color-border);
-  background: var(--color-surface, #ffffff);
-  color: var(--color-text);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
-  overflow: hidden;
-}
-
-.ktrp-mem-modal-head {
-  flex-shrink: 0;
-}
-
-.ktrp-mem-modal-content {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.ktrp-mem-spreadsheet-wrap {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  border: 1px solid var(--color-border);
-  border-radius: 0.5rem;
-}
-
-.ktrp-mem-spreadsheet {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--kt-fs-xs, 0.8rem);
-}
-
-.ktrp-mem-spreadsheet th,
-.ktrp-mem-spreadsheet td {
-  padding: 0.45rem 0.6rem;
-  text-align: left;
-  border-bottom: 1px solid var(--color-border);
-  vertical-align: top;
-}
-
-.ktrp-mem-spreadsheet th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--color-surface-alt);
-  color: var(--color-text-muted);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.ktrp-mem-spreadsheet tr.is-archived td {
-  opacity: 0.62;
-}
-
-.ktrp-mem-col-actions {
-  white-space: nowrap;
-  width: 1%;
 }
 
 /* Native Preset Library, Live Style Controls & Reader Popover */
