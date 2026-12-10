@@ -1070,5 +1070,22 @@
   "presentationStyleProseChatStatusPaused": "纯文风下已暂停状态栏显示（原开关保留）。",
   "presetRuntimeHintsTitle": "选项说明",
   "diagnosticsNoteSummary": "统计说明",
-  "studioDiscoverySummary": "功能说明"
+  "studioDiscoverySummary": "功能说明",
+  "tavernGreetingLabel": "开场白",
+  "tavernGreetingPrevBtn": "上一条",
+  "tavernGreetingNextBtn": "下一条",
+  "tavernGreetingSwipeHint": "切换开场白",
+  "novelReaderExportTxt": "导出 TXT",
+  "novelReaderContinueBtn": "续写本章",
+  "novelReaderContinuingBtn": "续写中…",
+  "novelReaderContinueChapterHint": "继续生成本幕下文",
+  "novelBranchesTitle": "剧情分支",
+  "variantModeInlineEdit": "局部精修",
+  "novelCastRetiredBadge": "已退场",
+  "novelWbBindSelectPlaceholder": "选择世界书…",
+  "novelWbBindBtn": "挂载世界书",
+  "novelWbUploadBtn": "导入 JSON",
+  "novelWbUnbindBtn": "移除",
+  "novelWbBoundToast": "已挂载世界书。",
+  "novelWbUnboundToast": "已移除世界书。"
 }

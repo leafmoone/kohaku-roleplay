@@ -176,7 +176,9 @@ export const RoleplayDockPanel = {
     const resumingScene = ref(false);
     const resumeError = ref("");
     const branchActionBusy = ref(false);
-    let branchActionSeq = 0;
+    const branchActionSeq = { value: 0 };
+    const greetingSwipeBusy = ref(false);
+    const greetingSwipeSeq = { value: 0 };
     const storyChoicesBusy = ref(false);
     const storyChoicesSeq = { value: 0 };
     const chatStatusWidgetBusy = ref(false);
@@ -189,6 +191,11 @@ export const RoleplayDockPanel = {
     const displayRegexBusy = ref(false);
     let displayRegexSeq = 0;
     const displayPreviewExpanded = ref(true);
+    const selectedNovelLibraryWorldbookId = ref("");
+    const novelWorldbookFileInput = ref(null);
+    const novelWorldbookBusy = ref(false);
+    const novelWorldbookError = ref("");
+    let novelWorldbookSeq = 0;
 
     const authoritativeState = shallowRef(owner.state.value || null);
     const state = computed(() => authoritativeState.value || {});
@@ -210,6 +217,22 @@ export const RoleplayDockPanel = {
     const canSwipeTavern = computed(
       () => mode.value === "tavern" && active.value && Boolean(state.value?.canSwipe),
     );
+    const tavernGreetingCount = computed(() => {
+      const raw = Number(state.value?.greetingCount);
+      return Number.isFinite(raw) && raw >= 1 ? Math.round(raw) : 1;
+    });
+    const tavernGreetingIndex = computed(() => {
+      const raw = Number(state.value?.greetingIndex);
+      return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+    });
+    const canSwipeGreeting = computed(
+      () => mode.value === "tavern" && active.value && Boolean(state.value?.canSwipeGreeting),
+    );
+    const greetingCounterLabel = computed(() => {
+      const total = Math.max(1, tavernGreetingCount.value);
+      const current = Math.min(total, tavernGreetingIndex.value + 1);
+      return `${current} / ${total}`;
+    });
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
     const enableChatStatusWidget = computed(
       () => state.value?.enableChatStatusWidget !== false,
@@ -1017,7 +1040,8 @@ export const RoleplayDockPanel = {
       worldbookMutationSeq += 1;
       scriptMutationSeq += 1;
       headerPinsSeq += 1;
-      branchActionSeq += 1;
+      branchActionSeq.value += 1;
+      greetingSwipeSeq.value += 1;
       storyChoicesSeq.value += 1;
       chatStatusWidgetSeq.value += 1;
       presentationStyleSeq += 1;
@@ -1034,6 +1058,7 @@ export const RoleplayDockPanel = {
       headerPinsError.value = "";
       headerPinsSaved.value = false;
       branchActionBusy.value = false;
+      greetingSwipeBusy.value = false;
       storyChoicesBusy.value = false;
       chatStatusWidgetBusy.value = false;
       presentationStyleBusy.value = false;
@@ -1041,6 +1066,10 @@ export const RoleplayDockPanel = {
       displayRegexBusy.value = false;
       displayPreviewExpanded.value = true;
       panelMoreExpanded.value = false;
+      novelWorldbookSeq += 1;
+      novelWorldbookBusy.value = false;
+      novelWorldbookError.value = "";
+      selectedNovelLibraryWorldbookId.value = "";
     });
 
     watch(
@@ -1220,6 +1249,9 @@ export const RoleplayDockPanel = {
       ([status, currentMode, isActive]) => {
         if (status === "ready" && isActive && (currentMode === "tavern" || currentMode === "novel")) {
           void loadCatalogPersonas();
+          if (currentMode === "novel") {
+            void loadCatalogWorldbooks();
+          }
         }
       },
       { immediate: true },
@@ -1440,6 +1472,100 @@ export const RoleplayDockPanel = {
       );
     }
 
+    async function runNovelWorldbookMutation(action, payload, toastKey, toastVariant) {
+      if (busy.value || novelWorldbookBusy.value || mode.value !== "novel" || !novelView.value.active) {
+        return false;
+      }
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++novelWorldbookSeq;
+      const pushSnap = livePushSeq;
+      novelWorldbookBusy.value = true;
+      novelWorldbookError.value = "";
+      actionError.value = "";
+      try {
+        const nextView = await owner.call(action, payload);
+        if (seq !== novelWorldbookSeq || tavernScopeKey.value !== scopeSnap) return false;
+        if (nextView && typeof nextView === "object" && typeof nextView.mode === "string") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        } else if (livePushSeq === pushSnap) {
+          await refreshSessionState();
+        }
+        notify(t(toastKey), toastVariant);
+        return true;
+      } catch (err) {
+        if (seq === novelWorldbookSeq && tavernScopeKey.value === scopeSnap) {
+          novelWorldbookError.value = err?.message || String(err);
+        }
+        return false;
+      } finally {
+        if (seq === novelWorldbookSeq) {
+          novelWorldbookBusy.value = false;
+        }
+      }
+    }
+
+    async function bindSelectedNovelLibraryWorldbook() {
+      const bookId = selectedNovelLibraryWorldbookId.value.trim();
+      if (!bookId) return;
+      const ok = await runNovelWorldbookMutation(
+        "bind_novel_worldbook",
+        { bookId },
+        "novelWbBoundToast",
+        "success",
+      );
+      if (ok) {
+        selectedNovelLibraryWorldbookId.value = "";
+      }
+    }
+
+    function triggerNovelWorldbookUpload() {
+      if (busy.value || novelWorldbookBusy.value || !novelView.value.active) return;
+      novelWorldbookError.value = "";
+      novelWorldbookFileInput.value?.click();
+    }
+
+    async function handleNovelWorldbookFileChange(event) {
+      const file = event.target?.files?.[0];
+      if (event.target) event.target.value = "";
+      if (!file || busy.value || novelWorldbookBusy.value || !novelView.value.active) return;
+      novelWorldbookError.value = "";
+      if (file.size <= 0 || file.size > 12 * 1024 * 1024) {
+        novelWorldbookError.value = t("worldbookInvalidJson");
+        return;
+      }
+      let parsed;
+      try {
+        const rawText = await file.text();
+        parsed = JSON.parse(rawText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          novelWorldbookError.value = t("worldbookInvalidJson");
+          return;
+        }
+      } catch {
+        novelWorldbookError.value = t("worldbookInvalidJson");
+        return;
+      }
+      const fallbackName = String(file.name || "").replace(/\.json$/i, "").trim() || "Worldbook";
+      const bookName =
+        typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : fallbackName;
+      await runNovelWorldbookMutation(
+        "bind_novel_worldbook",
+        { book: parsed, name: bookName },
+        "novelWbBoundToast",
+        "success",
+      );
+    }
+
+    async function unbindNovelWorldbook(index) {
+      if (!Number.isInteger(index) || index < 0) return;
+      await runNovelWorldbookMutation(
+        "unbind_novel_worldbook",
+        { index },
+        "novelWbUnboundToast",
+        "info",
+      );
+    }
+
     async function setSessionCardScripts(enabled) {
       if (busy.value || scriptBusy.value || !runtimeActive.value) return;
       const scopeSnap = tavernScopeKey.value;
@@ -1584,62 +1710,24 @@ export const RoleplayDockPanel = {
       }
     }
 
-    async function triggerTavernBranchAction(actionName) {
-      if (
-        busy.value ||
-        branchActionBusy.value ||
-        !active.value ||
-        mode.value !== "tavern" ||
-        !runtimeActive.value
-      ) {
-        return;
-      }
-      const scopeSnap = tavernScopeKey.value;
-      const seq = ++branchActionSeq;
-      const pushSnap = livePushSeq;
-      branchActionBusy.value = true;
-      actionError.value = "";
-      try {
-        const nextView = await owner.call(actionName, {});
-        if (seq !== branchActionSeq || tavernScopeKey.value !== scopeSnap) return;
-        if (nextView && typeof nextView === "object") {
-          commitMutationStateReply(nextView, false, pushSnap);
-        }
-      } catch (err) {
-        if (seq === branchActionSeq && tavernScopeKey.value === scopeSnap) {
-          actionError.value = err?.message || String(err);
-        }
-      } finally {
-        if (seq === branchActionSeq) {
-          branchActionBusy.value = false;
-        }
-      }
-    }
-
-    function continueTavern() {
-      void triggerTavernBranchAction("continue_tavern");
-    }
-
-    function swipeTavern() {
-      void triggerTavernBranchAction("swipe_tavern");
-    }
-
-    async function runBooleanSettingToggle({
+    async function runScopedSessionAction({
       action,
-      enabled,
+      payload,
       allowedModes,
+      requireRuntimeActive,
       busyRef,
       seqCounter,
     }) {
       if (busy.value || busyRef.value || !active.value) return;
       if (!allowedModes.includes(mode.value)) return;
+      if (requireRuntimeActive && !runtimeActive.value) return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++seqCounter.value;
       const pushSnap = livePushSeq;
       busyRef.value = true;
       actionError.value = "";
       try {
-        const nextView = await owner.call(action, { enabled });
+        const nextView = await owner.call(action, payload);
         if (seq !== seqCounter.value || tavernScopeKey.value !== scopeSnap) return;
         if (nextView && typeof nextView === "object") {
           commitMutationStateReply(nextView, false, pushSnap);
@@ -1653,6 +1741,56 @@ export const RoleplayDockPanel = {
           busyRef.value = false;
         }
       }
+    }
+
+    async function triggerTavernBranchAction(actionName) {
+      if (greetingSwipeBusy.value) return;
+      await runScopedSessionAction({
+        action: actionName,
+        payload: {},
+        allowedModes: ["tavern"],
+        requireRuntimeActive: true,
+        busyRef: branchActionBusy,
+        seqCounter: branchActionSeq,
+      });
+    }
+
+    function continueTavern() {
+      void triggerTavernBranchAction("continue_tavern");
+    }
+
+    function swipeTavern() {
+      void triggerTavernBranchAction("swipe_tavern");
+    }
+
+    async function swipeGreeting(direction) {
+      if (direction !== "prev" && direction !== "next") return;
+      if (!canSwipeGreeting.value || branchActionBusy.value) return;
+      await runScopedSessionAction({
+        action: "swipe_greeting",
+        payload: { direction },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: true,
+        busyRef: greetingSwipeBusy,
+        seqCounter: greetingSwipeSeq,
+      });
+    }
+
+    async function runBooleanSettingToggle({
+      action,
+      enabled,
+      allowedModes,
+      busyRef,
+      seqCounter,
+    }) {
+      await runScopedSessionAction({
+        action,
+        payload: { enabled },
+        allowedModes,
+        requireRuntimeActive: false,
+        busyRef,
+        seqCounter,
+      });
     }
 
     async function toggleStoryChoices() {
@@ -1896,6 +2034,10 @@ export const RoleplayDockPanel = {
       canSwipeTavern,
       continueTavern,
       swipeTavern,
+      greetingSwipeBusy,
+      canSwipeGreeting,
+      greetingCounterLabel,
+      swipeGreeting,
       sessionPresentationStyle,
       presentationStyleOptions: PRESENTATION_STYLES,
       presentationStyleLabel,
@@ -1928,6 +2070,14 @@ export const RoleplayDockPanel = {
       novelLatestFormattedEmpty,
       novelLatestDisplayProse,
       formatNovelActorsList,
+      selectedNovelLibraryWorldbookId,
+      novelWorldbookFileInput,
+      novelWorldbookBusy,
+      novelWorldbookError,
+      bindSelectedNovelLibraryWorldbook,
+      triggerNovelWorldbookUpload,
+      handleNovelWorldbookFileChange,
+      unbindNovelWorldbook,
       busy,
       actionError,
       loadCards,
@@ -2167,14 +2317,79 @@ export const RoleplayDockPanel = {
               </div>
               <div v-if="novelView.worldbooks.length" class="ktrp-chip-row">
                 <span
-                  v-for="wb in novelView.worldbooks"
-                  :key="wb.id"
+                  v-for="(wb, wbIdx) in novelView.worldbooks"
+                  :key="wb.id + ':' + wbIdx"
                   class="ktrp-chip"
                 >
-                  {{ wb.name }} ({{ wb.entries }})
+                  <span>{{ wb.name }} ({{ wb.entries }})</span>
+                  <button
+                    type="button"
+                    class="ktrp-chip-x"
+                    :disabled="busy || novelWorldbookBusy"
+                    :aria-label="t('novelWbUnbindBtn')"
+                    :title="t('novelWbUnbindBtn')"
+                    data-testid="kt-rp-novel-wb-unbind-btn"
+                    :data-worldbook-index="wbIdx"
+                    @click="unbindNovelWorldbook(wbIdx)"
+                  >
+                    · {{ t('novelWbUnbindBtn') }}
+                  </button>
                 </span>
               </div>
               <p v-else class="ktrp-muted">{{ t('novelNoWorldbooks') }}</p>
+              <div class="ktrp-stack" data-testid="kt-rp-novel-worldbooks-manage">
+                <div class="ktrp-row-between">
+                  <select
+                    v-model="selectedNovelLibraryWorldbookId"
+                    class="ktrp-select"
+                    :disabled="busy || novelWorldbookBusy || catalogLoading"
+                    data-testid="kt-rp-novel-wb-bind-select"
+                  >
+                    <option value="">{{ t('novelWbBindSelectPlaceholder') }}</option>
+                    <option v-for="wb in catalogWorldbooks" :key="wb.id" :value="wb.id">
+                      {{ wb.name }}
+                    </option>
+                  </select>
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    :disabled="busy || novelWorldbookBusy || !selectedNovelLibraryWorldbookId"
+                    data-testid="kt-rp-novel-wb-bind-btn"
+                    @click="bindSelectedNovelLibraryWorldbook"
+                  >
+                    {{ t('novelWbBindBtn') }}
+                  </ActionButton>
+                </div>
+                <div class="ktrp-inline-actions">
+                  <ActionButton
+                    size="sm"
+                    variant="ghost"
+                    :disabled="busy || novelWorldbookBusy"
+                    data-testid="kt-rp-novel-wb-upload-btn"
+                    @click="triggerNovelWorldbookUpload"
+                  >
+                    {{ t('novelWbUploadBtn') }}
+                  </ActionButton>
+                  <input
+                    ref="novelWorldbookFileInput"
+                    type="file"
+                    accept=".json,application/json"
+                    hidden
+                    tabindex="-1"
+                    :disabled="busy || novelWorldbookBusy"
+                    data-testid="kt-rp-novel-wb-upload-input"
+                    @change="handleNovelWorldbookFileChange"
+                  />
+                </div>
+              </div>
+              <p
+                v-if="novelWorldbookError"
+                class="ktrp-error-inline"
+                role="alert"
+                data-testid="kt-rp-novel-wb-error"
+              >
+                {{ novelWorldbookError }}
+              </p>
             </div>
 
             <div v-if="novelView.pendingScene" class="ktrp-card-box" data-testid="kt-rp-novel-pending">
@@ -2368,7 +2583,7 @@ export const RoleplayDockPanel = {
                 <ActionButton
                   size="sm"
                   variant="secondary"
-                  :disabled="busy || branchActionBusy || !runtimeActive || !canContinueTavern"
+                  :disabled="busy || branchActionBusy || greetingSwipeBusy || !runtimeActive || !canContinueTavern"
                   :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernContinueHint')"
                   data-testid="kt-rp-tavern-continue-btn"
                   @click="continueTavern"
@@ -2378,12 +2593,45 @@ export const RoleplayDockPanel = {
                 <ActionButton
                   size="sm"
                   variant="ghost"
-                  :disabled="busy || branchActionBusy || !runtimeActive || !canSwipeTavern"
+                  :disabled="busy || branchActionBusy || greetingSwipeBusy || !runtimeActive || !canSwipeTavern"
                   :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSwipeHint')"
                   data-testid="kt-rp-tavern-swipe-btn"
                   @click="swipeTavern"
                 >
                   {{ t('tavernSwipeBtn') }}
+                </ActionButton>
+              </div>
+              <div
+                v-if="canSwipeGreeting"
+                class="ktrp-inline-actions"
+                data-testid="kt-rp-greeting-swipe-bar"
+              >
+                <span class="ktrp-muted">{{ t('tavernGreetingLabel') }}</span>
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="busy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernGreetingSwipeHint')"
+                  data-testid="kt-rp-greeting-prev-btn"
+                  @click="swipeGreeting('prev')"
+                >
+                  {{ t('tavernGreetingPrevBtn') }}
+                </ActionButton>
+                <span
+                  class="ktrp-chip"
+                  data-testid="kt-rp-greeting-counter"
+                >
+                  {{ greetingCounterLabel }}
+                </span>
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="busy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernGreetingSwipeHint')"
+                  data-testid="kt-rp-greeting-next-btn"
+                  @click="swipeGreeting('next')"
+                >
+                  {{ t('tavernGreetingNextBtn') }}
                 </ActionButton>
               </div>
               <p

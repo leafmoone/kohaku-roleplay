@@ -1119,6 +1119,23 @@ const EN_FALLBACK = {
   presetRuntimeHintsTitle: "Option notes",
   diagnosticsNoteSummary: "Stats note",
   studioDiscoverySummary: "Overview",
+  tavernGreetingLabel: "Greeting",
+  tavernGreetingPrevBtn: "Prev",
+  tavernGreetingNextBtn: "Next",
+  tavernGreetingSwipeHint: "Switch opening greeting",
+  novelReaderExportTxt: "Export TXT",
+  novelReaderContinueBtn: "Continue",
+  novelReaderContinuingBtn: "Continuing…",
+  novelReaderContinueChapterHint: "Continue the current scene",
+  novelBranchesTitle: "Branches",
+  variantModeInlineEdit: "Edited",
+  novelCastRetiredBadge: "Retired",
+  novelWbBindSelectPlaceholder: "Select library worldbook…",
+  novelWbBindBtn: "Add Worldbook",
+  novelWbUploadBtn: "Upload JSON",
+  novelWbUnbindBtn: "Remove",
+  novelWbBoundToast: "Worldbook added.",
+  novelWbUnboundToast: "Worldbook removed.",
 };
 
 function interpolate(template, params = {}) {

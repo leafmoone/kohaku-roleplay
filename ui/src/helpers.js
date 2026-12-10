@@ -1002,26 +1002,98 @@ export function normalizeNovelRevision(rawRevision) {
 }
 
 /**
+ * Normalize latest-scene or branch-overview records projected by Novel ui_state().
+ */
+export function normalizeNovelBranchOverview(rawOverview) {
+  if (!Array.isArray(rawOverview)) return [];
+  const entries = [];
+  for (const rawEntry of rawOverview) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      continue;
+    }
+    const sceneNumber = Number(rawEntry.sceneNumber);
+    if (!Number.isInteger(sceneNumber) || sceneNumber < 1) {
+      continue;
+    }
+    const rawVariants = Array.isArray(rawEntry.variants) ? rawEntry.variants : [];
+    const variants = rawVariants
+      .filter((v) => v && typeof v === "object" && !Array.isArray(v))
+      .map((v, idx) => {
+        const parsedIdx = Number(v.index);
+        const index = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : idx;
+        return {
+          index,
+          id: typeof v.id === "string" && v.id ? v.id : String(index),
+          label: typeof v.label === "string" ? v.label : "",
+          mode: typeof v.mode === "string" && v.mode ? v.mode : "initial",
+          active: Boolean(v.active),
+          summary: typeof v.summary === "string" ? v.summary : "",
+          createdAt: typeof v.createdAt === "string" ? v.createdAt : "",
+        };
+      });
+    const activeFromVariant = variants.find((v) => v.active) || null;
+    const activeVariantId =
+      typeof rawEntry.activeVariantId === "string" && rawEntry.activeVariantId
+        ? rawEntry.activeVariantId
+        : activeFromVariant?.id || "";
+    const parsedActiveIdx = Number(rawEntry.activeIndex);
+    const fallbackActiveIdx = variants.findIndex(
+      (v) => v.active || (activeVariantId && v.id === activeVariantId),
+    );
+    const activeIndex =
+      Number.isInteger(parsedActiveIdx) && parsedActiveIdx >= 0
+        ? Math.min(parsedActiveIdx, Math.max(0, variants.length - 1))
+        : Math.max(0, fallbackActiveIdx);
+    const normalizedVariants = variants.map((v, idx) => ({
+      ...v,
+      active:
+        Boolean(v.active) ||
+        (activeVariantId ? v.id === activeVariantId : idx === activeIndex),
+    }));
+    entries.push({
+      sceneNumber,
+      activeVariantId,
+      activeIndex,
+      canSwitch:
+        rawEntry.canSwitch !== undefined
+          ? Boolean(rawEntry.canSwitch)
+          : normalizedVariants.length > 1,
+      variants: normalizedVariants,
+    });
+  }
+  return entries;
+}
+
+/**
  * Split literary prose into non-empty paragraph blocks for clean reader typography.
  */
 export function splitNovelProseParagraphs(text) {
   return buildOffsetParagraphs(text).map((p) => p.text);
 }
 
-/**
- * Render an entire novel session into clean, portable Markdown for local export.
- */
-export function exportNovelMarkdown(novelView, labels) {
-  const view = novelView && typeof novelView === "object" ? novelView : {};
+function buildNovelExportText(novelState, format, useFormatted, labels) {
+  const view = novelState && typeof novelState === "object" ? novelState : {};
   const textLabels = labels && typeof labels === "object" ? labels : {};
-  const title = (typeof view.title === "string" && view.title.trim()) || textLabels.defaultTitle || "Novel";
-  const lines = [`# ${title}`, ""];
+  const outFormat = format === "txt" ? "txt" : "md";
+  const preferFormatted = Boolean(useFormatted);
+  const title =
+    (typeof view.title === "string" && view.title.trim()) || textLabels.defaultTitle || "Novel";
+  const rawChapters = Array.isArray(view.chapters) ? view.chapters : [];
+  const chapters = rawChapters
+    .filter((ch) => ch && typeof ch === "object")
+    .map((ch, idx) => normalizeNovelChapter(ch, idx))
+    .sort((a, b) => a.number - b.number);
+  const lines = outFormat === "txt" ? [title, ""] : [`# ${title}`, ""];
 
   if (typeof view.premise === "string" && view.premise.trim()) {
-    lines.push(`> ${view.premise.trim().replace(/\n+/g, "\n> ")}`, "");
+    const premise = view.premise.trim();
+    if (outFormat === "txt") {
+      lines.push(premise, "");
+    } else {
+      lines.push(`> ${premise.replace(/\n+/g, "\n> ")}`, "");
+    }
   }
 
-  const chapters = Array.isArray(view.chapters) ? view.chapters : [];
   for (const chapter of chapters) {
     const num = Number.isInteger(chapter.number) ? chapter.number : 0;
     const chTitle = chapter.title
@@ -1029,17 +1101,41 @@ export function exportNovelMarkdown(novelView, labels) {
       : num === 0
         ? textLabels.prologueLabel || "Prologue"
         : `${textLabels.chapterPrefix || "Chapter"} ${num}`;
-    lines.push(`## ${num === 0 ? chTitle : `${num}. ${chTitle}`}`, "");
-    if (chapter.imageCaption) {
-      lines.push(`*${chapter.imageCaption}*`, "");
+    const heading = num === 0 ? chTitle : `${num}. ${chTitle}`;
+    if (outFormat === "txt") {
+      lines.push(heading, "");
+    } else {
+      lines.push(`## ${heading}`, "");
     }
-    const body = (chapter.cleanProse || chapter.prose || "").trim();
+    if (chapter.imageCaption) {
+      lines.push(
+        outFormat === "txt" ? `[${chapter.imageCaption}]` : `*${chapter.imageCaption}*`,
+        "",
+      );
+    }
+    const canonical = (chapter.cleanProse || chapter.prose || "").trim();
+    const formatted = typeof chapter.displayProse === "string" ? chapter.displayProse.trim() : "";
+    const body = preferFormatted && formatted ? formatted : canonical;
     if (body) {
       lines.push(body, "");
     }
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
+}
+
+/**
+ * Render an active-branch novel state into clean Markdown or plain text for client download.
+ */
+export function formatNovelExport(novelState, format, useFormatted) {
+  return buildNovelExportText(novelState, format, useFormatted, null);
+}
+
+/**
+ * Render an entire novel session into clean, portable Markdown for local export.
+ */
+export function exportNovelMarkdown(novelView, labels) {
+  return buildNovelExportText(novelView, "md", false, labels);
 }
 
 /**
@@ -1089,6 +1185,7 @@ export function projectNovelView(state) {
         name,
         cardId,
         ephemeral: entry.ephemeral !== undefined ? Boolean(entry.ephemeral) : !cardId,
+        retired: Boolean(entry.retired),
         hasPortrait: Boolean(entry.hasPortrait || customPortraitUrl),
         portraitKey: typeof entry.portraitKey === "string" ? entry.portraitKey : "",
         customPortraitUrl,
@@ -1187,6 +1284,8 @@ export function projectNovelView(state) {
     sceneNumber: Number.isInteger(src.sceneNumber) ? src.sceneNumber : Number(src.completed || 0),
     pendingScene,
     isProcessing: Boolean(src.isProcessing),
+    canContinueChapter: Boolean(src.canContinueChapter),
+    branchOverview: normalizeNovelBranchOverview(src.branchOverview),
     cast,
     chapters,
     mediaPool,
@@ -1401,6 +1500,18 @@ const SAMPLING_FIELD_SPECS = Object.freeze([
 function nonNegativeInt(raw) {
   const num = Number(raw);
   return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+}
+
+function normalizeTavernGreetingCount(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean") {
+    return 1;
+  }
+  if (typeof raw === "string" && !raw.trim()) {
+    return 1;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 1;
+  return Math.round(num);
 }
 
 function normalizeStringList(rawList) {
@@ -2265,8 +2376,14 @@ function normalizeSessionDisplaySlice(state) {
   });
   const canContinue = state.mode === "tavern" ? Boolean(state.canContinue) : false;
   const canSwipe = state.mode === "tavern" ? Boolean(state.canSwipe) : false;
+  const greetingIndex = state.mode === "tavern" ? nonNegativeInt(state.greetingIndex) : 0;
+  const greetingCount =
+    state.mode === "tavern" ? normalizeTavernGreetingCount(state.greetingCount) : 1;
+  const canSwipeGreeting = state.mode === "tavern" ? Boolean(state.canSwipeGreeting) : false;
   const enableChatStatusWidget =
     state.mode === "tavern" ? state.enableChatStatusWidget !== false : false;
+  const canContinueChapter =
+    state.mode === "novel" ? Boolean(state.canContinueChapter) : false;
   return {
     ...state,
     applyDisplayRegex,
@@ -2276,8 +2393,17 @@ function normalizeSessionDisplaySlice(state) {
     playerPersonaId,
     effectiveStoryChoices,
     ...(state.mode === "tavern"
-      ? { canContinue, canSwipe, enableChatStatusWidget }
-      : {}),
+      ? {
+          canContinue,
+          canSwipe,
+          greetingIndex,
+          greetingCount,
+          canSwipeGreeting,
+          enableChatStatusWidget,
+        }
+      : {
+          canContinueChapter,
+        }),
   };
 }
 
@@ -2307,9 +2433,14 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
         ? {
             canContinue: false,
             canSwipe: false,
+            greetingIndex: 0,
+            greetingCount: 1,
+            canSwipeGreeting: false,
             enableChatStatusWidget: nextState.enableChatStatusWidget !== false,
           }
-        : {}),
+        : {
+            canContinueChapter: false,
+          }),
     };
   }
   const curRev = extractExplicitPresetRevision(curState);
@@ -2359,9 +2490,21 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       if (curState.canSwipe !== undefined) {
         merged.canSwipe = Boolean(curState.canSwipe);
       }
+      if (curState.greetingIndex !== undefined) {
+        merged.greetingIndex = nonNegativeInt(curState.greetingIndex);
+      }
+      if (curState.greetingCount !== undefined) {
+        merged.greetingCount = normalizeTavernGreetingCount(curState.greetingCount);
+      }
+      if (curState.canSwipeGreeting !== undefined) {
+        merged.canSwipeGreeting = Boolean(curState.canSwipeGreeting);
+      }
       if (curState.enableChatStatusWidget !== undefined) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
       }
+    }
+    if (sameSessionCard && nextState.mode === "novel" && curState.canContinueChapter !== undefined) {
+      merged.canContinueChapter = Boolean(curState.canContinueChapter);
     }
   } else {
     const isTransitionToDormant =
@@ -2436,10 +2579,36 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
         merged.canSwipe = Boolean(curState.canSwipe);
       }
       if (
+        !Object.prototype.hasOwnProperty.call(nextState, "greetingIndex") &&
+        curState.greetingIndex !== undefined
+      ) {
+        merged.greetingIndex = nonNegativeInt(curState.greetingIndex);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "greetingCount") &&
+        curState.greetingCount !== undefined
+      ) {
+        merged.greetingCount = normalizeTavernGreetingCount(curState.greetingCount);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "canSwipeGreeting") &&
+        curState.canSwipeGreeting !== undefined
+      ) {
+        merged.canSwipeGreeting = Boolean(curState.canSwipeGreeting);
+      }
+      if (
         !Object.prototype.hasOwnProperty.call(nextState, "enableChatStatusWidget") &&
         curState.enableChatStatusWidget !== undefined
       ) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
+      }
+    }
+    if (nextState.mode === "novel" && !isTransitionToDormant && sameSessionCard) {
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "canContinueChapter") &&
+        curState.canContinueChapter !== undefined
+      ) {
+        merged.canContinueChapter = Boolean(curState.canContinueChapter);
       }
     }
   }

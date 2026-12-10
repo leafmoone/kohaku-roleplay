@@ -9,9 +9,16 @@ from kohakuterrarium.terrarium.tools.context import (
 )
 from pydantic import Field
 
-from .cast import CastMember
-from .cast_tools import save_new_card
-from .novel import Key, SceneError, StoryChoicesToggle, StoryModel, story_chapters
+from .cast import CastMember, WorldbookSnapshot
+from .cast_tools import bind_book, library_book, save_new_card, unbind_book
+from .novel import (
+    Key,
+    SceneError,
+    Story,
+    StoryChoicesToggle,
+    StoryModel,
+    story_chapters,
+)
 from .novel_media import upload_image
 from .novel_revision import (
     REVISION_ACTIONS,
@@ -22,13 +29,31 @@ from .novel_revision import (
 )
 from .paths import library_dir
 from .tavern_state import PresentationSelection
+from .worldbook import read_worldbook
 from .worldbook_library import snapshot_detail
 
-READER_ACTIONS = REVISION_ACTIONS | {"submit_novel_input", "save_cast_to_library", "upload_novel_media", "novel_worldbook_detail", "set_story_choices", "set_presentation_style"}
+READER_ACTIONS = REVISION_ACTIONS | {'bind_novel_worldbook', 'unbind_novel_worldbook', 'continue_novel_chapter', "submit_novel_input", "save_cast_to_library", "upload_novel_media", "novel_worldbook_detail", "set_story_choices", "set_presentation_style"}
 
 
 class NovelInput(StoryModel):
     text: Key
+
+
+class ChapterContinue(StoryModel):
+    guidance: str = ''
+
+
+class BookUpload(StoryModel):
+    name: Key
+    book: dict[str, object]
+
+
+class BookId(StoryModel):
+    bookId: Key
+
+
+class BoundBook(StoryModel):
+    id: Key
 
 
 class CastSelection(StoryModel):
@@ -56,16 +81,25 @@ def cast_member(host, actor: str) -> CastMember:
 
 def update_member(host, member: CastMember) -> None:
     binding = host.binding
+    roster = [member if row.actor == member.actor else row for row in host.novel.members(binding)]
+    rows: list[tuple[str, object]] = [(binding._state_key('cast'), [row.model_dump() for row in roster])]
+    if member.retired:
+        binding.session_store.state.put_many(rows)
+        return
     group = resolve_group_context(binding.host_agent.executor._build_tool_context())
     actor = resolve_group_target(group, member.actor).agent.plugins.get_plugin("roleplay")
     if actor is None or actor.mode != "npc" or actor.binding is None or actor.binding.session_store is not binding.session_store:
         raise SceneError("The selected NPC is not bound to this novel's session")
-    rows = [member if row.actor == member.actor else row for row in host.novel.members(binding)]
-    binding.session_store.state.put_many([
-        (binding._state_key("cast"), [row.model_dump() for row in rows]),
-        (actor.binding._state_key("castMember"), member.model_dump(exclude={"card", "media", "scene_media_rules"})),
-    ])
+    rows.append((actor.binding._state_key('castMember'), member.model_dump(exclude={'card', 'media', 'scene_media_rules'})))
+    binding.session_store.state.put_many(rows)
     actor.ui_emit("state", actor.ui_state())
+
+
+def can_continue_chapter(host, story: Story) -> bool:
+    binding = host.binding
+    root = binding.host_agent if binding else None
+    return bool(host._runtime_active and root and root.is_running and not root.paused and not root.is_processing
+                and story.pending is None and story_chapters(story) and active_revision(binding) is None)
 
 
 async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, object]:
@@ -81,7 +115,34 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
             raise SceneError("The selected worldbook is not bound to this novel")
         return snapshot_detail(books[index].name, books[index].book)
     root = binding.host_agent
-    if action in ('set_story_choices', 'set_presentation_style'):
+    if action == 'bind_novel_worldbook':
+        if 'bookId' in args:
+            bound = library_book(BookId.model_validate(args).bookId)
+        else:
+            upload_book = BookUpload.model_validate(args)
+            bound = WorldbookSnapshot(id=f'upload:{upload_book.name}', name=upload_book.name, book=read_worldbook(upload_book.book))
+        bind_book(host, bound)
+    elif action == 'unbind_novel_worldbook':
+        if 'id' in args:
+            key = BoundBook.model_validate(args).id
+        else:
+            index = BookSelection.model_validate(args).index
+            books = host.novel.worldbooks(binding)
+            if index >= len(books):
+                raise SceneError('The selected worldbook is no longer bound to this novel')
+            key = books[index].id
+        unbind_book(host, key)
+    elif action == 'continue_novel_chapter':
+        guidance = ChapterContinue.model_validate(args).guidance.strip()
+        story = host.story()
+        if not can_continue_chapter(host, story):
+            raise SceneError('Continue requires a published chapter and an idle, live director with no pending scene or rewrite')
+        prompt = ('[OOC] Continue directly from the latest chapter. Advance the narrative without repeating its prose. '
+                  'Do not speak or choose actions for the player.')
+        await root.inject_input(prompt + (f'\nReader guidance: {guidance}' if guidance else ''), source='web')
+        if host.binding is not binding:
+            raise SceneError('The director changed during continuation; reopen the reader')
+    elif action in ('set_story_choices', 'set_presentation_style'):
         update = ({'enableStoryChoices': StoryChoicesToggle.model_validate(args).enabled}
                   if action == 'set_story_choices' else {'presentationStyle': PresentationSelection.model_validate(args).style})
         settings = host.novel.settings(binding).model_copy(update=update)
@@ -123,4 +184,4 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         binding.set_state("novelMediaNames", {**(binding.get_state("novelMediaNames") or {}), key: name})
     view = host.ui_state()
     host.ui_emit("state", view)
-    return view
+    return {'started': True, **view} if action == 'continue_novel_chapter' else view

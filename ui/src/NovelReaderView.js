@@ -12,9 +12,9 @@ import {
   DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   PRESENTATION_STYLES,
   buildOffsetParagraphs,
-  exportNovelMarkdown,
   extractExplicitPresetRevision,
   findPrivilegedRootCreature,
+  formatNovelExport,
   isRoleplayRuntimeActive,
   normalizePersonaCatalogSlice,
   normalizePresentationStyle,
@@ -197,6 +197,7 @@ export const NovelReaderView = {
     const choicesCollapsed = ref(false);
     const storyChoicesBusy = ref(false);
     const sendingInput = ref(false);
+    const continuingChapter = ref(false);
     const resumingScene = ref(false);
     const uploadingCg = ref(false);
     const actionError = ref("");
@@ -244,6 +245,7 @@ export const NovelReaderView = {
     let guardedRefreshDepth = 0;
     let overflowRefreshQueued = false;
     let actionSeq = 0;
+    let continueChapterSeq = 0;
     let worldbookSeq = 0;
     let revisionSeq = 0;
     let choicesToggleSeq = 0;
@@ -533,6 +535,9 @@ export const NovelReaderView = {
         Boolean(novelView.value.isProcessing) ||
         Boolean(novelView.value.pendingScene),
     );
+    const canContinueChapter = computed(() =>
+      Boolean(novelView.value.active && novelView.value.canContinueChapter),
+    );
     const composerPlaceholder = computed(() => {
       if (novelView.value.playerMode === "director") {
         return t("novelReaderInputDirectorPlaceholder");
@@ -715,14 +720,53 @@ export const NovelReaderView = {
       return Boolean(rev && chapter.number === rev.sceneNumber && chapter.number >= 1);
     }
 
+    function variantModeLabel(mode) {
+      if (mode === "director_rewrite") return t("variantModeDirectorRewrite");
+      if (mode === "full_rerun") return t("variantModeFullRerun");
+      if (mode === "inline_edit") return t("variantModeInlineEdit");
+      return t("variantModeInitial");
+    }
+
     function activeVariantLabel(rev) {
       if (!rev) return "";
       const active = rev.variants.find((v) => v.index === rev.activeIndex);
-      const mode = active?.mode || "initial";
-      if (mode === "director_rewrite") return t("variantModeDirectorRewrite");
-      if (mode === "full_rerun") return t("variantModeFullRerun");
-      return t("variantModeInitial");
+      return variantModeLabel(active?.mode || "initial");
     }
+
+    const branchOverviewEntries = computed(() => {
+      const fromOverview = Array.isArray(novelView.value.branchOverview)
+        ? novelView.value.branchOverview.filter(
+            (entry) => Array.isArray(entry.variants) && entry.variants.length > 1,
+          )
+        : [];
+      if (fromOverview.length > 0) {
+        return fromOverview;
+      }
+      const rev = revision.value;
+      if (rev && rev.variantCount > 1 && Array.isArray(rev.variants) && rev.variants.length > 1) {
+        return [
+          {
+            sceneNumber: rev.sceneNumber,
+            activeVariantId: activeRevisionVariantId.value || "",
+            activeIndex: rev.activeIndex,
+            canSwitch: !composerLocked.value && runtimeActive.value,
+            variants: rev.variants.map((v, idx) => {
+              const index = Number.isInteger(v.index) ? v.index : idx;
+              return {
+                index,
+                id: v.id || String(index),
+                label: variantModeLabel(v.mode),
+                mode: v.mode || "initial",
+                active: index === rev.activeIndex,
+                summary: v.instruction || "",
+                createdAt: "",
+              };
+            }),
+          },
+        ];
+      }
+      return [];
+    });
 
     function lockSelectionSpan(chapterNumber, start, end) {
       if (composerLocked.value || !runtimeActive.value) return false;
@@ -965,32 +1009,38 @@ export const NovelReaderView = {
 
     async function selectSceneVariant(index) {
       const rev = revision.value;
+      const branchEntry = branchOverviewEntries.value[0] || null;
+      const variantCount = rev ? rev.variantCount : branchEntry?.variants.length || 0;
+      const activeIdx = rev ? rev.activeIndex : branchEntry?.activeIndex ?? -1;
+      const switchAllowed = branchEntry ? branchEntry.canSwitch !== false : true;
       if (
         unmounted ||
-        !rev ||
+        (!rev && !branchEntry) ||
+        !switchAllowed ||
         composerLocked.value ||
         mutatingRevision.value ||
         !runtimeActive.value ||
         index < 0 ||
-        index >= rev.variantCount ||
-        index === rev.activeIndex
+        index >= variantCount ||
+        index === activeIdx
       ) {
         return;
       }
       const seq = ++revisionSeq;
+      const scopeSnap = currentReaderScopeKey();
       mutatingRevision.value = true;
       rewriteError.value = "";
       actionError.value = "";
       try {
         await callNovelOwner("select_scene_variant", { index });
-        if (!unmounted && seq === revisionSeq) {
+        if (!unmounted && seq === revisionSeq && currentReaderScopeKey() === scopeSnap) {
           clearSelectionStudio();
           if (rewriteDrawerOpen.value && revision.value) {
             rewritePlayerInput.value = revision.value.lastPlayerInput || "";
           }
         }
       } catch (err) {
-        if (!unmounted && seq === revisionSeq) {
+        if (!unmounted && seq === revisionSeq && currentReaderScopeKey() === scopeSnap) {
           rewriteError.value = err?.response?.data?.detail?.message || err?.message || String(err);
         }
       } finally {
@@ -1505,6 +1555,10 @@ export const NovelReaderView = {
       readerPersonaBusy.value = false;
       presentationStyleBusy.value = false;
       rawEditMode.value = false;
+      sendingInput.value = false;
+      continuingChapter.value = false;
+      actionSeq += 1;
+      continueChapterSeq += 1;
       presentationStyleSeq += 1;
       personaPopoverSeq += 1;
       if (nextCid) {
@@ -1660,6 +1714,10 @@ export const NovelReaderView = {
           stateFetchSeq += 1;
           stateMutationSeq += 1;
           confirmedStateSeq += 1;
+          actionSeq += 1;
+          continueChapterSeq += 1;
+          sendingInput.value = false;
+          continuingChapter.value = false;
         }
         if (nextSid) {
           activeSessionId.value = nextSid;
@@ -1764,7 +1822,14 @@ export const NovelReaderView = {
 
     async function submitNovelText(rawText) {
       const text = String(rawText ?? "").trim();
-      if (unmounted || !text || sendingInput.value || composerLocked.value || !runtimeActive.value) {
+      if (
+        unmounted ||
+        !text ||
+        sendingInput.value ||
+        continuingChapter.value ||
+        composerLocked.value ||
+        !runtimeActive.value
+      ) {
         return;
       }
       const seq = ++actionSeq;
@@ -1784,6 +1849,54 @@ export const NovelReaderView = {
       } finally {
         if (!unmounted && seq === actionSeq) {
           sendingInput.value = false;
+        }
+      }
+    }
+
+    async function continueNovelChapter() {
+      if (
+        unmounted ||
+        !canContinueChapter.value ||
+        sendingInput.value ||
+        continuingChapter.value ||
+        composerLocked.value ||
+        !runtimeActive.value
+      ) {
+        return;
+      }
+      const seq = ++continueChapterSeq;
+      const sidSnap = activeSessionId.value;
+      const cidSnap = activeCreatureId.value;
+      const guidance = composerDraft.value.trim();
+      const clearedComposer = Boolean(guidance);
+      continuingChapter.value = true;
+      actionError.value = "";
+      try {
+        const payload = guidance ? { guidance } : {};
+        await callNovelOwner("continue_novel_chapter", payload);
+        if (
+          unmounted ||
+          seq !== continueChapterSeq ||
+          activeSessionId.value !== sidSnap ||
+          activeCreatureId.value !== cidSnap
+        ) {
+          return;
+        }
+        if (clearedComposer) {
+          composerDraft.value = "";
+        }
+      } catch (err) {
+        if (
+          !unmounted &&
+          seq === continueChapterSeq &&
+          activeSessionId.value === sidSnap &&
+          activeCreatureId.value === cidSnap
+        ) {
+          actionError.value = err?.response?.data?.detail?.message || err?.message || String(err);
+        }
+      } finally {
+        if (!unmounted && seq === continueChapterSeq) {
+          continuingChapter.value = false;
         }
       }
     }
@@ -2099,17 +2212,29 @@ export const NovelReaderView = {
       worldbookLoading.value = false;
     }
 
-    function exportMarkdown() {
-      const md = exportNovelMarkdown(novelView.value, {
-        defaultTitle: t("novelDefaultTitle"),
-        prologueLabel: t("novelReaderPrologueLabel"),
-        chapterPrefix: t("novelReaderTitle"),
-      });
-      const baseName = sanitizeDownloadFilename(
-        novelView.value.title || t("novelDefaultTitle"),
-        "json",
-      ).replace(/\.json$/i, ".md");
-      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    function exportNovelDocument(format) {
+      if (!novelView.value.active || !chapters.value.length) return;
+      const outFormat = format === "txt" ? "txt" : "md";
+      const useFormatted = applyDisplayRegex.value && !rawEditMode.value;
+      const exportView = {
+        ...novelView.value,
+        title: novelView.value.title || t("novelDefaultTitle"),
+        chapters: chapters.value.map((ch) => ({
+          ...ch,
+          title: chapterHeadingLabel(ch),
+        })),
+      };
+      const content = formatNovelExport(exportView, outFormat, useFormatted);
+      const ext = outFormat === "txt" ? ".txt" : ".md";
+      const baseName = sanitizeDownloadFilename(exportView.title, "json").replace(
+        /\.json$/i,
+        ext,
+      );
+      const mimeType =
+        outFormat === "txt"
+          ? "text/plain;charset=utf-8"
+          : "text/markdown;charset=utf-8";
+      const blob = new Blob([content], { type: mimeType });
       const url = URL.createObjectURL(blob);
       try {
         const link = document.createElement("a");
@@ -2123,6 +2248,14 @@ export const NovelReaderView = {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
       notify(t("novelReaderExportedToast", { filename: baseName }), "success");
+    }
+
+    function exportMarkdown() {
+      exportNovelDocument("md");
+    }
+
+    function exportText() {
+      exportNovelDocument("txt");
     }
 
     function openLibraryTab() {
@@ -2194,6 +2327,8 @@ export const NovelReaderView = {
       choicesCollapsed,
       storyChoicesBusy,
       composerLocked,
+      canContinueChapter,
+      continuingChapter,
       composerDraft,
       composerInputEl,
       composerPlaceholder,
@@ -2213,6 +2348,7 @@ export const NovelReaderView = {
       callDirectorPresetAction,
       refreshDirectorSession,
       revision,
+      branchOverviewEntries,
       selectionLock,
       selectionPreviewText,
       rewriteDrawerOpen,
@@ -2228,6 +2364,7 @@ export const NovelReaderView = {
       paragraphSegments,
       isRevisionChapter,
       activeVariantIdForChapter,
+      variantModeLabel,
       activeVariantLabel,
       lockSelectionSpan,
       handleStageSelection,
@@ -2247,6 +2384,7 @@ export const NovelReaderView = {
       adjustFontSize,
       onSessionSelectChange,
       submitNovelText,
+      continueNovelChapter,
       chooseOption,
       choicePreviewText,
       prefillChoice,
@@ -2258,6 +2396,7 @@ export const NovelReaderView = {
       inspectWorldbook,
       closeWorldbookInspector,
       exportMarkdown,
+      exportText,
       openLibraryTab,
       refreshAll,
     };
@@ -2534,10 +2673,20 @@ export const NovelReaderView = {
           <ActionButton
             size="sm"
             :disabled="!novelView.active || !chapters.length"
-            data-testid="kt-rp-reader-export-md"
+            data-testid="kt-rp-novel-export-md-btn"
             @click="exportMarkdown"
           >
             {{ t('novelReaderExportMd') }}
+          </ActionButton>
+
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            :disabled="!novelView.active || !chapters.length"
+            data-testid="kt-rp-novel-export-txt-btn"
+            @click="exportText"
+          >
+            {{ t('novelReaderExportTxt') }}
           </ActionButton>
 
           <ActionButton
@@ -2718,6 +2867,13 @@ export const NovelReaderView = {
                   size="sm"
                 />
                 <span>{{ actor.name }}</span>
+                <span
+                  v-if="actor.retired"
+                  class="ktrp-chip"
+                  data-testid="kt-rp-novel-cast-retired-badge"
+                >
+                  {{ t('novelCastRetiredBadge') }}
+                </span>
               </div>
             </div>
           </div>
@@ -2892,6 +3048,59 @@ export const NovelReaderView = {
               </div>
             </div>
           </div>
+
+          <!-- Compact Novel Latest-Scene Branch Switcher -->
+          <details
+            v-if="branchOverviewEntries.length"
+            open
+            class="ktrp-card-box ktrp-diag-details ktrp-reader-wb-drawer"
+            data-testid="kt-rp-novel-branches-panel"
+          >
+            <summary class="ktrp-diag-summary">
+              <span class="ktrp-inline-actions">
+                <strong class="ktrp-box-head">{{ t('novelBranchesTitle') }}</strong>
+                <span class="ktrp-chip">
+                  {{ t('novelReaderChapterLabel', { number: branchOverviewEntries[0].sceneNumber }) }}
+                </span>
+                <span class="ktrp-chip ktrp-chip--accent">
+                  {{ branchOverviewEntries[0].variants.length }}
+                </span>
+              </span>
+            </summary>
+            <div class="ktrp-diag-body ktrp-stack">
+              <div
+                v-for="branchEntry in branchOverviewEntries"
+                :key="'branch-' + branchEntry.sceneNumber"
+                class="ktrp-stack"
+              >
+                <div
+                  v-for="(variant, vIdx) in branchEntry.variants"
+                  :key="variant.id || vIdx"
+                  class="ktrp-inline-actions"
+                >
+                  <ActionButton
+                    size="sm"
+                    :variant="variant.active ? 'primary' : 'ghost'"
+                    :aria-pressed="String(variant.active)"
+                    :disabled="
+                      composerLocked ||
+                      mutatingRevision ||
+                      !runtimeActive ||
+                      branchEntry.canSwitch === false ||
+                      variant.active
+                    "
+                    :data-testid="'kt-rp-novel-branch-variant-' + variant.index"
+                    @click="selectSceneVariant(variant.index)"
+                  >
+                    {{ variant.label || variantModeLabel(variant.mode) }}
+                  </ActionButton>
+                  <span v-if="variant.summary" class="ktrp-muted ktrp-director-hint">
+                    {{ variant.summary }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </details>
 
           <input
             ref="cgInput"
@@ -3324,20 +3533,32 @@ export const NovelReaderView = {
                 v-model="composerDraft"
                 rows="2"
                 class="ktrp-textarea ktrp-reader-textarea"
-                :disabled="sendingInput || composerLocked || !runtimeActive"
+                :disabled="sendingInput || continuingChapter || composerLocked || !runtimeActive"
                 :placeholder="!runtimeActive ? t('novelReaderInputDormantPlaceholder') : composerPlaceholder"
                 data-testid="kt-rp-reader-input"
                 @keydown.ctrl.enter.prevent="submitNovelText(composerDraft)"
                 @keydown.meta.enter.prevent="submitNovelText(composerDraft)"
               />
-              <ActionButton
-                variant="primary"
-                :disabled="sendingInput || composerLocked || !runtimeActive || !composerDraft.trim()"
-                data-testid="kt-rp-reader-send-btn"
-                @click="submitNovelText(composerDraft)"
-              >
-                {{ sendingInput ? t('novelReaderSendingBtn') : t('novelReaderSendBtn') }}
-              </ActionButton>
+              <div class="ktrp-inline-actions">
+                <ActionButton
+                  v-if="canContinueChapter"
+                  variant="secondary"
+                  :disabled="sendingInput || continuingChapter || composerLocked || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('novelReaderContinueChapterHint')"
+                  data-testid="kt-rp-novel-continue-btn"
+                  @click="continueNovelChapter"
+                >
+                  {{ continuingChapter ? t('novelReaderContinuingBtn') : t('novelReaderContinueBtn') }}
+                </ActionButton>
+                <ActionButton
+                  variant="primary"
+                  :disabled="sendingInput || continuingChapter || composerLocked || !runtimeActive || !composerDraft.trim()"
+                  data-testid="kt-rp-reader-send-btn"
+                  @click="submitNovelText(composerDraft)"
+                >
+                  {{ sendingInput ? t('novelReaderSendingBtn') : t('novelReaderSendBtn') }}
+                </ActionButton>
+              </div>
             </div>
           </footer>
         </div>

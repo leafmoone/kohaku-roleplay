@@ -18,7 +18,7 @@ from .card_scripts import MAX_MESSAGE_SNIPPET
 from .card_state import model_fields
 from .director_state import AuthorNote, director_tail
 from .isolation import without_mcp_section
-from .lore import BaseMatches, LoreBook, active_entries
+from .lore import BaseMatches, LoreBook, LoreContext, active_entries
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
@@ -51,6 +51,7 @@ from .script_session import approved
 from .st_macros import MacroContext, canonical_text, history_values
 from .tavern_media import without_scene_images
 from .tavern_state import TavernSession
+from .tavern_turns import generation_trigger
 from .telemetry import LoreTrace, mvu_summary, snapshot, summary
 from .worldbook import TEMPLATE_BOOK_BUDGET
 
@@ -206,6 +207,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         char_name, player_name = play.card.name, play.player.name
         macro_fields = {'persona': play.player.description, 'scenario': play.card.scenario,
                         'description': play.card.description, 'personality': play.card.personality}
+        ctx = LoreContext(char_name, play.card.tags, {**macro_fields, 'creator_notes': play.card.creator_notes,
+                          'depth_prompt': play.card.depth_prompt}, generation_trigger(ticket[0]))
         card_display_rules = play.display_regex_rules
         display_enabled = play.apply_display_regex
         messages = without_scene_images(messages)
@@ -232,7 +235,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         has_templates = False
         for kind, book in sources.items():
             for index, entry in enumerate(book.entries):
-                if not entry.enabled or not entry.content_template:
+                if not entry.enabled or not entry.content_template or not entry.eligible(ctx):
                     continue
                 has_templates = True
                 depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
@@ -240,7 +243,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                     scan[depth] = "\n".join(history[-depth:]) if depth else ""
                 matched_keys: list[str] = []
                 try:
-                    score = entry.match_score(scan[depth], regex_budget, matched_keys=matched_keys)
+                    score = entry.match_score(entry.scan_input(scan[depth], ctx), regex_budget, matched_keys=matched_keys)
                 except TimeoutError:
                     score = None
                 base_matches.setdefault(kind, {})[index] = score, matched_keys
@@ -291,10 +294,10 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 trace=trace.entries,
                 source=kind,
                 head_ids=head_ids,
-                base_matches=base_matches.get(kind),
+                base_matches=base_matches.get(kind), lore_context=ctx,
             )
             entries.extend(chosen)
-            remaining -= sum(e["tokens"] for e in trace.entries[start:])
+            remaining -= sum(e['tokens'] for e in trace.entries[start:] if not e['ignoreBudget'])
             if timing is not None and timing.next:
                 activation[kind] = timing.next
             elif timing is not None:
@@ -304,6 +307,11 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids, include_depth=False)
         world_depth = [(entry.depth, entry.insertion_order, render_tavern_text(entry.content, play.card, play.player))
                        for entry in entries if entry.position == 'at_depth']
+        for position in ('before_em', 'after_em'):
+            if any(entry.position == position for entry in entries):
+                static_lore[position] = [render_tavern_text(entry.content, play.card, play.player)
+                                         for entry in entries if entry.position == position]
+                dynamic_lore.pop(position, None)
         head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
         presentation = render_presentation_guidance(play.presentationStyle) + '\n' + tavern_choices_guidance(play, ticket[0])
         state = []

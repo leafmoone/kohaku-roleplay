@@ -241,6 +241,13 @@ export const CharacterSheetView = {
             >
               {{ t('sheetEphemeralBadge') }}
             </span>
+            <span
+              v-if="props.actor?.retired"
+              class="ktrp-chip"
+              :data-testid="props.testIdPrefix + '-retired-badge'"
+            >
+              {{ t('novelCastRetiredBadge') }}
+            </span>
           </div>
           <p v-if="props.actor?.persona" class="ktrp-muted ktrp-pre" :data-testid="props.testIdPrefix + '-persona'">
             {{ props.actor.persona }}

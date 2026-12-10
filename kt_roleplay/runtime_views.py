@@ -17,6 +17,7 @@ from .memory_tables_session import memory_view
 from .module_linker import RETRYABLE_MODULE_ISSUES
 from .mvu_session import mvu_view
 from .novel_media import media_pool
+from .novel_reader import can_continue_chapter
 from .novel_revision import revision_view
 from .panels import public_panels
 from .play_controls import recent_dice
@@ -32,7 +33,7 @@ from .script_session import approved
 from .tavern_media import scene_image
 from .tavern_opening import SCRIPT_CLOCK_UNAVAILABLE
 from .tavern_state import Arguments, TavernSession
-from .tavern_turns import completed_turns, has_completed_reply
+from .tavern_turns import completed_turns, greeting_turn, has_completed_reply
 from .telemetry import legacy_lore_view, summary
 
 if TYPE_CHECKING:
@@ -62,14 +63,15 @@ def idle_tavern(runtime_active: bool, binding: PluginContext | None) -> bool:
     return bool(runtime_active and agent and agent.is_running and not agent.paused and not agent.is_processing)
 
 
-def tavern_actions(binding: PluginContext, view: dict[int, int]) -> tuple[bool, list[int]]:
+def tavern_actions(binding: PluginContext, view: dict[int, int], opening_id: str | None) -> tuple[bool, list[int], int | None]:
     agent, controller, store = binding.host_agent, binding.controller, binding.session_store
     if agent is None or controller is None or store is None:
-        return False, []
+        return False, [], None
     events = store.get_events(agent.config.name)
     replay = replay_conversation(events, branch_view=view)
     last = replay[-1] if replay else {}
-    return has_completed_reply(last), [turn.index for turn in completed_turns(events, view, None) if turn.is_player_turn]
+    turns = [turn.index for turn in completed_turns(events, view, None) if turn.is_player_turn]
+    return has_completed_reply(last), turns, greeting_turn(events, view, opening_id) if not turns else None
 
 
 def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
@@ -77,8 +79,10 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         view = plugin.novel.view(plugin.binding)
         if plugin.mode == "novel" and view["active"]:
             view["mediaPool"] = media_pool(plugin.binding, plugin.novel.members(plugin.binding))
-            view["revision"] = revision_view(plugin, plugin.story(), bool(view["isProcessing"]))
-            view.update(controls_view(plugin, plugin.story()))
+            story = plugin.story()
+            view.update(revision_view(plugin, story, bool(view['isProcessing'])))
+            view['canContinueChapter'] = can_continue_chapter(plugin, story)
+            view.update(controls_view(plugin, story))
             settings = plugin.novel.settings(plugin.binding)
             preset, _ = plugin.novel.preset_state(plugin.binding)
             rules = display_rules(settings.display_regex_rules, preset)
@@ -92,7 +96,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
                     if display != raw:
                         chapter['displayProse'] = display
         elif plugin.mode == 'novel':
-            view.update(preset=None, presetRevision=0, applyDisplayRegex=True, displayRegexCount=0,
+            view.update(canContinueChapter=False, branchOverview=[], preset=None, presetRevision=0, applyDisplayRegex=True, displayRegexCount=0,
                         presentationStyle='interactive', playerPersonaId=None)
         return view
     record = plugin._record()
@@ -100,7 +104,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         return {"mode": plugin.mode, "active": False, **({'preset': None, 'presetRevision': 0,
             'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None,
             'presentationStyle': 'interactive', 'playerPersonaId': None,
-            'canContinue': False, 'canSwipe': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
+            'canContinue': False, 'canSwipe': False, 'greetingCount': 0, 'canSwipeGreeting': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
     if plugin.mode == "persona":
         return {"mode": plugin.mode, "active": True, **Attach.model_validate(record).model_dump()}
     play = TavernSession.model_validate(record)
@@ -118,9 +122,11 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             "media": media_summary(play.media), "mediaIssues": play.media_issues,
             'legacyPlugins': play.legacy_plugins}
     binding = plugin.binding
-    can_continue, swipe_turns = (tavern_actions(binding, selected_branch_view(binding.host_agent))
-                                 if binding and idle_tavern(plugin._runtime_active, binding) else (False, []))
-    view.update(canContinue=can_continue, canSwipe=bool(swipe_turns))
+    count = 1 + len(play.card.alternate_greetings)
+    can_continue, swipe_turns, opening = (tavern_actions(binding, selected_branch_view(binding.host_agent), play.openingId if count > 1 else None)
+                                          if binding and idle_tavern(plugin._runtime_active, binding) else (False, [], None))
+    view.update(canContinue=can_continue, canSwipe=bool(swipe_turns), greetingCount=count,
+                canSwipeGreeting=opening is not None and plugin._opening_id is None)
     if play.web_panel and play.web_panel_ready:
         panel_view: dict[str, object] = {'title': play.web_panel.title, 'readOnly': not plugin._runtime_active}
         if play.legacy_opening_web is not None:

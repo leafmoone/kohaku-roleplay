@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 from .cards import CardFields
 from .cast import NovelSettings, WorldbookSnapshot
-from .lore import active_entries
+from .lore import LoreContext, active_entries
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
@@ -40,12 +40,15 @@ async def novel_lore(
         first_mes="",
         mes_example="",
     )
+    ctx = LoreContext(voice.name, (), {'description': narrator.description if narrator else '',
+        'personality': narrator.personality if narrator else '', 'scenario': settings.premise,
+        'persona': settings.playerPersona}, 'normal')
     templates = list(
         dict.fromkeys(
             entry.content
             for row in books
             for entry in row.book.entries
-            if entry.enabled and entry.content_template
+            if entry.enabled and entry.content_template and entry.eligible(ctx)
         )
     )
     rendered, failures = (
@@ -71,7 +74,7 @@ async def novel_lore(
             history,
             rendered_cost,
             remaining,
-            regex_budget=regex_budget,
+            regex_budget=regex_budget, lore_context=ctx,
             rendered_templates=rendered,
             trace=trace.entries if trace is not None else None,
             source=row.name,
@@ -79,12 +82,10 @@ async def novel_lore(
         )
         selected.extend(chosen)
         remaining -= (
-            sum(e["tokens"] for e in trace.entries[start:])
+            sum(e['tokens'] for e in trace.entries[start:] if not e['ignoreBudget'])
             if trace is not None
-            else sum(rendered_cost(entry.content) for entry in chosen)
+            else sum(rendered_cost(entry.content) for entry in chosen if not entry.ignore_budget)
         )
-        if remaining <= 0:
-            break
     depths = depth_lore(selected)
     ordered = [entry for entry in selected if entry.position != 'at_depth']
     if depth_entries is None:

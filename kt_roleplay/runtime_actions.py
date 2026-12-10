@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from kohakuterrarium.core.conversation.continuation import (
     normalize_branch_view,
+    persist_branch_view,
     selected_branch_view,
 )
 from kohakuterrarium.errors import AgentNotRunningError, ConflictError
@@ -17,6 +18,7 @@ from kohakuterrarium.modules.output.event import OutputEvent
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError, OwnerForbiddenError
 from kohakuterrarium.parsing import is_action_event, parse_full
+from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
 from pydantic import Field, ValidationError
 
 from .card_scripts import MAX_MESSAGE_SNIPPET, script_fingerprint
@@ -82,7 +84,7 @@ from .tavern_opening import (
     resolve_tavern_player,
 )
 from .tavern_state import Arguments, Play, PresentationSelection, TavernSession
-from .tavern_turns import CONTINUE_INPUT
+from .tavern_turns import CONTINUE_INPUT, greeting_turn
 from .tavern_web import WEB_ACTIONS, call_web_panel
 from .worldbook import read_worldbook
 from .worldbook_library import WorldbookNotFound, snapshot_detail, worldbook_for_play
@@ -128,7 +130,7 @@ async def tavern_continue_or_swipe(plugin: RoleplayPlugin, binding: PluginContex
     view = normalize_branch_view(request.branchView)
     if view is None:
         view = selected_branch_view(agent)
-    can_continue, turns = tavern_actions(binding, view)
+    can_continue, turns, _ = tavern_actions(binding, view, None)
     if isinstance(request, TavernSwipe):
         if not turns:
             raise OwnerArgumentError('Swipe needs a completed player turn; the opening greeting alone cannot be swiped')
@@ -228,6 +230,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
     # A stopped graph may expose saved state, not a model turn, script, or external panel action.
     if not plugin._runtime_active and action not in {
         'start_tavern', 'resume_scene', 'cards', 'detail', 'portrait', 'media', 'novel_worldbook_detail',
+        'bind_novel_worldbook', 'unbind_novel_worldbook',
         'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
         'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget',
         'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
@@ -466,7 +469,9 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
                     prepared_preset = await to_thread(preset_for_session, library_dir(), key)
             check_opening_target()
             play = play.model_copy(update={'preset': prepared_preset, 'preset_revision': prepared_preset.revision if prepared_preset else 0})
-            await complete_opening(plugin, play, enable_scripts, ticket)
+            await complete_opening(plugin, play, enable_scripts, ticket, None)
+        elif action == 'swipe_greeting' and plugin.mode == 'tavern':
+            await swipe_greeting(plugin, args)
         elif action in ("set_worldbook", "bind_library_worldbook") and plugin.mode == "tavern" and (record := plugin._record()) is not None:
             book_ref = None
             if action == "set_worldbook":
@@ -522,9 +527,53 @@ def set_tavern_presentation(plugin: RoleplayPlugin, action: str, args: dict[str,
         key = 'enableChatStatusWidget' if action == 'set_chat_status_widget' else 'enableStoryChoices'
         update = {key: StoryChoicesToggle.model_validate(args).enabled}
     plugin._save({**record, **update})
+    if update.get('enableChatStatusWidget') is False or update.get('presentationStyle') == 'prose':
+        plugin.stop_status_listener()
 
 
-async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_scripts: bool, ticket) -> None:
+async def swipe_greeting(plugin: RoleplayPlugin, args: dict[str, object]) -> None:
+    binding = plugin.binding
+    previous = plugin._record()
+    if not binding or not idle_tavern(plugin._runtime_active, binding) or not previous or plugin._opening_id:
+        raise OwnerArgumentError('Greeting swipe requires a live idle tavern')
+    play = TavernSession.model_validate(previous)
+    count = len(play.card.alternate_greetings) + 1
+    agent, store = binding.host_agent, binding.session_store
+    ticket = plugin.require_runtime()
+
+    def check_target() -> None:
+        plugin.require_runtime(ticket)
+        if (agent is None or store is None or count < 2 or agent.is_processing or agent.paused
+                or not agent.is_running or plugin._record() != previous or plugin._opening_id
+                or greeting_turn(store.get_events(agent.config.name), selected_branch_view(agent), play.openingId) is None):
+            raise OwnerArgumentError('Only a branched opening with alternate greetings and no player turns can be swiped')
+
+    check_target()
+    if set(args) == {'direction'} and args['direction'] in ('next', 'prev'):
+        index = (play.greetingIndex + (1 if args['direction'] == 'next' else -1)) % count
+    elif set(args) == {'index'} and type(args['index']) is int and 0 <= args['index'] < count:
+        index = args['index']
+    else:
+        raise OwnerArgumentError('Choose next, prev, or a valid greeting index')
+    if index == play.greetingIndex:
+        return
+    card = await to_thread(get_card, library_dir(), play.cardId, with_scripts=True)
+    check_target()
+    # Use the session's player, card text, permissions and worldbook, not current library defaults.
+    choice = Play(cardId=play.cardId, greetingIndex=index, enableCardScripts=bool(play.script_state.approved),
+                  enableOpeningModules=False)
+    fresh, scripts = await prepare_tavern_opening(
+        library_dir(), choice, card.model_copy(update={'fields': play.card, 'scripts': play.scripts}),
+        prepared_worldbook=(play.worldbookRef, play.worldbook), player_snapshot=(play.player, play.personaId),
+        has_script_clock=lambda: plugin._script_turn_index() is not None, ensure_current=check_target)
+    check_target()
+    update = {key: getattr(fresh, key) for key in ('greeting', 'greetingIndex', 'mvu', 'mvu_legacy', 'script_state',
+              'web_panel', 'web_panel_issue', 'legacy_opening_web')}
+    update.update(legacy_reply_web=None, lore_activation={})
+    await complete_opening(plugin, play.model_copy(update=update), scripts, ticket, previous)
+
+
+async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_scripts: bool, ticket, previous: dict | None) -> None:
     # Stage locally: no saved card, script receipt, or panel is published before the opening commits.
     opening_id = plugin._opening_id = uuid4().hex
     try:
@@ -538,9 +587,9 @@ async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_s
         if play.greeting and play.legacy_opening_web and play.mvu:
             changes['legacy_opening_web'] = play.legacy_opening_web.model_copy(update={'values': play.mvu.values})
         play = play.model_copy(update=changes)
-        check_unpublished_opening(plugin, play, ticket)
-        if play.greeting:
-            await plugin.publish_opening(play.greeting, opening=play)
+        check_unpublished_opening(plugin, play, ticket, previous)
+        if play.greeting or play.card.alternate_greetings:
+            await _publish_opening(plugin, play.greeting, play, previous)
         else:
             plugin._save(play.model_dump())
     finally:
@@ -548,10 +597,10 @@ async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_s
             plugin._opening_id = None
 
 
-def check_unpublished_opening(plugin: RoleplayPlugin, play: TavernSession, ticket) -> None:
+def check_unpublished_opening(plugin: RoleplayPlugin, play: TavernSession, ticket, previous: dict | None) -> None:
     binding, _, _ = plugin.require_runtime(ticket)
     agent = binding.host_agent
-    if (agent is None or plugin._opening_id != play.openingId or plugin._record() is not None or not agent.is_running
+    if (agent is None or plugin._opening_id != play.openingId or plugin._record() != previous or not agent.is_running
             or agent.paused or agent.is_processing):
         raise OwnerArgumentError('The session changed before its opening could be published')
 
@@ -576,6 +625,10 @@ async def tavern_scene_image(plugin: RoleplayPlugin, opening: TavernSession | No
 
 
 async def publish_opening(plugin: RoleplayPlugin, text: str, *, opening: TavernSession | None) -> None:
+    await _publish_opening(plugin, text, opening, None)
+
+
+async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSession | None, previous: dict | None) -> None:
     binding = plugin.binding
     if not plugin._runtime_active or binding is None or binding.controller is None:
         raise OwnerArgumentError("Publishing requires a live controller")
@@ -591,12 +644,27 @@ async def publish_opening(plugin: RoleplayPlugin, text: str, *, opening: TavernS
     # Persist the opening first, then refresh attached chats as already idle.
     from kohakuterrarium.studio.attach._event_stream import StreamOutput
 
+    if opening is not None and agent is not None and store is not None:
+        check_unpublished_opening(plugin, opening, ticket, previous)
+        if previous is not None:
+            turn = greeting_turn(store.get_events(agent.config.name), selected_branch_view(agent), previous['openingId'])
+            if turn is None:
+                raise OwnerArgumentError('The opening branch is no longer eligible for a swipe')
+            branch = max(agent._branch_id, store.max_branch_id(agent.config.name, turn)) + 1
+            await agent.rewind_to(0)
+            check_unpublished_opening(plugin, opening, ticket, previous)
+            agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, branch, []
+            plugin.stop_status_listener()
+            plugin._web_panel_scope = uuid4().hex
+        elif agent._turn_index == 0 and agent._branch_id == 0:
+            agent._turn_index, agent._branch_id, agent._parent_branch_path = 1, 1, []
+        opening = opening.model_copy(update={'openingTurn': agent._turn_index})
     await binding.emit(OutputEvent(type="assistant_round_start"))
     if not plugin._runtime_active or plugin.binding is not binding:
         raise OwnerArgumentError('The session changed before publishing its message')
     sink = history or binding
     if opening is not None:
-        check_unpublished_opening(plugin, opening, ticket)
+        check_unpublished_opening(plugin, opening, ticket, previous)
         if history is None or store is None:
             raise OwnerArgumentError('Publishing a tavern opening requires persistent history')
         plugin._publishing_opening = True
@@ -605,7 +673,7 @@ async def publish_opening(plugin: RoleplayPlugin, text: str, *, opening: TavernS
             # Acknowledging an accepted history write belongs to its store, even if the runtime just stopped.
             owner = plugin.binding
             if (not owner or owner.host_agent is not agent or owner.agent_name != binding.agent_name
-                    or owner.session_store is not store or plugin._record() is not None):
+                    or owner.session_store is not store or plugin._record() != previous):
                 raise OwnerArgumentError('The opening was delivered but its original session is no longer available')
             plugin._save(opening.model_dump())
             message = controller.conversation.append('assistant', text, metadata={'roleplayOpeningId': opening.openingId})
@@ -631,6 +699,9 @@ async def publish_opening(plugin: RoleplayPlugin, text: str, *, opening: TavernS
     await history.drain()
     plugin.require_runtime(ticket)
     if agent is not None and not agent.is_processing:
+        if opening and opening.openingTurn and store is not None:
+            persist_branch_view(store, agent.config.name, {opening.openingTurn: agent._branch_id})
+            save_agent_snapshot(store, agent.config.name, agent, controller.conversation.snapshot_messages())
         for output in agent.output_router._secondary_outputs:
             if isinstance(output, StreamOutput):
                 output._put({"type": "idle"})
@@ -711,7 +782,7 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
         if latest.get('display_regex_rules') or (latest.get('preset') or {}).get('regexRules'):
             plugin.ui_emit('state', plugin.ui_state())
         visible = rewritten if rewritten and isinstance(message.content, str) else response
-        await emit_chat_status(binding, TavernSession.model_validate(latest), visible, plugin._script_turn_index())
+        await emit_chat_status(plugin, binding, TavernSession.model_validate(latest), visible, plugin._script_turn_index())
     # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
     if (
         rewritten

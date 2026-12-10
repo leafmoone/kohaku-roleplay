@@ -11,18 +11,17 @@ from .lore_regex import is_regex_key, valid_regex_key
 from .lore_templates import compile_template, is_template
 
 _POSITIONS: dict[int, LorePosition] = {
-    0: "before_char", 1: "after_char", 2: "before_notes", 3: "after_notes", 4: "at_depth", 7: "outlet",
+    0: "before_char", 1: "after_char", 2: "before_notes", 3: "after_notes", 4: "at_depth",
+    5: 'before_em', 6: 'after_em', 7: "outlet",
 }
 _LOGIC: dict[int, SecondaryLogic] = {0: "and_any", 1: "not_all", 2: "not_any", 3: "and_all"}
 _SCRIPT_CONTENT = re.compile(r"<\s*(?:script|iframe)\b", re.IGNORECASE)
-_UNSUPPORTED_TRIGGERS = (
-    "vectorized", "ignoreBudget", "ignore_budget",
-    "characterFilter", "character_filter", "automationId", "automation_id", "triggers",
-    "matchCharacterDepthPrompt", "matchCharacterDescription", "matchCharacterPersonality",
-    "matchCreatorNotes", "matchPersonaDescription", "matchScenario",
-    "match_character_depth_prompt", "match_character_description", "match_character_personality",
-    "match_creator_notes", "match_persona_description", "match_scenario",
-)
+_UNSUPPORTED_TRIGGERS = ('automationId', 'automation_id')
+_MATCH_FIELDS = {
+    'CharacterDescription': 'description', 'CharacterPersonality': 'personality',
+    'Scenario': 'scenario', 'PersonaDescription': 'persona', 'CreatorNotes': 'creator_notes',
+    'CharacterDepthPrompt': 'depth_prompt',
+}
 
 
 class _SkippedEntry(Exception):
@@ -80,10 +79,16 @@ def _read_entry(item: object, *, standalone: bool) -> LoreEntry:
         logic = "and_any"
     if standalone and type(item.get("disable", False)) is not bool:
         raise _SkippedEntry("invalid_entry")
+    scope = fields.get('characterFilter', fields.get('character_filter')) or {}
+    match_fields = [target for name, target in _MATCH_FIELDS.items()
+                    if fields.get('match' + name, fields.get('match' + re.sub(r'([A-Z])', r'_\1', name).lower())) is True]
     order = item.get("order" if standalone else "insertion_order", 100)
     try:
         return LoreEntry.model_validate({
             "keys": keys, "secondary_keys": secondary, "content": text, "content_template": template,
+            'ignore_budget': fields.get('ignoreBudget', fields.get('ignore_budget', False)),
+            'character_filter': {'names': scope} if isinstance(scope, list) else scope,
+            'triggers': fields.get('triggers') or [], 'match_fields': match_fields,
             "position": position, "outlet_name": outlet.strip(),
             "enabled": not item.get("disable", False) if standalone else item.get("enabled"),
             "insertion_order": order,

@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from random import random
 from typing import Literal, TypedDict
 
@@ -11,7 +12,22 @@ from .lore_regex import MatchBudget, is_regex_key
 from .lore_timing import LoreTiming
 
 SecondaryLogic = Literal["and_any", "not_all", "not_any", "and_all"]
-LorePosition = Literal["before_char", "after_char", "before_notes", "after_notes", "at_depth", "outlet"]
+LorePosition = Literal["before_char", "after_char", "before_notes", "after_notes", "at_depth", "before_em", "after_em", "outlet"]
+
+
+@dataclass(frozen=True)
+class LoreContext:
+    name: str
+    tags: Sequence[str]
+    fields: Mapping[str, str]
+    trigger: str
+
+
+class CharacterFilter(BaseModel):
+    model_config = ConfigDict(strict=True)
+    isExclude: bool = False
+    names: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
 
 
 class LoreEntry(BaseModel):
@@ -31,7 +47,11 @@ class LoreEntry(BaseModel):
     match_whole_words: bool = False
     scan_depth: int | None = Field(default=None, ge=0)
     priority: int = 0
-    position: str = "after_char"
+    position: LorePosition = 'after_char'
+    ignore_budget: bool = False
+    character_filter: CharacterFilter = Field(default_factory=CharacterFilter)
+    triggers: list[str] = Field(default_factory=list)
+    match_fields: list[str] = Field(default_factory=list)
     depth: int = Field(default=4, ge=0)
     exclude_recursion: bool = False
     prevent_recursion: bool = False
@@ -45,6 +65,18 @@ class LoreEntry(BaseModel):
     sticky_messages: int = Field(default=0, ge=0)
     cooldown_messages: int = Field(default=0, ge=0)
     outlet_name: str = Field(default="", max_length=120, pattern=r"^[^{}\r\n]*$")
+
+    def eligible(self, ctx: LoreContext) -> bool:
+        if self.triggers and ctx.trigger not in self.triggers:
+            return False
+        scope = self.character_filter
+        if not scope.names and not scope.tags:
+            return True
+        matched = ctx.name in scope.names or not set(scope.tags).isdisjoint(ctx.tags)
+        return matched != scope.isExclude
+
+    def scan_input(self, text: str, ctx: LoreContext) -> str:
+        return '\n'.join([text, *(ctx.fields[k] for k in self.match_fields if ctx.fields.get(k))]) if self.match_fields else text
 
     def matches(self, text: str) -> bool:
         try:
@@ -137,7 +169,8 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                    outlets: frozenset[str] = frozenset(), timing: LoreTiming | None = None,
                    rendered_templates: Mapping[str, str] | None = None, trace: list[dict] | None = None,
                    source: str = 'lore', head_ids: frozenset[int] = frozenset(),
-                   base_matches: BaseMatches | None = None) -> list[LoreEntry]:
+                   base_matches: BaseMatches | None = None, lore_context: LoreContext | None = None) -> list[LoreEntry]:
+    ctx = lore_context or LoreContext('', (), {}, 'normal')
     if regex_budget is None:
         regex_budget = MatchBudget()
     budget = min(book.token_budget, allowance)
@@ -151,7 +184,7 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
     rendered = rendered_templates or {}
     # Keep snapshot indexes stable for timers, even when conditional content is absent.
     ready = ((index, entry.model_copy(update={'content': rendered[entry.content]}) if entry.content_template else entry)
-             for index, entry in enumerate(book.entries) if not entry.content_template or entry.content in rendered)
+             for index, entry in enumerate(book.entries) if entry.eligible(ctx) and (not entry.content_template or entry.content in rendered))
     ordered = sorted(ready, key=lambda row: -row[1].priority)
     memberships = {index: set(entry.group.split(',')) if entry.group else set() for index, entry in ordered}
     effects = {index: timing.status(index, entry.sticky_messages, entry.cooldown_messages)
@@ -193,7 +226,7 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                     score, keys = base_matches[index]
                 else:
                     keys = [] if trace is not None else None
-                    score = entry.match_score(visible, regex_budget, matched_keys=keys)
+                    score = entry.match_score(entry.scan_input(visible, ctx), regex_budget, matched_keys=keys)
                 if keys:
                     matched[index] = keys
             except TimeoutError:
@@ -245,11 +278,12 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 blocked.add(index)
                 continue
             size = cost(entry.content)
-            if size <= budget:
+            if entry.ignore_budget or size <= budget:
                 chosen.append(entry)
                 selected.add(index)
                 accepted_groups.update(memberships[index])
-                budget -= size
+                if not entry.ignore_budget:
+                    budget -= size
                 if timing is not None:
                     timing.activate(index, entry.sticky_messages, entry.cooldown_messages)
                 if trace is not None:
@@ -266,13 +300,13 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                             "matchedKeys": matched.get(index, []) if trigger in ("keyword", "recursive") else [],
                             "stickyRemaining": max(0, entry.sticky_messages - age) if timing else 0,
                             "cooldownRemaining": entry.cooldown_messages if timing else 0,
-                            "tokens": size,
+                            "tokens": size, 'ignoreBudget': entry.ignore_budget,
                             "layer": "head" if id(entry) in head_ids else "tail",
                         }
                     )
                 if not entry.prevent_recursion and entry.content:
                     added.append(entry.content)
-        if not added or not budget:
+        if not added:
             break
         recursive_text.extend(added)
     return sorted(chosen, key=lambda item: item.insertion_order)

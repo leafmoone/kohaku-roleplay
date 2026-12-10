@@ -153,6 +153,8 @@ class RoleplayPlugin(BasePlugin):
         self._note_ticket: tuple | None = None
         self._prompt_epoch = object()
         self._dice_in_flight: set[str] = set()
+        self._status_listener: Task | None = None
+        self._status_turn: Task | None = None
         self._memory_inflight = None
         self._memory_archive_lock = Lock()
         self._novel_memory_forks: set[tuple] = set()
@@ -176,6 +178,8 @@ class RoleplayPlugin(BasePlugin):
 
     @binding.setter
     def binding(self, context: PluginContext | None) -> None:
+        if self._active_binding is not context:
+            self._detach_status_actions()
         self._active_binding = context
         self._dormant_binding = None
         self._bound_store = context.session_store if context is not None else None
@@ -192,7 +196,19 @@ class RoleplayPlugin(BasePlugin):
             raise PluginBlockError('The roleplay runtime changed during this operation')
         return binding, store, self._prompt_epoch
 
+    def stop_status_listener(self) -> None:
+        if self._status_listener is not None:
+            self._status_listener.cancel()
+            self._status_listener = None
+
+    def _detach_status_actions(self) -> None:
+        self.stop_status_listener()
+        if self._status_turn is not None:
+            self._status_turn.cancel()
+            self._status_turn = None
+
     def _clear_request_state(self):
+        self._detach_status_actions()
         self._prompt_epoch = object()
         for task in self._memory_tasks:
             task.cancel()
@@ -629,7 +645,8 @@ class RoleplayPlugin(BasePlugin):
                     "rp_dispatch_scene",
                     "rp_list_library_cards",
                     "rp_spawn_cast_from_card",
-                    "rp_create_cast_character",
+                    "rp_create_cast_character", "rp_retire_cast_character",
+                    "rp_bind_novel_worldbook", "rp_unbind_novel_worldbook",
                     "rp_roll_dice",
                     "rp_update_objective", "rp_update_memory_table",
                 }
@@ -663,7 +680,8 @@ class RoleplayPlugin(BasePlugin):
                     "rp_dispatch_scene",
                     "rp_list_library_cards",
                     "rp_spawn_cast_from_card",
-                    "rp_create_cast_character",
+                    "rp_create_cast_character", "rp_retire_cast_character",
+                    "rp_bind_novel_worldbook", "rp_unbind_novel_worldbook",
                 }
             elif rewrite.mode == "full_rerun":
                 allowed |= {"rp_dispatch_scene"}
@@ -779,7 +797,7 @@ class RoleplayPlugin(BasePlugin):
         assert settled.mvu is not None
         settled = settled.model_copy(update={'mvu': settled.mvu.model_copy(update={'settled_turn': turn})})
         legacy = play.legacy_opening_web
-        if legacy and legacy.counter and play.mvu and settled.mvu and self._script_turn_index() == 0:
+        if legacy and legacy.counter and play.mvu and settled.mvu and self._script_turn_index() == play.openingTurn:
             # Integer eligibility is stricter than Python's numeric equality (35 == 35.0).
             old, new = play.mvu.values, settled.mvu.values
             if old != new or legacy.counter.current(old) != legacy.counter.current(new):
@@ -812,7 +830,7 @@ class RoleplayPlugin(BasePlugin):
     def _opening_counter_value(self, play: TavernSession) -> int | None:
         legacy = play.legacy_opening_web
         agent = self.binding.host_agent if self.binding else None
-        if (not self._runtime_active or not agent or agent.is_processing or self._script_turn_index() != 0 or not play.openingSent
+        if (not self._runtime_active or not agent or agent.is_processing or self._script_turn_index() != play.openingTurn or not play.openingSent
                 or not play.web_panel_ready or not play.mvu or not legacy or not legacy.mvu_read_enabled
                 or not legacy.counter or legacy.counter.public_id() not in play.mvu_public):
             return None

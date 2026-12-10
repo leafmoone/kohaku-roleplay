@@ -56,6 +56,7 @@ class CastMember(BaseModel):
     cardId: str
     card: CardFields
     hasPortrait: bool
+    retired: bool = False
     portrait_rules: list[PortraitRule] = Field(default_factory=list)
     state_fields: list[StateField] = Field(default_factory=list)
     media: list[CardMedia] = Field(default_factory=list)
@@ -213,7 +214,7 @@ class NovelBinding:
             raise OwnerArgumentError("The novel requires a persistent KT session")
         record = binding.get_state("novel")
         members = self.members(binding)
-        story = Story.model_validate(record) if record is not None else Story(cast=[m.actor for m in members])
+        story = Story.model_validate(record) if record is not None else Story(cast=[m.actor for m in members if not m.retired])
         if any(member.actor not in story.sheets for member in members):
             seeded = {m.actor: sheet_from_fields(m.state_fields, story.card_values.get(m.actor, {})) for m in members if m.actor not in story.sheets}
             story = story.model_copy(update={"sheets": {**seeded, **story.sheets}})
@@ -294,8 +295,9 @@ class NovelBinding:
             return instruction + "Current character state (reference only): " + json.dumps({
                 "memory": npc_memory(binding).model_dump(), "sheet": npc_sheet(binding).model_dump()}, ensure_ascii=False)
         story, settings = self.story(binding), self.settings(binding)
-        members = self.members(binding)
-        initial = set(settings.initialActors) if settings.initialActors else {member.actor for member in members}
+        roster = self.members(binding)
+        members = [member for member in roster if not member.retired]
+        initial = set(settings.initialActors) if settings.initialActors else {member.actor for member in roster}
         cast_state = {}
         for member in members:
             actor = member.actor
@@ -309,6 +311,8 @@ class NovelBinding:
                                            "reports": {actor: scene.reports[actor].model_dump() for actor in sorted(scene.reports)},
                                            "waiting": sorted(scene.cues.keys() - scene.reports.keys())}
         live = {"lastCompleted": story.completed, "pending": phase, "facts": story.facts, "castState": cast_state}
+        if retired := [member.actor for member in roster if member.retired]:
+            live['retiredCast'] = retired
         if joined := {member.actor: cast_material(member) for member in members if member.actor not in initial}:
             live["joinedCast"] = joined
         if settings.playerMode != "director":
@@ -341,7 +345,7 @@ class NovelBinding:
             values = story.card_values.get(member.actor, {})
             selected = chosen_key(member.portrait_rules, member.state_fields, values)
             sheet = story.sheets[member.actor]
-            cast.append({"actor": member.actor, "name": member.card.name, "cardId": member.cardId, "ephemeral": not member.cardId,
+            cast.append({"actor": member.actor, "name": member.card.name, "cardId": member.cardId, "retired": member.retired, "ephemeral": not member.cardId,
                          "hasPortrait": bool(member.hasPortrait or selected or member.customPortraitUrl), "portraitKey": selected,
                          "customPortraitUrl": member.customPortraitUrl, "visibleStatus": story.visible_status.get(member.actor, {}),
                          "stateFields": public_fields(member.state_fields, values), "sheet": filter_sheet(sheet, "public").model_dump(),
@@ -370,5 +374,13 @@ class NovelBinding:
     def tools(self, host) -> list[BaseTool]:
         if self.actor:
             return [ReportScene()]
-        from .cast_tools import CreateCast, ListLibraryCards, SpawnCast
-        return [DispatchScene(host), CheckScene(host), CommitScene(host), ListLibraryCards(host), SpawnCast(host), CreateCast(host)]
+        from .cast_tools import (
+            BindNovelWorldbook,
+            CreateCast,
+            ListLibraryCards,
+            RetireCast,
+            SpawnCast,
+            UnbindNovelWorldbook,
+        )
+        return [DispatchScene(host), CheckScene(host), CommitScene(host), ListLibraryCards(host), SpawnCast(host), CreateCast(host),
+                RetireCast(host), BindNovelWorldbook(host), UnbindNovelWorldbook(host)]

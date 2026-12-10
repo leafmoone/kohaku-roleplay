@@ -113,7 +113,7 @@ def _path(path: str) -> list[str]:
     return parts
 
 
-def _json_path(raw: object) -> list[str]:
+def parse_mvu_path(raw: object) -> list[str]:
     if isinstance(raw, list) and all(isinstance(segment, str) for segment in raw):
         path = list(raw)
     elif isinstance(raw, str) and raw.startswith('/'):
@@ -139,7 +139,7 @@ def _json_updates(body: str) -> list[LiteralUpdate]:
     for row in rows:
         if not isinstance(row, dict) or (op := row.get('op')) not in ('set', 'replace', 'add', 'insert', 'remove'):
             raise MvuDataError('Unknown MVU JSON operation')
-        path = _json_path(row.get('path'))
+        path = parse_mvu_path(row.get('path'))
         if op != 'remove' and 'value' not in row:
             raise MvuDataError(f'MVU {op} requires a value')
         values = [] if op == 'remove' else [row['value']]

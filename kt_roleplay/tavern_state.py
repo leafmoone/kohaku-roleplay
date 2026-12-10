@@ -89,6 +89,7 @@ class TavernSession(Arguments):
     presentationStyle: PresentationStyle = 'interactive'
     greeting: str
     greetingIndex: int = 0
+    openingTurn: int = 0
     openingSent: bool = False
     openingId: str | None = None
     enableStoryChoices: bool = True

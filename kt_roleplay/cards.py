@@ -9,7 +9,15 @@ from typing import Literal
 
 from PIL import Image, UnidentifiedImageError
 from PIL.PngImagePlugin import PngImageFile
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 from .card_scripts import CardScript, inspect_card_scripts
 from .card_state import StateField, decode_fields
@@ -56,6 +64,7 @@ class CardFields(BaseModel):
     mes_example: str
     alternate_greetings: list[str] = Field(default_factory=list)
     creator_notes: str = ""
+    depth_prompt: str = Field(default='', validation_alias=AliasChoices('depth_prompt', AliasPath('extensions', 'depth_prompt', 'prompt')))
     creator: str = ""
     tags: list[str] = Field(default_factory=list)
     system_prompt: str = ""

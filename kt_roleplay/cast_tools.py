@@ -6,7 +6,11 @@ from pathlib import Path
 
 from kohakuterrarium.modules.tool.base import ToolContext, ToolResult
 from kohakuterrarium.terrarium.creature.ops import wire_creature_on_engine
-from kohakuterrarium.terrarium.tools.context import resolve_group_context
+from kohakuterrarium.terrarium.tools.context import (
+    compute_group,
+    resolve_group_context,
+    resolve_group_target,
+)
 
 from .cards import CardFields
 from .cast import (
@@ -24,6 +28,16 @@ from .library_view import cards_view
 from .novel import Key, SceneError, Story, StoryModel, sheet_from_fields
 from .paths import library_dir
 from .scene_tools import SceneTool
+from .worldbook_library import worldbook_for_play
+
+
+class Retire(StoryModel):
+    actor: Key
+    reason: str = ''
+
+
+class LibraryBook(StoryModel):
+    book_id: Key
 
 
 class Lookup(StoryModel):
@@ -101,7 +115,7 @@ async def spawn_member(host, context: ToolContext, member: CastMember, book: Wor
         raise SceneError("Only this novel's director can add a cast member")
     graph_id = root.graph_id
     story = host.story()
-    actor = unique_actor_name(member.card.name, taken_actor_names(group) | set(story.cast))
+    actor = unique_actor_name(member.card.name, taken_actor_names(group) | {row.actor for row in host.novel.members(binding)})
     member = member.model_copy(update={"actor": actor})
     story = story.model_copy(update={"cast": [*story.cast, actor], "sheets": {
         **story.sheets, actor: sheet_from_fields(member.state_fields, {}),
@@ -149,7 +163,7 @@ class ListLibraryCards(CastTool):
     async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
         query = Lookup.model_validate(args).query.strip().casefold()
-        used = {m.cardId for m in self.host.novel.members(self.host.binding)}
+        used = {m.cardId for m in self.host.novel.members(self.host.binding) if not m.retired}
         return ToolResult(output=json.dumps({"cards": await to_thread(search_cards, library_dir(), query, used)}, ensure_ascii=False))
 
 
@@ -170,6 +184,90 @@ class SpawnCast(CastTool):
             book = WorldbookSnapshot(id=f"card:{request.card_id}", name=card.fields.name, book=card.lore)
         member = await spawn_member(self.host, context, member, book)
         return ToolResult(output=json.dumps({"actor": member.actor, "name": member.card.name, "cardId": member.cardId}, ensure_ascii=False))
+
+
+class RetireCast(CastTool):
+    tool_id = 'rp_retire_cast_character'
+    tool_description = 'Remove an active NPC from the graph between scenes. Its card and story history remain readable.'
+    arguments = Retire
+
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
+        request = Retire.model_validate(args)
+        host = self.host
+        host.require_open_scene()
+        binding, store, _ = host.require_runtime()
+        group = resolve_group_context(context)
+        root, engine = group.caller, group.engine
+        actor = request.actor
+        if (root.agent is not binding.host_agent or store is None or actor == root.name
+                or actor not in host.story().cast or not any(m.actor == actor and not m.retired for m in host.novel.members(binding))):
+            raise SceneError(f'{actor!r} is not an active NPC of this director')
+        # Native graph operations commit separately. A retry need only finish the remaining steps.
+        if any(node.name == actor for node in compute_group(group).values()):
+            npc = resolve_group_target(group, actor)
+            child = npc.agent.plugins.get_plugin('roleplay')
+            if npc.creature_id == root.creature_id or not child or child.mode != 'npc' or npc.agent.session_store is not store:
+                raise SceneError(f'{actor!r} does not identify an NPC in this novel')
+            source = Path(npc.source_ref).resolve() if npc.source_ref else None
+            await engine.remove_creature(npc.creature_id, split=False)
+            if source and source.parent == (library_dir() / 'recipes').resolve():
+                source.unlink(missing_ok=True)
+        if actor in group.graph.channels:
+            await engine.remove_channel(root.graph_id, actor)
+        if not await engine.checkpoint_graph(root.graph_id):
+            raise SceneError(f'The graph did not checkpoint retirement of {actor!r}; retry after restoring persistence')
+        story = host.novel.story(binding)
+        roster = [m.model_copy(update={'retired': True}) if m.actor == actor else m for m in host.novel.members(binding)]
+        store.state.put_many([(binding._state_key('cast'), [m.model_dump() for m in roster]),
+                              (binding._state_key('novel'), story.model_copy(update={'cast': [a for a in story.cast if a != actor]}).model_dump())])
+        host.ui_emit('state', host.ui_state())
+        return ToolResult(output=json.dumps({'actor': actor, 'retired': True, 'reason': request.reason}, ensure_ascii=False))
+
+
+def library_book(book_id: str) -> WorldbookSnapshot:
+    ref, book = worldbook_for_play(library_dir(), book_id)
+    return WorldbookSnapshot(**ref, book=book)
+
+
+def bind_book(host, snapshot: WorldbookSnapshot) -> None:
+    books = host.novel.worldbooks(host.binding)
+    index = next((i for i, book in enumerate(books) if book.id == snapshot.id), len(books))
+    books[index:index + 1] = [snapshot]
+    host.binding.set_state('novelWorldbooks', [book.model_dump() for book in books])
+
+
+def unbind_book(host, book_id: str) -> None:
+    books = host.novel.worldbooks(host.binding)
+    remaining = [book.model_dump() for book in books if book.id != book_id]
+    if len(remaining) == len(books):
+        raise SceneError(f'Worldbook {book_id!r} is not bound to this novel')
+    host.binding.set_state('novelWorldbooks', remaining)
+
+
+class BindNovelWorldbook(CastTool):
+    tool_id = 'rp_bind_novel_worldbook'
+    tool_description = 'Bind or refresh a library worldbook for subsequent director requests.'
+    arguments = LibraryBook
+
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
+        self.host.require_open_scene()
+        book = library_book(LibraryBook.model_validate(args).book_id)
+        bind_book(self.host, book)
+        self.host.ui_emit('state', self.host.ui_state())
+        return ToolResult(output=json.dumps({'bound': book.id, 'name': book.name}, ensure_ascii=False))
+
+
+class UnbindNovelWorldbook(CastTool):
+    tool_id = 'rp_unbind_novel_worldbook'
+    tool_description = 'Unbind a worldbook from the current novel without modifying its library copy.'
+    arguments = LibraryBook
+
+    async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
+        self.host.require_open_scene()
+        key = LibraryBook.model_validate(args).book_id
+        unbind_book(self.host, key)
+        self.host.ui_emit('state', self.host.ui_state())
+        return ToolResult(output=json.dumps({'unbound': key}, ensure_ascii=False))
 
 
 class CreateCast(CastTool):

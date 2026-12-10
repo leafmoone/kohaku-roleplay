@@ -153,9 +153,11 @@ def render_prose_tavern_head(card, player, notes, lore):
             ("Character", f"{card.name}\n{render(card.description)}"),
             ("Personality", render(card.personality)),
             ("Scenario", render(card.scenario)),
+            ('World Context', '\n\n'.join(lore.get('before_em', []))),
             ("Dialogue Examples", _examples(render(card.mes_example))),
+            ('World Context', '\n\n'.join(lore.get('after_em', []))),
             ("Player", f"{player.name}\n{player.description}"),
-            *_lore_sections(lore),
+            *_lore_sections({k: v for k, v in lore.items() if k not in ('before_em', 'after_em')}),
             ("Session Notes", notes),
         ]
     )

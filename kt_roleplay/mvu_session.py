@@ -47,7 +47,7 @@ def _save(host, play, mvu):
     if (
         legacy
         and legacy.counter
-        and host._script_turn_index() == 0
+        and host._script_turn_index() == play.openingTurn
         and mvu.last_diff is not play.mvu.last_diff
     ):
         updates["legacy_opening_web"] = legacy.model_copy(

@@ -86,7 +86,7 @@ def tavern_outlets(card: CardFields) -> frozenset[str]:
 def is_static_constant_entry(entry: LoreEntry) -> bool:
     return (entry.enabled and entry.constant and not entry.content_template and not entry.delay_messages
             and not entry.delay_until_recursion and not entry.cooldown_messages and not entry.sticky_messages
-            and entry.probability == 100 and not entry.group and entry.position != "at_depth")
+            and not entry.triggers and entry.probability == 100 and not entry.group and entry.position != "at_depth")
 
 
 def static_lore_ids(books: list[LoreBook], outlets: frozenset[str]) -> set[int]:
@@ -112,7 +112,8 @@ def depth_lore(entries: list[LoreEntry]) -> list[LoreEntry]:
 
 def _tavern_lore(entries: list[LoreEntry], card: CardFields, player: Player) -> dict[str, object]:
     keys = {"before_char": "lore_before_character", "after_char": "lore_after_character",
-            "before_notes": "lore_before_notes", "after_notes": "lore_after_notes"}
+            "before_notes": "lore_before_notes", "after_notes": "lore_after_notes",
+            'before_em': 'before_em', 'after_em': 'after_em'}
     groups: dict[str, list[str]] = {}
     for entry in entries:
         if entry.position not in ("outlet", "at_depth"):

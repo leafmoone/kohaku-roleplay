@@ -75,6 +75,7 @@ class ScriptSession:
         if opening is not None and event != 'opening':
             raise CardScriptError('Only opening scripts can operate on an unpublished snapshot')
         binding, store, epoch = self.host.require_runtime()
+        previous = self.host._record() if opening is not None else None
         def current():
             return (self.host._runtime_active and self.host._prompt_epoch is epoch and self.host.binding is binding
                     and binding.session_store is store)
@@ -133,7 +134,7 @@ class ScriptSession:
             if script_id is not None and not handled:
                 raise CardScriptError("The script has no compatible handler for this action")
             latest = self.host._record()
-            if opening is not None and (not current() or latest is not None):
+            if opening is not None and (not current() or latest != previous):
                 raise CardScriptError('The tavern changed before the opening script finished')
             if opening is None and (not current() or latest is None or not same_tavern_inputs(record, latest)):
                 if script_id is not None:

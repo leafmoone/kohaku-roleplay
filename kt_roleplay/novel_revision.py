@@ -1,6 +1,7 @@
 """Latest-scene variants and isolated prose edits for the Novel Reader."""
 
 import json
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
@@ -42,6 +43,7 @@ class SceneVariant(StoryModel):
     mode: Literal["initial", "director_rewrite", "full_rerun", "inline_edit"]
     instruction: str = ""
     story: Story
+    createdAt: str | None = None
 
 
 class RevisionLedger(StoryModel):
@@ -110,15 +112,24 @@ def active_revision(binding) -> ActiveRevision | None:
     return ActiveRevision.model_validate(raw) if raw is not None else None
 
 
-def revision_view(host, story: Story, processing: bool) -> dict[str, object] | None:
+def revision_view(host, story: Story, processing: bool) -> dict[str, object]:
     ledger = ledger_for(host.binding)
     if ledger is None:
-        return None
+        return {'revision': None, 'branchOverview': []}
     ready = not processing and story.pending is None and ledger.sceneNumber == story.completed and active_revision(host.binding) is None
-    return {"sceneNumber": ledger.sceneNumber, "canDirectorRewrite": ready, "canFullRerun": ready,
+    variants = []
+    for i, variant in enumerate(ledger.variants):
+        chapter = next((c for c in reversed(story_chapters(variant.story)) if c.number == ledger.sceneNumber), None)
+        summary = ' '.join(split_choices(chapter.prose)[0].split())[:180] if chapter else ''
+        variants.append({'index': i, 'id': variant.id, 'mode': variant.mode, 'label': (chapter.title if chapter else '') or variant.mode,
+                         'active': i == ledger.activeIndex, 'summary': summary, 'createdAt': variant.createdAt})
+    revision = {"sceneNumber": ledger.sceneNumber, "canDirectorRewrite": ready, "canFullRerun": ready,
             "hasCachedReports": ledger.dispatchedScene is not None, "lastPlayerInput": ledger.lastPlayerInput,
             "activeIndex": ledger.activeIndex, "variantCount": len(ledger.variants),
             "variants": [{"index": i, **variant.model_dump(exclude={"story"})} for i, variant in enumerate(ledger.variants)]}
+    can_switch = bool(host._runtime_active and host.binding.host_agent.is_running and not host.binding.host_agent.paused and ready and len(variants) > 1)
+    return {'revision': revision, 'branchOverview': [{'sceneNumber': ledger.sceneNumber, 'activeIndex': ledger.activeIndex,
+            'canSwitch': can_switch, 'activeVariantId': _active_variant_id(ledger), 'variants': variants}]}
 
 
 def committed_revision(binding, before: Story, final: Story) -> dict[str, object]:
@@ -135,7 +146,7 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
             baseline=baseline.model_copy(update={'memory_tables':MemoryTableStore.model_validate(memory_before)})
         ledger = RevisionLedger(sceneNumber=final.completed, baseline=baseline, lastPlayerInput=binding.get_state(PLAYER_INPUT) or "")
         stored_inputs = {}
-    variant = SceneVariant(id=uuid4().hex, mode=run.mode if run else "initial", instruction=run.instruction if run else "", story=final)
+    variant = SceneVariant(id=uuid4().hex, mode=run.mode if run else "initial", instruction=run.instruction if run else "", story=final, createdAt=datetime.now(UTC).isoformat())
     variants = [*ledger.variants, variant][-6:]
     # Keep the selected variant's proposals paired with the input that produced them.
     inputs = {item.id: stored_inputs[item.id] for item in variants if item.id in stored_inputs}
@@ -165,7 +176,10 @@ def sync_story_to_cast(
     store = binding.session_store
     group = resolve_group_context(binding.host_agent.executor._build_tool_context())
     # A stale editor from the old variant must not match the restored snapshot's revision.
-    revision = max(host.story().memory_tables.revision, target_story.memory_tables.revision) + 1
+    live = host.story()
+    # Selecting a prose revision does not reconfigure the KT creature graph.
+    target_story = target_story.model_copy(update={'cast': live.cast, 'sheets': {**live.sheets, **target_story.sheets}})
+    revision = max(live.memory_tables.revision, target_story.memory_tables.revision) + 1
     target_story = target_story.model_copy(
         update={"memory_tables": target_story.memory_tables.model_copy(update={"revision": revision})}
     )
@@ -380,7 +394,7 @@ def reconcile_interrupted_rewrite(host) -> bool:
     # Manifest adoption can start the director before its cast exists. Defer, never restore only half the cast.
     try:
         group = resolve_group_context(binding.host_agent.executor._build_tool_context())
-        for actor in ledger.variants[ledger.activeIndex].story.cast:
+        for actor in host.story().cast:
             child = resolve_group_target(group, actor).agent.plugins.get_plugin('roleplay')
             if not child or not child.binding or child.binding.session_store is not binding.session_store:
                 return False
