@@ -1457,206 +1457,7 @@ html.dark .ktrp-mvu-bool-pill.is-on {
   gap: 0.25rem;
 }
 
-div.absolute:has(> div > section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"]):has(> div > [data-test="v2-dock"]) {
-  top: 0.75rem;
-  justify-content: space-between;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"] {
-  position: relative;
-  height: auto !important;
-  min-height: 0 !important;
-  max-height: min(38rem, calc(100vh - 7.5rem));
-  width: min(26rem, calc(100vw - 2rem));
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"] > header {
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"] > header:active {
-  cursor: grabbing;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"] > header button {
-  cursor: pointer;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"] > header button.i-carbon-side-panel-open {
-  display: none !important;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-custom-geom="true"] .ktrp-mini-panel {
-  height: 100%;
-  max-height: none;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-interacting="true"],
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-interacting="true"] * {
-  user-select: none !important;
-}
-
-section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-interacting="true"] iframe {
-  pointer-events: none !important;
-}
-
-[data-test="phone-widget-ext:kohaku-roleplay/gameplay"]:not([data-ktrp-expanded="true"]) > section {
-  height: 55dvh !important;
-  max-height: 55dvh !important;
-}
-
-[data-test="phone-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-expanded="true"] > section {
-  height: 92dvh !important;
-  max-height: 92dvh !important;
-}
-
-[data-test="phone-widget-ext:kohaku-roleplay/gameplay"] .ktrp-mini-panel {
-  height: 100%;
-  max-height: none;
-}
-
-.ktrp-mini-panel {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  padding: 0.65rem 0.75rem;
-  max-height: min(35.5rem, calc(100vh - 10rem));
-  overflow-y: auto;
-  color: var(--color-text);
-  font-size: var(--kt-fs-xs, 0.8125rem);
-  box-sizing: border-box;
-}
-
-.ktrp-play-window-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  min-width: 0;
-}
-
-.ktrp-play-move-handle {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 0.15rem 0.35rem;
-  border: 1px dashed var(--color-border);
-  border-radius: 0.35rem;
-  background: var(--color-surface-alt);
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--kt-fs-2xs, 0.72rem);
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-}
-
-.ktrp-play-move-handle:active {
-  cursor: grabbing;
-}
-
-.ktrp-play-move-grip {
-  letter-spacing: 0.08em;
-  font-weight: 700;
-  opacity: 0.75;
-}
-
-.ktrp-play-resize-handle {
-  position: sticky;
-  bottom: 0;
-  align-self: flex-end;
-  width: 1.15rem;
-  height: 1.15rem;
-  margin-top: auto;
-  margin-right: -0.35rem;
-  margin-bottom: -0.25rem;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-muted);
-  cursor: nwse-resize;
-  touch-action: none;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.ktrp-play-resize-handle::after {
-  content: "";
-  display: block;
-  width: 0.65rem;
-  height: 0.65rem;
-  margin: 0.25rem;
-  border-right: 2px solid currentColor;
-  border-bottom: 2px solid currentColor;
-  opacity: 0.7;
-}
-
-.ktrp-mini-head {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-.ktrp-mini-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  min-width: 0;
-}
-
-.ktrp-mini-char-name {
-  font-size: var(--kt-fs-sm, 0.875rem);
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ktrp-mini-section {
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-}
-
-.ktrp-mini-script-group {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-/* Character Sheet & Actor Tabs */
-
-.ktrp-actor-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.ktrp-actor-tab {
-  padding: 0.22rem 0.55rem;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  background: var(--color-bg);
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--kt-fs-2xs, 0.74rem);
-  cursor: pointer;
-}
-
-.ktrp-actor-tab.is-active {
-  border-color: var(--color-accent, var(--color-text));
-  background: var(--color-surface-alt);
-  color: var(--color-text);
-  font-weight: 600;
-}
+/* Character Sheet */
 
 .ktrp-sheet {
   display: flex;
@@ -2400,8 +2201,7 @@ section[data-test="v2-widget-ext:kohaku-roleplay/gameplay"][data-ktrp-interactin
 .ktrp-telemetry-lore-list,
 .ktrp-director-panel,
 .ktrp-director-block,
-.ktrp-objectives-list,
-.ktrp-mini-dice-body {
+.ktrp-objectives-list {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
@@ -2747,44 +2547,6 @@ html.dark .ktrp-dice-crit-pill.is-fail {
   font-size: var(--kt-fs-2xs, 0.72rem);
 }
 
-.ktrp-dice-presets {
-  flex-wrap: wrap;
-}
-
-.ktrp-dice-input-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
-
-.ktrp-dice-dc-input {
-  width: 4.5rem;
-  flex: 0 0 4.5rem;
-}
-
-.ktrp-dice-history {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  padding-top: 0.2rem;
-  border-top: 1px solid var(--color-border);
-}
-
-.ktrp-dice-history-row {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  font-size: var(--kt-fs-2xs, 0.74rem);
-}
-
-.ktrp-dice-history-reason {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Director Note & Stage Objectives */
 
 .ktrp-director-textarea {
@@ -2904,16 +2666,6 @@ html.dark .ktrp-objective-status-pill.is-failed {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
-}
-
-.ktrp-mini-objectives-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
-}
-
-.ktrp-mini-objective-item {
-  font-size: var(--kt-fs-xs, 0.78rem);
 }
 
 /* Phase 3: Structured Memory Tables & Wide Spreadsheet Modal */
@@ -3349,10 +3101,6 @@ html.dark .ktrp-chip--warn {
   margin-top: 0.5rem;
   padding-top: 0.45rem;
   border-top: 1px solid var(--color-border);
-}
-
-.ktrp-mini-preset-drawer {
-  padding-top: 0.25rem;
 }
 
 .ktrp-reader-preset-popover {

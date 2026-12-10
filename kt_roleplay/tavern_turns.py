@@ -11,6 +11,7 @@ CONTINUE_INPUT = ('[OOC: Continue seamlessly from your previous reply without re
                   'and without speaking or acting for the player.]')
 
 
+SPEAKER_SOURCE = 'roleplay:speaker:'
 _SPEAKER_PREFIX = '[OOC: Room speaker — reply strictly in character as '
 _SPEAKER_SUFFIX = ', sharing the scene without speaking or acting for the player.]'
 
@@ -19,7 +20,9 @@ def speaker_input(name: str) -> str:
     return _SPEAKER_PREFIX + name + _SPEAKER_SUFFIX
 
 
-def synthetic_input(text: str) -> bool:
+def synthetic_input(text: str, metadata: dict | None) -> bool:
+    if (metadata or {}).get('roleplayImportedUser'):
+        return False
     return text == CONTINUE_INPUT or (text.startswith(_SPEAKER_PREFIX) and text.endswith(_SPEAKER_SUFFIX))
 
 
@@ -30,7 +33,7 @@ def generation_trigger(binding: PluginContext) -> str:
         return 'swipe'
     history = binding.controller.conversation.get_messages() if binding.controller else ()
     player = next((m for m in reversed(history) if m.role == 'user' and not (m.metadata or {}).get('kind')), None)
-    return 'continue' if player and synthetic_input(player.get_text_content()) else 'normal'
+    return 'continue' if player and synthetic_input(player.get_text_content(), player.metadata) else 'normal'
 
 
 @dataclass(frozen=True)
@@ -40,10 +43,7 @@ class TavernTurn:
     event_id: int
     player: str
     reply: str
-
-    @property
-    def is_player_turn(self) -> bool:
-        return not synthetic_input(self.player)
+    is_player_turn: bool
 
 
 def has_completed_reply(message: dict) -> bool:
@@ -59,7 +59,7 @@ def greeting_turn(events: list[dict], view: dict[int, int], opening_id: str | No
     for event in events:
         if event.get('event_id') not in live:
             continue
-        if event['type'] == 'user_message' and not synthetic_input(canonical_text(event.get('content'))):
+        if event['type'] == 'user_message' and not synthetic_input(canonical_text(event.get('content')), event.get('metadata')):
             return None
         if (event['type'] == 'assistant_message' and event.get('turn_index') and event.get('branch_id')
                 and (event['message'].get('metadata') or {}).get('roleplayOpeningId') == opening_id):
@@ -69,7 +69,7 @@ def greeting_turn(events: list[dict], view: dict[int, int], opening_id: str | No
 
 def completed_turns(events: list[dict], view: dict[int, int], pending: tuple[int, int, str] | None) -> list[TavernTurn]:
     live = select_live_event_ids(events, branch_view=view)
-    players: dict[tuple[int, int], tuple[int, str]] = {}
+    players: dict[tuple[int, int], tuple[int, str, bool]] = {}
     replies: dict[tuple[int, int], str] = {}
     for row in events:
         turn, branch = row.get('turn_index'), row.get('branch_id')
@@ -78,11 +78,12 @@ def completed_turns(events: list[dict], view: dict[int, int], pending: tuple[int
             continue
         key = (turn, branch)
         if row.get('type') == 'user_message':
-            players.setdefault(key, (event_id, canonical_text(row.get('content'))))
+            text = canonical_text(row.get('content'))
+            players.setdefault(key, (event_id, text, not synthetic_input(text, row.get('metadata'))))
         elif row.get('type') == 'assistant_message' and has_completed_reply(message := row.get('message') or {}):
             replies[key] = canonical_text(message['content'])
     if pending is not None:
         turn, branch, reply = pending
         replies[turn, branch] = reply
-    return [TavernTurn(turn, branch, event_id, player, replies[turn, branch])
-            for (turn, branch), (event_id, player) in sorted(players.items()) if (turn, branch) in replies]
+    return [TavernTurn(turn, branch, event_id, player, replies[turn, branch], is_player)
+            for (turn, branch), (event_id, player, is_player) in sorted(players.items()) if (turn, branch) in replies]

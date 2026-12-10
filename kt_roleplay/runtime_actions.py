@@ -85,7 +85,7 @@ from .tavern_state import (
     TavernGuest,
     TavernSession,
 )
-from .tavern_turns import CONTINUE_INPUT, greeting_turn, speaker_input
+from .tavern_turns import CONTINUE_INPUT, SPEAKER_SOURCE, greeting_turn, speaker_input
 from .tavern_web import open_card_web_app
 from .worldbook import read_worldbook
 from .worldbook_library import WorldbookNotFound, snapshot_detail, worldbook_for_play
@@ -277,8 +277,9 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
         raise OwnerArgumentError('This action requires an idle, running tavern')
     if action == 'import_tavern_jsonl':
         messages = parse_chat_rows(ChatImport.model_validate(args).content)
-        await import_messages(plugin, binding, play, messages)
+        await import_messages(plugin, binding, messages)
         return {'importedCount': len(messages), **emit_state(plugin)}
+    source = 'web'
     if action == 'send_quick_reply':
         text = PlayerText.model_validate(args).text
         if not text.strip():
@@ -289,7 +290,8 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
         if name is None:
             raise OwnerArgumentError('The selected speaker is not in this room')
         text = speaker_input(name)
-    accepted = await binding.host_agent.inject_input(text, source='web', branch_view=selected_branch_view(binding.host_agent))
+        source = SPEAKER_SOURCE + name
+    accepted = await binding.host_agent.inject_input(text, source=source, branch_view=selected_branch_view(binding.host_agent))
     return {'started': bool(accepted), **emit_state(plugin)}
 
 
@@ -529,7 +531,8 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
                 book_ref, book = worldbook_for_play(library_dir(), book_id) if book_id is not None else (None, None)
             existing = TavernSession.model_validate(record)
             timers = {kind: starts for kind, starts in existing.lore_activation.items() if kind != "worldbook"}
-            plugin._save(existing.model_copy(update={"worldbook": book, "worldbookRef": book_ref, "lore_activation": timers}).model_dump())
+            plugin._save(existing.model_copy(update={"worldbook": book, "worldbookRef": book_ref,
+                        "worldbookBinding": existing.worldbookBinding + 1, "lore_activation": timers}).model_dump())
             assert plugin.binding is not None
             plugin._prompt_telemetry = None
         elif action == "set_notes" and plugin.mode == "tavern" and plugin._record() is not None:
@@ -785,6 +788,16 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
         is_action_event(event) for event in parse_full(message.get_text_content(), controller._parser_config)
     ):
         return
+    # Persist the turn's display name outside provider messages (ST names may include spaces or Unicode).
+    agent = binding.host_agent
+    if agent is not None and (store := binding.session_store) is not None:
+        for item in agent._active_event_run or ():
+            source = (item.event.context or {}).get('source', '')
+            if item.event.type == 'user_input' and source.startswith(SPEAKER_SOURCE):
+                store.append_event(binding.agent_name, 'roleplay_speaker', {'name': source[len(SPEAKER_SOURCE):]},
+                                   turn_index=agent._turn_index, branch_id=agent._branch_id,
+                                   parent_branch_path=agent._parent_branch_path)
+                break
     if (active := plugin._script_turn()) is not None:
         await plugin._scripts.fire('assistant', sequence=active[1], args={'text':response[:MAX_MESSAGE_SNIPPET]})
     record = plugin._record()

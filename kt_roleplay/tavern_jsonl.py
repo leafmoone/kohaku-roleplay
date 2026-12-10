@@ -28,6 +28,7 @@ def export_tavern_jsonl(events: list[dict], *, player_name: str, char_name: str)
     header = {'user_name': player_name, 'character_name': char_name, 'create_date': date, 'chat_metadata': {}}
     lines = [json.dumps(header, ensure_ascii=False)]
     sources = {e['event_id']: e for e in events if 'event_id' in e}
+    speakers = {(e['turn_index'], e['branch_id']): e['name'] for e in events if e['type'] == 'roleplay_speaker'}
     for message in replay_conversation(events, include_metadata=True):
         role = message['role']
         text = canonical_text(message.get('content'))
@@ -35,11 +36,12 @@ def export_tavern_jsonl(events: list[dict], *, player_name: str, char_name: str)
         event = sources.get(identity.get('event_id'), {})
         wire = event.get('message', event)
         metadata = wire.get('metadata') or {}
-        if role not in ('user', 'assistant') or not text or identity.get('compact_summary'):
+        if role not in ('user', 'assistant') or not text.strip() or identity.get('compact_summary'):
             continue
-        if metadata.get('kind') == 'tool_results' or (role == 'user' and synthetic_input(text)):
+        if metadata.get('kind') == 'tool_results' or (role == 'user' and synthetic_input(text, metadata)):
             continue
-        name = metadata.get('name') or wire.get('name') or (player_name if role == 'user' else char_name)
+        speaker = speakers.get((event.get('turn_index'), event.get('branch_id')), char_name)
+        name = metadata.get('name') or wire.get('name') or (player_name if role == 'user' else speaker)
         sent = metadata.get('send_date', wire.get('send_date'))
         if sent is None:
             sent = datetime.fromtimestamp(event['ts'], UTC).isoformat() if event.get('ts') is not None else date
@@ -75,6 +77,8 @@ def parse_chat_rows(content: str) -> list[ChatRow]:
             continue
         if type(row.get('is_user')) is not bool or not isinstance(row.get('mes'), str):
             raise OwnerArgumentError(f'Chat line {number} needs a boolean is_user and string mes')
+        if not row['mes'].strip():
+            continue
         metadata = {k: row[k] for k in ('name', 'send_date') if isinstance(row.get(k), str)}
         if type(row.get('send_date')) in (int, float):
             metadata['send_date'] = row['send_date']
@@ -99,7 +103,7 @@ def export_file(binding, play) -> dict[str, object]:
     return {'filename': name + '.jsonl', 'content': text, 'messageCount': count}
 
 
-async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> None:
+async def import_messages(plugin, binding, messages: list[ChatRow]) -> None:
     agent, store, controller = binding.host_agent, binding.session_store, binding.controller
     if not agent or not controller or not store or not agent.is_running or agent.is_processing or agent.paused:
         raise OwnerArgumentError('Import requires an idle, running tavern')
@@ -107,7 +111,8 @@ async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> Non
     ns = binding.agent_name
     events = store.get_events(ns)
     live = select_live_event_ids(events, branch_view=selected_branch_view(agent))
-    if any(e['type'] == 'user_message' and e['event_id'] in live and not synthetic_input(canonical_text(e.get('content'))) for e in events):
+    if any(e['type'] == 'user_message' and e['event_id'] in live
+           and not synthetic_input(canonical_text(e.get('content')), e.get('metadata')) for e in events):
         raise OwnerArgumentError('Import requires a branch with no real player turns')
     if any(e['type'] == 'assistant_message' and not e.get('turn_index') for e in events):
         raise OwnerArgumentError('This legacy greeting cannot be replaced. Import into a new tavern instead')
@@ -119,6 +124,9 @@ async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> Non
             maxima[turn] = max(maxima.get(turn, 0), branch)
     await agent.rewind_to(0)
     plugin.require_runtime(ticket)
+    latest = plugin._record()
+    if latest is None:
+        raise OwnerArgumentError('The tavern closed while rewinding for import')
     plugin._clear_request_state()
     plugin._web_panel_scope = uuid4().hex
     opening_id = uuid4().hex if not messages[0].user else None
@@ -133,8 +141,9 @@ async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> Non
         branch = view[turn]
         lineage = {'turn_index': turn, 'branch_id': branch, 'parent_branch_path': parents}
         if row.user:
-            store.append_event(ns, 'user_message', {'content': row.text, 'metadata': row.metadata}, **lineage)
-            controller.conversation.append('user', row.text, metadata=row.metadata)
+            meta = {**row.metadata, 'roleplayImportedUser': True}
+            store.append_event(ns, 'user_message', {'content': row.text, 'metadata': meta}, **lineage)
+            controller.conversation.append('user', row.text, metadata=meta)
         else:
             _, start = store.append_event(ns, 'assistant_round_start', {}, **lineage)
             meta = {**row.metadata, 'roleplayOpeningId': opening_id} if i == 0 else row.metadata
@@ -144,8 +153,8 @@ async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> Non
     agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, view[turn], parents
     persist_branch_view(store, ns, view)
     save_agent_snapshot(store, ns, agent, controller.conversation.snapshot_messages())
-    plugin._save(play.model_copy(update={'openingSent': True, 'openingId': opening_id, 'openingTurn': 1 if opening_id else 0,
-                                        'greeting': messages[0].text if opening_id else ''}).model_dump())
+    plugin._save({**latest, 'openingSent': True, 'openingId': opening_id, 'greetingIndex': 0,
+                  'greeting': messages[0].text if opening_id else ''})
     for output in agent.output_router._secondary_outputs:
         if isinstance(output, StreamOutput):
             output._put({'type': 'idle'})

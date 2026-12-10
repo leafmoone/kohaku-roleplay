@@ -1800,6 +1800,7 @@ export const RoleplayDockPanel = {
       busyRef,
       seqCounter,
       errorRef,
+      warnWhenNotStarted,
     }) {
       if (busy.value || busyRef.value || !active.value) return false;
       if (!allowedModes.includes(mode.value)) return false;
@@ -1809,6 +1810,9 @@ export const RoleplayDockPanel = {
       const pushSnap = livePushSeq;
       busyRef.value = true;
       errorRef.value = "";
+      if (warnWhenNotStarted && errorRef !== actionError) {
+        actionError.value = "";
+      }
       try {
         const nextView = await owner.call(action, payload);
         if (seq !== seqCounter.value || tavernScopeKey.value !== scopeSnap) return false;
@@ -1817,6 +1821,12 @@ export const RoleplayDockPanel = {
             commitMutationStateReply(nextView, false, pushSnap);
           } else if (livePushSeq === pushSnap) {
             await refreshSessionState();
+          }
+          if (warnWhenNotStarted && nextView.started === false) {
+            const msg = t("tavernActionNotStarted");
+            errorRef.value = msg;
+            actionError.value = msg;
+            return false;
           }
         }
         return true;
@@ -1842,6 +1852,7 @@ export const RoleplayDockPanel = {
         busyRef: branchActionBusy,
         seqCounter: branchActionSeq,
         errorRef: actionError,
+        warnWhenNotStarted: actionName === "continue_tavern",
       });
     }
 
@@ -1864,6 +1875,7 @@ export const RoleplayDockPanel = {
         busyRef: greetingSwipeBusy,
         seqCounter: greetingSwipeSeq,
         errorRef: actionError,
+        warnWhenNotStarted: false,
       });
     }
 
@@ -1882,6 +1894,7 @@ export const RoleplayDockPanel = {
         busyRef,
         seqCounter,
         errorRef: actionError,
+        warnWhenNotStarted: false,
       });
     }
 
@@ -1901,6 +1914,7 @@ export const RoleplayDockPanel = {
         busyRef: quickReplyBusy,
         seqCounter: quickReplySeq,
         errorRef: quickReplyError,
+        warnWhenNotStarted: true,
       });
     }
 
@@ -1916,6 +1930,7 @@ export const RoleplayDockPanel = {
         busyRef: quickReplyBusy,
         seqCounter: quickReplySeq,
         errorRef: quickReplyError,
+        warnWhenNotStarted: false,
       });
       if (ok) {
         quickReplyLabelDraft.value = "";
@@ -1935,6 +1950,7 @@ export const RoleplayDockPanel = {
         busyRef: quickReplyBusy,
         seqCounter: quickReplySeq,
         errorRef: quickReplyError,
+        warnWhenNotStarted: false,
       });
     }
 
@@ -1949,6 +1965,7 @@ export const RoleplayDockPanel = {
         busyRef: tavernGuestBusy,
         seqCounter: tavernGuestSeq,
         errorRef: tavernGuestError,
+        warnWhenNotStarted: false,
       });
       if (ok) {
         selectedTavernGuestCardId.value = "";
@@ -1966,6 +1983,7 @@ export const RoleplayDockPanel = {
         busyRef: tavernGuestBusy,
         seqCounter: tavernGuestSeq,
         errorRef: tavernGuestError,
+        warnWhenNotStarted: false,
       });
     }
 
@@ -1980,6 +1998,7 @@ export const RoleplayDockPanel = {
         busyRef: tavernGuestBusy,
         seqCounter: tavernGuestSeq,
         errorRef: tavernGuestError,
+        warnWhenNotStarted: true,
       });
     }
 

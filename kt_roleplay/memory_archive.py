@@ -1,8 +1,6 @@
 """Archive one row without conflating a session snapshot with its shared library source."""
 
-import json
 from asyncio import to_thread
-from hashlib import sha256
 from sqlite3 import Error as DatabaseError
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -41,14 +39,10 @@ class Archive(Revision):
     bindToSession: bool = False
 
 
-def _books(host, state):
+def _book_refs(host, state):
     if host.mode == "tavern":
-        payload = [state.worldbookRef, state.worldbook.model_dump() if state.worldbook else None]
-    else:
-        payload = [b.model_dump() for b in host.novel.worldbooks(host.binding)]
-    return sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+        return [state.worldbookRef, state.worldbookBinding]
+    return [[b["id"], b.get("bindingId")] for b in host.binding.get_state("novelWorldbooks") or []]
 
 
 def _snapshot(host, state, entry):
@@ -109,8 +103,8 @@ def _finish(host, state, req, key, witness, result, book):
     _write_controls(host, updates, extra=extra)
 
 
-def _scope(host):
-    return variant_id(host.binding) if host.mode == "novel" else controls(host).cardId
+def _scope(host, state):
+    return variant_id(host.binding) if host.mode == "novel" else state.cardId
 
 
 async def archive_row(host, args, owner_result):
@@ -133,7 +127,7 @@ async def archive_row(host, args, owner_result):
             if not bound():
                 raise ValueError("The session changed before archive")
             state = controls(host)
-            scope = _scope(host)
+            scope = _scope(host, state)
             prior = binding.get_state(key)
             params = req.model_dump()
             if prior and prior["params"] != params:
@@ -155,10 +149,8 @@ async def archive_row(host, args, owner_result):
                 if not valid:
                     raise ValueError("The memory revision changed; reload before archiving")
                 row_at(table_at(state.memory_tables, req.tableId), req.rowId)
-            old_books = _books(host, state) if req.bindToSession else None
-            witness = prior or {"params": params, "scope": scope, "token": uuid4().hex, "binding": old_books}
-            if prior and req.bindToSession and old_books != prior["binding"]:
-                valid = False
+            refs = _book_refs(host, state) if req.bindToSession else None
+            witness = prior or {"params": params, "scope": scope, "token": uuid4().hex, "bookRefs": refs}
             result = {
                 "ok": True,
                 "target": req.target,
@@ -204,13 +196,13 @@ async def archive_row(host, args, owner_result):
                 if (
                     not valid
                     or state.memory_tables.revision != req.expectedRevision
-                    or _scope(host) != scope
+                    or _scope(host, state) != scope
                     or book is None
-                    or (req.bindToSession and old_books != _books(host, state))
+                    or (req.bindToSession and witness.get("bookRefs") != _book_refs(host, state))
                 ):
                     result.update(
                         sessionUpdated=False,
-                        warning="Library entry was written, but the session changed; inspect the book before binding it.",
+                        warning="Library entry was written without updating the session. Review the book and bind it manually if needed.",
                     )
                     binding.set_state(key, {**witness, "result": result})
                 else:

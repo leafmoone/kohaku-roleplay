@@ -22,9 +22,6 @@ const PresetLibraryView = defineAsyncComponent(() =>
 const RoleplayDockPanel = defineAsyncComponent(() =>
   import("./src/RoleplayDockPanel.js").then((mod) => mod.RoleplayDockPanel),
 );
-const RoleplayMiniPanel = defineAsyncComponent(() =>
-  import("./src/RoleplayMiniPanel.js").then((mod) => mod.RoleplayMiniPanel),
-);
 const WorldbookLibraryView = defineAsyncComponent(() =>
   import("./src/WorldbookLibraryView.js").then((mod) => mod.WorldbookLibraryView),
 );
@@ -78,12 +75,6 @@ export const RoleplaySurface = {
   template: `<RoleplayDockPanel />`,
 };
 
-export const RoleplayMiniSurface = {
-  name: "RoleplayMiniSurface",
-  components: { RoleplayMiniPanel },
-  template: `<RoleplayMiniPanel />`,
-};
-
 export default defineExtension((kt) => {
   kt.registerSettingsSection("library", SettingsLibrary);
   kt.registerTab("studio", StudioLibraryTab);
@@ -92,7 +83,6 @@ export default defineExtension((kt) => {
   kt.registerTab("novel-reader", NovelReaderTab);
   kt.registerPanel("novel-book", NovelBookSurface);
   kt.registerPanel("roleplay", RoleplaySurface);
-  kt.registerPanel("gameplay", RoleplayMiniSurface);
   kt.registerMessageRenderer("choices", ChoiceBlock);
   kt.registerMessageRenderer("dice", DiceBlock);
 });

@@ -93,6 +93,7 @@ class TavernSession(Arguments):
     lore: LoreBook | None
     worldbook: LoreBook | None = None
     worldbookRef: WorldbookReference | None = None
+    worldbookBinding: int = 0
     notes: str
     memory_tables: MemoryTableStore = Field(default_factory=MemoryTableStore)
     objectives: list[ObjectiveItem] = Field(default_factory=list, max_length=30)

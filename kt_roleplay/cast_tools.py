@@ -3,6 +3,7 @@
 import json
 from asyncio import to_thread
 from pathlib import Path
+from uuid import uuid4
 
 from kohakuterrarium.modules.tool.base import ToolContext, ToolResult
 from kohakuterrarium.terrarium.creature.ops import wire_creature_on_engine
@@ -232,7 +233,7 @@ def library_book(book_id: str) -> WorldbookSnapshot:
 def bind_book(host, snapshot: WorldbookSnapshot) -> None:
     books = host.novel.worldbooks(host.binding)
     index = next((i for i, book in enumerate(books) if book.id == snapshot.id), len(books))
-    books[index:index + 1] = [snapshot]
+    books[index:index + 1] = [snapshot.model_copy(update={'bindingId': uuid4().hex})]
     host.binding.set_state('novelWorldbooks', [book.model_dump() for book in books])
 
 

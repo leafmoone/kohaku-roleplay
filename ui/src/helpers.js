@@ -2847,9 +2847,9 @@ export function normalizeHeaderSummaryItems(rawItems) {
 }
 
 /**
- * Format a compact single-line summary value shared across header strip and mini panel.
+ * Format a compact single-line summary value for the Dock status bar.
  */
-export function formatCompactSummaryValue(item, t) {
+function formatCompactSummaryValue(item, t) {
   if (!item || typeof item !== "object") return "";
   const type = item.type;
   if (type === "meter") {
@@ -2903,72 +2903,6 @@ export function formatCompactSummaryValue(item, t) {
   const str = String(item.value ?? "").trim();
   if (!str) return t("stateFieldEmpty");
   return str.length > 48 ? `${str.slice(0, 45)}…` : str;
-}
-
-/**
- * Format an expanded multi-line summary value for detailed mini-panel rows.
- */
-export function formatFullSummaryValue(item, t) {
-  if (!item || typeof item !== "object") return "";
-  const type = item.type;
-  if (type === "meter") {
-    const { min, max, value } = clampSummaryMeter(item);
-    return `${item.value ?? value}/${max} (${min}..${max})`;
-  }
-  if (type === "inventory") {
-    const list = Array.isArray(item.items) ? item.items : [];
-    if (!list.length) return t("nativeInventoryEmpty");
-    return list
-      .map((entry) =>
-        t("nativeInventoryItem", {
-          label: entry?.label || "",
-          quantity: entry?.quantity ?? 1,
-        }),
-      )
-      .join("\n");
-  }
-  if (type === "quest") {
-    const done = Boolean(item.completed);
-    const status = typeof item.status === "string" ? item.status.trim() : "";
-    const badge = t(done ? "nativeCompleted" : "nativeNotCompleted");
-    const head = status ? `${status} (${badge})` : badge;
-    const objectives = Array.isArray(item.objectives)
-      ? item.objectives.filter((obj) => obj && typeof obj === "object" && obj.label)
-      : [];
-    if (!objectives.length) return head;
-    const objLines = objectives.map((obj) => {
-      const objBadge = t(obj.done ? "nativeCompleted" : "nativeNotCompleted");
-      return `${obj.label} (${objBadge})`;
-    });
-    return [head, ...objLines].join("\n");
-  }
-  if (type === "list") {
-    const arr = Array.isArray(item.value) ? item.value.map((v) => String(v ?? "")) : [];
-    if (!arr.length) return t("stateFieldEmpty");
-    return arr.join("\n");
-  }
-  if (type === "number") {
-    const hasMin = typeof item.min === "number" && Number.isFinite(item.min);
-    const hasMax = typeof item.max === "number" && Number.isFinite(item.max);
-    if (hasMin && hasMax) return `${item.value}/${item.max} (${item.min}..${item.max})`;
-    if (hasMin) return `${item.value} (>= ${item.min})`;
-    if (hasMax) return `${item.value} (<= ${item.max})`;
-    return String(item.value ?? "");
-  }
-  if (type === "mvu") {
-    const val = item.value;
-    if (val !== null && typeof val === "object") {
-      try {
-        return JSON.stringify(val, null, 2);
-      } catch {
-        return String(val);
-      }
-    }
-    return String(val ?? "");
-  }
-  const str = String(item.value ?? "");
-  if (!str.trim()) return t("stateFieldEmpty");
-  return str;
 }
 
 /**

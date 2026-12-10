@@ -69,6 +69,7 @@ class WorldbookSnapshot(BaseModel):
     id: str
     name: str
     book: LoreBook
+    bindingId: str | None = None
 
 
 class NovelSettings(BaseModel):
