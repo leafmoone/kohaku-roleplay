@@ -9,12 +9,12 @@ from kohakuterrarium.llm.base import fork_llm
 from kohakuterrarium.llm.message import SystemMessage, UserMessage
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 
-from .legacy_web import selected_message_values
 from .mvu import (
     _json_mapping,
     check_path,
     is_described_value,
     public_options,
+    public_tree,
     public_values,
 )
 from .mvu_history import attempt, journal
@@ -42,21 +42,7 @@ def _session(host):
 
 
 def _save(host, play, mvu):
-    updates = {"mvu": mvu}
-    legacy = play.legacy_opening_web
-    if (
-        legacy
-        and legacy.counter
-        and host._script_turn_index() == play.openingTurn
-        and mvu.last_diff is not play.mvu.last_diff
-    ):
-        updates["legacy_opening_web"] = legacy.model_copy(
-            update={
-                "values": mvu.values,
-                "counter_revision": legacy.counter_revision + 1,
-            }
-        )
-    host._save(play.model_copy(update=updates).model_dump())
+    host._save(play.model_copy(update={'mvu': mvu}).model_dump())
     host.ui_emit("state", host.ui_state())
 
 
@@ -177,7 +163,7 @@ def mvu_view(host, play, *, full):
         "options": public_options(mvu.values),
         "selected": play.mvu_public,
         "values": visible,
-        "publicTree": selected_message_values(mvu.values, play.mvu_public),
+        "publicTree": public_tree(mvu.values, play.mvu_public),
         "lastDiff": diff,
         "lastAttempt": {
             **result,

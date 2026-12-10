@@ -14,7 +14,6 @@ from .header_summary import header_summary
 from .isolation import PURE_MODES
 from .library_view import media_summary
 from .memory_tables_session import memory_view
-from .module_linker import RETRYABLE_MODULE_ISSUES
 from .mvu_session import mvu_view
 from .novel_media import media_pool
 from .novel_reader import can_continue_chapter
@@ -94,7 +93,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             if settings.apply_display_regex and rules:
                 bindings = {'char': settings.narrator.name if settings.narrator else settings.title,
                             'user': settings.playerName}
-                chapters = list(reversed(cast(list[dict[str, object]], view['chapters'])))
+                chapters = cast(list[dict[str, object]], view['chapters'])
                 prose = [cast(str, chapter['prose']) for chapter in chapters]
                 for chapter, raw, display in zip(chapters, prose, project_display_chapters(prose, rules, bindings), strict=True):
                     if display != raw:
@@ -124,8 +123,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             "worldbookDiagnostics": play.worldbook.diagnostics() if play.worldbook else None,
             "cardLoreDiagnostics": play.lore.diagnostics() if play.lore else None,
             "lore": legacy_lore_view(plugin._prompt_telemetry),
-            "media": media_summary(play.media), "mediaIssues": play.media_issues,
-            'legacyPlugins': play.legacy_plugins}
+            "media": media_summary(play.media), "mediaIssues": play.media_issues}
     binding = plugin.binding
     count = 1 + len(play.card.alternate_greetings)
     can_continue, swipe_turns, opening = (tavern_actions(binding, selected_branch_view(binding.host_agent), play.openingId if count > 1 else None)
@@ -133,14 +131,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
     view.update(canContinue=can_continue, canSwipe=bool(swipe_turns), greetingCount=count,
                 canSwipeGreeting=opening is not None and plugin._opening_id is None)
     if play.web_panel and play.web_panel_ready:
-        panel_view: dict[str, object] = {'title': play.web_panel.title, 'readOnly': not plugin._runtime_active}
-        if play.legacy_opening_web is not None:
-            panel_view['source'] = 'legacyOpening'
-            if play.legacy_reply_web is not None:
-                panel_view['latestMessageId'] = play.legacy_reply_web.turn
-        view['webPanel'] = panel_view
-    elif play.web_panel_issue is not None:
-        view['webPanelIssue'] = play.web_panel_issue
+        view['webPanel'] = {'title': play.web_panel.title, 'readOnly': not plugin._runtime_active}
     if play.scripts:
         clock_available = plugin._script_turn_index() is not None
         host_ok = plugin._runtime_active and clock_available
@@ -151,7 +142,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         } for s in play.scripts]
         view["cardScripts"] = {"entries": views,
                                 "canEnable": host_ok and play.mvu is not None and any(
-                                    s.enabled and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES) for s in play.scripts),
+                                    s.enabled and s.issue is None for s in play.scripts),
                                "enabled": bool(runnable),
                                "issues": issues, 'inactiveEvents': play.script_state.inactive_events}
     selected = chosen_key(play.portrait_rules, play.state_fields, play.values)

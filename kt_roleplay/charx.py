@@ -50,24 +50,25 @@ def open_charx(raw: bytes) -> Iterator[tuple[ZipFile, dict[str, ZipInfo]]]:
     if not 0 < len(raw) <= MAX_ARCHIVE_BYTES:
         raise CardError("Choose a non-empty CHARX archive of at most 32 MiB")
     try:
-        with ZipFile(BytesIO(raw)) as archive:
-            members = archive.infolist()
-            if len(members) > _MAX_MEMBERS or sum(item.file_size for item in members) > _MAX_UNPACKED_BYTES:
-                raise CardError("CHARX archive exceeds the unpacked size or entry limit")
-            index = {}
-            for item in members:
-                name = item.filename.removesuffix("/") if item.is_dir() else item.filename
-                mode = (item.external_attr >> 16) & 0o170000
-                if (not _local_path(name) or item.filename != item.orig_filename or name in index
-                        or item.flag_bits & 1 or mode not in (0, 0o100000, 0o040000)):
-                    raise CardError("CHARX archive contains an unsafe, duplicate, or encrypted entry")
-                index[name] = item
-            manifest = index.get("card.json")
-            if manifest is None or manifest.is_dir() or not 0 < manifest.file_size <= _MAX_MEMBER_BYTES:
-                raise CardError("CHARX archive needs a readable card.json at its root")
-            yield archive, index
+        archive = ZipFile(BytesIO(raw))
     except _ARCHIVE_ERRORS as exc:
         raise CardError("Cannot read the CHARX archive") from exc
+    with archive:
+        members = archive.infolist()
+        if len(members) > _MAX_MEMBERS or sum(item.file_size for item in members) > _MAX_UNPACKED_BYTES:
+            raise CardError("CHARX archive exceeds the unpacked size or entry limit")
+        index = {}
+        for item in members:
+            name = item.filename.removesuffix("/") if item.is_dir() else item.filename
+            mode = (item.external_attr >> 16) & 0o170000
+            if (not _local_path(name) or item.filename != item.orig_filename or name in index
+                    or item.flag_bits & 1 or mode not in (0, 0o100000, 0o040000)):
+                raise CardError("CHARX archive contains an unsafe, duplicate, or encrypted entry")
+            index[name] = item
+        manifest = index.get("card.json")
+        if manifest is None or manifest.is_dir() or not 0 < manifest.file_size <= _MAX_MEMBER_BYTES:
+            raise CardError("CHARX archive needs a readable card.json at its root")
+        yield archive, index
 
 
 def _member(archive: ZipFile, item: ZipInfo) -> bytes:
@@ -75,11 +76,14 @@ def _member(archive: ZipFile, item: ZipInfo) -> bytes:
         raise CardError("CHARX reads only stored and deflated ZIP entries")
     if item.is_dir() or not 0 < item.file_size <= _MAX_MEMBER_BYTES:
         raise CardError("CHARX file exceeds the per-entry size limit or is empty")
-    with archive.open(item) as stream:
-        data = stream.read(_MAX_MEMBER_BYTES + 1)
-        if len(data) != item.file_size:
-            raise CardError("CHARX entry length does not match its directory")
-        return data
+    try:
+        with archive.open(item) as stream:
+            data = stream.read(_MAX_MEMBER_BYTES + 1)
+    except _ARCHIVE_ERRORS as exc:
+        raise CardError(f'Cannot read CHARX entry {item.filename!r}') from exc
+    if len(data) != item.file_size:
+        raise CardError("CHARX entry length does not match its directory")
+    return data
 
 
 def read_charx_card(archive: ZipFile, index: dict[str, ZipInfo]) -> bytes:

@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PureWindowsPath
 from uuid import uuid4
@@ -26,20 +27,36 @@ def export_tavern_jsonl(events: list[dict], *, player_name: str, char_name: str)
     date = datetime.now(UTC).isoformat()
     header = {'user_name': player_name, 'character_name': char_name, 'create_date': date, 'chat_metadata': {}}
     lines = [json.dumps(header, ensure_ascii=False)]
-    for message in replay_conversation(events):
+    sources = {e['event_id']: e for e in events if 'event_id' in e}
+    for message in replay_conversation(events, include_metadata=True):
         role = message['role']
         text = canonical_text(message.get('content'))
-        if role not in ('user', 'assistant') or not text or (message.get('metadata') or {}).get('kind'):
+        identity = message.get('metadata') or {}
+        event = sources.get(identity.get('event_id'), {})
+        wire = event.get('message', event)
+        metadata = wire.get('metadata') or {}
+        if role not in ('user', 'assistant') or not text or identity.get('compact_summary'):
             continue
-        if role == 'user' and synthetic_input(text):
+        if metadata.get('kind') == 'tool_results' or (role == 'user' and synthetic_input(text)):
             continue
-        lines.append(json.dumps({'name': player_name if role == 'user' else char_name, 'is_user': role == 'user',
-                                 'is_system': False, 'send_date': date, 'mes': text}, ensure_ascii=False))
+        name = metadata.get('name') or wire.get('name') or (player_name if role == 'user' else char_name)
+        sent = metadata.get('send_date', wire.get('send_date'))
+        if sent is None:
+            sent = datetime.fromtimestamp(event['ts'], UTC).isoformat() if event.get('ts') is not None else date
+        lines.append(json.dumps({'name': name, 'is_user': role == 'user', 'is_system': False,
+                                 'send_date': sent, 'mes': text}, ensure_ascii=False))
     return '\n'.join(lines) + '\n', len(lines) - 1
 
 
-def parse_tavern_jsonl(content: str) -> list[tuple[bool, str]]:
-    result: list[tuple[bool, str]] = []
+@dataclass(frozen=True)
+class ChatRow:
+    user: bool
+    text: str
+    metadata: dict[str, str | int | float]
+
+
+def parse_chat_rows(content: str) -> list[ChatRow]:
+    result: list[ChatRow] = []
     first = True
     for number, line in enumerate(content.removeprefix('\ufeff').split('\n'), 1):
         if not line.strip():
@@ -58,10 +75,17 @@ def parse_tavern_jsonl(content: str) -> list[tuple[bool, str]]:
             continue
         if type(row.get('is_user')) is not bool or not isinstance(row.get('mes'), str):
             raise OwnerArgumentError(f'Chat line {number} needs a boolean is_user and string mes')
-        result.append((row['is_user'], row['mes']))
+        metadata = {k: row[k] for k in ('name', 'send_date') if isinstance(row.get(k), str)}
+        if type(row.get('send_date')) in (int, float):
+            metadata['send_date'] = row['send_date']
+        result.append(ChatRow(row['is_user'], row['mes'], metadata))
     if not result:
         raise OwnerArgumentError('The chat contains no player or character messages')
     return result
+
+
+def parse_tavern_jsonl(content: str) -> list[tuple[bool, str]]:
+    return [(row.user, row.text) for row in parse_chat_rows(content)]
 
 
 def export_file(binding, play) -> dict[str, object]:
@@ -75,7 +99,7 @@ def export_file(binding, play) -> dict[str, object]:
     return {'filename': name + '.jsonl', 'content': text, 'messageCount': count}
 
 
-async def import_messages(plugin, binding, play, messages: list[tuple[bool, str]]) -> None:
+async def import_messages(plugin, binding, play, messages: list[ChatRow]) -> None:
     agent, store, controller = binding.host_agent, binding.session_store, binding.controller
     if not agent or not controller or not store or not agent.is_running or agent.is_processing or agent.paused:
         raise OwnerArgumentError('Import requires an idle, running tavern')
@@ -97,31 +121,31 @@ async def import_messages(plugin, binding, play, messages: list[tuple[bool, str]
     plugin.require_runtime(ticket)
     plugin._clear_request_state()
     plugin._web_panel_scope = uuid4().hex
-    opening_id = uuid4().hex if not messages[0][0] else None
+    opening_id = uuid4().hex if not messages[0].user else None
     turn = 0
     view: dict[int, int] = {}
     parents: list[tuple[int, int]] = []
-    for i, (user, text) in enumerate(messages):
-        if i == 0 or user:
+    for i, row in enumerate(messages):
+        if i == 0 or row.user:
             parents = list(view.items())
             turn += 1
             view[turn] = maxima.get(turn, 0) + 1
         branch = view[turn]
         lineage = {'turn_index': turn, 'branch_id': branch, 'parent_branch_path': parents}
-        if user:
-            store.append_event(ns, 'user_message', {'content': text}, **lineage)
-            controller.conversation.append('user', text)
+        if row.user:
+            store.append_event(ns, 'user_message', {'content': row.text, 'metadata': row.metadata}, **lineage)
+            controller.conversation.append('user', row.text, metadata=row.metadata)
         else:
             _, start = store.append_event(ns, 'assistant_round_start', {}, **lineage)
-            meta = {'roleplayOpeningId': opening_id} if i == 0 else {}
-            msg = controller.conversation.append('assistant', text, metadata=meta)
+            meta = {**row.metadata, 'roleplayOpeningId': opening_id} if i == 0 else row.metadata
+            msg = controller.conversation.append('assistant', row.text, metadata=meta)
             store.append_event(ns, 'assistant_message', {'round_start_event_id': start,
                                'message': {**msg.to_dict(), 'metadata': meta}}, **lineage)
     agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, view[turn], parents
     persist_branch_view(store, ns, view)
     save_agent_snapshot(store, ns, agent, controller.conversation.snapshot_messages())
     plugin._save(play.model_copy(update={'openingSent': True, 'openingId': opening_id, 'openingTurn': 1 if opening_id else 0,
-                                        'greeting': messages[0][1] if opening_id else ''}).model_dump())
+                                        'greeting': messages[0].text if opening_id else ''}).model_dump())
     for output in agent.output_router._secondary_outputs:
         if isinstance(output, StreamOutput):
             output._put({'type': 'idle'})

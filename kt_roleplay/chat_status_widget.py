@@ -22,7 +22,6 @@ from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from pydantic import JsonValue
 
 from .card_state import FieldUpdate, Value
-from .legacy_web import selected_message_values
 from .mvu import check_value, is_described_value
 from .mvu_legacy import parse_mvu_path
 from .mvu_session import call_mvu
@@ -141,18 +140,10 @@ def _brief(value: JsonValue | Value) -> str:
     return text if len(text) <= 120 else text[:119] + '…'
 
 
-def _status_data(play: TavernSession, turn: int | None) -> dict:
+def status_data(play: TavernSession, turn: int | None) -> dict:
     return {'stat_data': play.mvu.values if play.mvu else {}, 'char': play.card.name, 'user': play.player.name,
             'fields': {f.key: play.values.get(f.key, f.initial) for f in play.state_fields if f.visibility == 'public'},
             'turn': turn, 'diff': (play.mvu.last_diff or {}).get('changes', []) if play.mvu else []}
-
-
-def app_data(play: TavernSession, turn: int | None, surface: Literal['chat', 'canvas']) -> dict:
-    data = _status_data(play, turn)
-    if surface == 'canvas' and (legacy := play.legacy_opening_web):
-        data['stat_data'] = selected_message_values(data['stat_data'], play.mvu_public) if legacy.mvu_read_enabled else {}
-        data['diff'] = []
-    return data
 
 
 def _task_done(task: asyncio.Task) -> None:
@@ -179,8 +170,6 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
                 plugin._status_turn.add_done_callback(_task_done)
             continue
         try:
-            if surface == 'canvas' and play.legacy_opening_web:
-                raise OwnerArgumentError('This legacy opening is read-only through the native panel')
             path = parse_mvu_path(msg.data.get('path'))
             if 'value' not in msg.data:
                 raise ValueError('setvar requires a value')
@@ -195,7 +184,7 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
                                                          'path': path, 'value': value})
             else:
                 raise ValueError('Unknown public state field')
-            data = app_data(TavernSession.model_validate(plugin._record()), spec['data']['turn'], surface)
+            data = status_data(TavernSession.model_validate(plugin._record()), spec['data']['turn'])
             await handle.update(spec={**spec, 'data': data})
         except (ValueError, OwnerArgumentError) as exc:
             await handle.update(state={'actionError': str(exc)})
@@ -237,7 +226,7 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     if not play.enableChatStatusWidget or play.presentationStyle == 'prose' or router is None:
         return
     title = f'{play.card.name} · 状态'
-    data = _status_data(play, turn)
+    data = status_data(play, turn)
     stats, diff, fields = data['stat_data'], data['diff'], data['fields']
     declared = [f for f in play.state_fields if f.visibility == 'public']
     names = {'char': play.card.name, 'user': play.player.name}
@@ -252,6 +241,10 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     if not card_fields and not diff:
         return
     changes = [' / '.join(row['path']) for row in diff[:4]]
+    if len(diff) > 4:
+        changes.append(f'另有 {len(diff) - 4} 项变更')
+    if hidden := sum(1 for _ in rows):
+        changes.append(f'另有 {hidden} 个字段')
     await router.emit(OutputEvent(type='card', id=uuid4().hex, surface='chat', interactive=False, payload={
         'title': title, 'accent': 'info', 'subtitle': f'{len(diff)} 项变更' if diff else '', 'body': ' · '.join(changes),
         'fields': card_fields,

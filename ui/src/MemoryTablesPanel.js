@@ -2,7 +2,7 @@ import { Teleport, computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ActionButton, useLocale } from "@kohakuterrarium/ui-sdk";
 
 import { normalizeAutoMemoryInterval, normalizeMemoryTables } from "./helpers.js";
-import { useRoleplayText } from "./strings.js";
+import { resolveRoleplayLocale, useRoleplayText } from "./strings.js";
 
 const AUTO_MEMORY_INTERVAL_PRESETS = Object.freeze([0, 1, 5, 10, 20]);
 
@@ -791,7 +791,7 @@ export const MemoryTablesPanel = {
 
     async function handleInitDefaults() {
       if (controlsLocked.value) return;
-      const loc = String(localeRef.value || "").startsWith("zh") ? "zh-CN" : "en";
+      const loc = resolveRoleplayLocale(localeRef.value);
       try {
         await runMutation(
           () => props.initDefaultTables({ expectedRevision: currentRevision.value, locale: loc }),
@@ -835,7 +835,7 @@ export const MemoryTablesPanel = {
     }
 
     async function handleRetryFork() {
-      if (controlsLocked.value || !props.runtimeActive) return;
+      if (controlsLocked.value) return;
       try {
         await runMutation(
           () => props.retryFork({ expectedRevision: currentRevision.value }),
@@ -1734,7 +1734,7 @@ export const MemoryTablesPanel = {
           <ActionButton
             v-if="canRetryFork"
             size="sm"
-            :disabled="controlsLocked || !runtimeActive"
+            :disabled="controlsLocked"
             data-testid="kt-rp-mem-retry-fork-btn"
             @click="handleRetryFork"
           >

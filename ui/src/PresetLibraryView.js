@@ -419,12 +419,9 @@ export const PresetLibraryView = {
       pendingImportedPreset.value = null;
       resetExpandedBlocks();
 
-      const check = validatePresetFile(file, maxPresetBytes.value);
+      const check = validatePresetFile(file, state.value.maxPresetBytes);
       if (!check.ok) {
-        actionError.value =
-          check.code === "type"
-            ? t("presetInvalidType")
-            : t("presetSizeLimitError", { mb: maxPresetMiB.value });
+        actionError.value = t("presetSizeLimitError", { mb: maxPresetMiB.value });
         return;
       }
 

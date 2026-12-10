@@ -11,11 +11,9 @@ from .charx import CardMedia
 from .dice import SavedRoll
 from .director_state import AuthorNote, ObjectiveItem
 from .gameplay_pack import GameplayPack
-from .legacy_web import LegacyOpeningState, LegacyReplyState, OpeningCounterGrant
 from .lore import LoreBook
 from .memory_tables import MemoryTableStore
 from .mvu import MvuInit
-from .opening_page_library import CALLBACK_RUNTIME, OpeningPageIssue, OpeningPageRuntime
 from .panels import NativePanel
 from .persona_library import PersonaId
 from .portraits import PortraitRule
@@ -44,38 +42,15 @@ class Play(Arguments):
     worldbookId: str | None = Field(default=None, min_length=1)
     enableStoryChoices: bool = True
     enableCardScripts: bool = False
-    enableOpeningModules: bool = True
-    openingPageRuntime: OpeningPageRuntime | None = None
-    enableOpeningMvuRead: bool = False
-    openingMvuCounter: OpeningCounterGrant | None = None
-
-    @model_validator(mode='after')
-    def _opening_runtime_consent(self) -> 'Play':
-        if self.openingPageRuntime is not None and not self.enableOpeningModules:
-            raise ValueError('An opening-page runtime requires opening modules to be enabled')
-        if self.enableOpeningMvuRead and self.openingPageRuntime != CALLBACK_RUNTIME:
-            raise ValueError('Opening-page MVU reads require the tavern-page-callbacks-v1 runtime')
-        if self.openingMvuCounter is not None and not self.enableOpeningMvuRead:
-            raise ValueError('An opening counter requires explicit opening-page MVU read permission')
-        return self
 
 
 def normalize_saved_tavern_record(record):
     if not isinstance(record, dict):
         return record
-    retired = {'pinned_mvu', 'pinned_mvu_issue', 'pinned_mvu_status', 'opening_schema', 'opening_gameplay_issue'}
-    saved = {k:v for k,v in record.items() if k not in retired}
-    legacy = saved.get('legacy_opening_web')
-    if isinstance(legacy, dict):
-        if legacy.get('pinned_setup'):
-            # This page had a retired capability. Never remount it as an ordinary author page.
-            saved.update(web_panel=None, web_panel_ready=False, legacy_opening_web=None, legacy_reply_web=None)
-        elif 'pinned_setup' in legacy:
-            saved['legacy_opening_web'] = {k:v for k,v in legacy.items() if k != 'pinned_setup'}
-        if record.get('opening_schema') and saved.get('legacy_opening_web'):
-            saved['legacy_opening_web'] = {**saved['legacy_opening_web'], 'counter': None}
-    if saved.get('web_panel_issue') in ('setup_resources_missing','setup_disabled','setup_unsupported','setup_runtime_unavailable','setup_not_in_save'):
-        saved['web_panel_issue'] = None
+    # A cached opening with retired grants must not acquire native canvas write access.
+    saved = {k: v for k, v in record.items() if k in TavernSession.model_fields}
+    if record.get('legacy_opening_web') is not None or record.get('opening_schema'):
+        saved.update(web_panel=None, web_panel_ready=False)
     return saved
 
 
@@ -89,6 +64,11 @@ class TavernGuest(Arguments):
 
 
 class TavernSession(Arguments):
+    @model_validator(mode='before')
+    @classmethod
+    def read_saved(cls, record: object) -> object:
+        return normalize_saved_tavern_record(record)
+
     guests: list[TavernGuest] = Field(default_factory=list)
     preset: SessionPreset | None = None
     preset_revision: int = Field(default=0, ge=0)
@@ -130,11 +110,7 @@ class TavernSession(Arguments):
     mvu_settle_mode: Literal['inline','fork'] = 'inline'
     lore_activation: dict[Literal["lore", "worldbook"], dict[str, int]] = Field(default_factory=dict)
     gameplay_pack: GameplayPack | None = None
-    legacy_plugins: list[str] = Field(default_factory=list)
     web_panel: WebPanel | None = None
     web_panel_ready: bool = True
-    web_panel_issue: OpeningPageIssue | None = None
-    legacy_opening_web: LegacyOpeningState | None = None
-    legacy_reply_web: LegacyReplyState | None = None
     scripts: list[CardScript] = Field(default_factory=list)
     script_state: SessionScripts = Field(default_factory=lambda: SessionScripts(clock="turn"))

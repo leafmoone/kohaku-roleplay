@@ -21,25 +21,18 @@ from kohakuterrarium.parsing import is_action_event, parse_full
 from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
 from pydantic import Field, ValidationError
 
-from .card_scripts import MAX_MESSAGE_SNIPPET, script_fingerprint
+from .card_scripts import MAX_MESSAGE_SNIPPET
 from .cards import CardError
 from .chat_status_widget import emit_chat_status
 from .director_state import AuthorNote
 from .errors import SettlementRejected
 from .gameplay_pack import GameplayPackUnavailable, tavern_creature
 from .header_summary import MAX_HEADER_PINS
-from .legacy_plugins import (
-    LegacyPluginError,
-    LegacyRequest,
-    LegacySelection,
-    configured_plugins,
-)
 from .library import CardNotFound, get_card
 from .library_view import card_detail, cards_view, media_view, portrait_view
 from .memory_fork import finish_tavern
 from .memory_tables_session import ACTIONS as MEMORY_ACTIONS
 from .memory_tables_session import call_memory
-from .module_linker import RETRYABLE_MODULE_ISSUES, link_card_scripts
 from .mvu import public_options
 from .mvu_legacy import response_span
 from .mvu_session import MVU_ACTIONS, call_mvu
@@ -76,7 +69,7 @@ from .recovery import resume_scene
 from .runtime_views import Attach, idle_tavern, tavern_actions
 from .script_session import approved
 from .script_tool import CardScriptError
-from .tavern_jsonl import export_file, import_messages, parse_tavern_jsonl
+from .tavern_jsonl import export_file, import_messages, parse_chat_rows
 from .tavern_media import attach_scene_image, save_scene_image, scene_image
 from .tavern_opening import (
     SCRIPT_CLOCK_UNAVAILABLE,
@@ -93,7 +86,7 @@ from .tavern_state import (
     TavernSession,
 )
 from .tavern_turns import CONTINUE_INPUT, greeting_turn, speaker_input
-from .tavern_web import WEB_ACTIONS, call_web_panel
+from .tavern_web import open_card_web_app
 from .worldbook import read_worldbook
 from .worldbook_library import WorldbookNotFound, snapshot_detail, worldbook_for_play
 
@@ -172,13 +165,14 @@ async def tavern_continue_or_swipe(plugin: RoleplayPlugin, binding: PluginContex
         if turn not in turns:
             raise OwnerArgumentError('The selected turn has no completed player reply on this branch')
         await agent.regenerate_last_response(turn_index=turn, branch_view=view)
+        started = True
     else:
         if not can_continue:
             raise OwnerArgumentError('Continue needs a completed assistant reply on this branch')
-        await agent.inject_input(CONTINUE_INPUT, source='web', branch_view=view)
+        started = bool(await agent.inject_input(CONTINUE_INPUT, source='web', branch_view=view))
     state = plugin.ui_state()
     plugin.ui_emit('state', state)
-    return {**state, 'started': True}
+    return {**state, 'started': started}
 
 
 def change_preset(plugin: RoleplayPlugin, action: str, args: dict[str, object]) -> None:
@@ -282,7 +276,7 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
     if not idle_tavern(plugin._runtime_active, binding) or binding.host_agent is None or plugin._opening_id:
         raise OwnerArgumentError('This action requires an idle, running tavern')
     if action == 'import_tavern_jsonl':
-        messages = parse_tavern_jsonl(ChatImport.model_validate(args).content)
+        messages = parse_chat_rows(ChatImport.model_validate(args).content)
         await import_messages(plugin, binding, play, messages)
         return {'importedCount': len(messages), **emit_state(plugin)}
     if action == 'send_quick_reply':
@@ -295,8 +289,8 @@ async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, objec
         if name is None:
             raise OwnerArgumentError('The selected speaker is not in this room')
         text = speaker_input(name)
-    await binding.host_agent.inject_input(text, source='web', branch_view=selected_branch_view(binding.host_agent))
-    return {'started': True, **emit_state(plugin)}
+    accepted = await binding.host_agent.inject_input(text, source='web', branch_view=selected_branch_view(binding.host_agent))
+    return {'started': bool(accepted), **emit_state(plugin)}
 
 
 async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], context, *,
@@ -313,9 +307,9 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
         'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
         'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget',
         'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
-        'card_web_panel', 'card_web_state', 'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
+        'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
         'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
-        'set_header_pins', 'set_mvu_public', 'apply_persona', 'remove_persona', 'legacy_plugin_options',
+        'set_header_pins', 'set_mvu_public', 'apply_persona', 'remove_persona',
     }:
         raise OwnerArgumentError('Start this creature in KT before using this action')
     try:
@@ -382,8 +376,8 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             return plugin.ui_state()
         if action == "cards" and plugin.mode in ("persona", "tavern"):
             return cards_view(library_dir())
-        if action in WEB_ACTIONS and plugin.mode == 'tavern':
-            return await call_web_panel(plugin, action, args)
+        if action == 'open_card_web_app' and plugin.mode == 'tavern':
+            return await open_card_web_app(plugin, args)
         if action == "worldbook_slot_detail" and plugin.mode == "tavern" and (record := plugin._record()) is not None:
             slot = args.get("slot")
             if set(args) != {"slot"} or slot not in ("embedded", "attached"):
@@ -393,30 +387,6 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
                 return snapshot_detail(play.card.name, play.lore) if play.lore is not None else None
             name = play.worldbookRef["name"] if play.worldbookRef else ""
             return snapshot_detail(name, play.worldbook) if play.worldbook is not None else None
-        if action in ('legacy_plugin_options', 'set_legacy_plugins', 'legacy_plugin_request') and plugin.mode == 'tavern':
-            if (record := plugin._record()) is None:
-                raise OwnerArgumentError('Start a tavern before using legacy plugins')
-            play = TavernSession.model_validate(record)
-            if action == 'legacy_plugin_request':
-                return {**await plugin._request_legacy_plugin(LegacyRequest.model_validate(args), None)}
-            if action == 'legacy_plugin_options':
-                if args:
-                    raise OwnerArgumentError('Plugin options do not take any arguments')
-                providers = await to_thread(configured_plugins, library_dir())
-                return {'available': sorted(providers), 'enabled': play.legacy_plugins}
-            requested = LegacySelection.model_validate(args).pluginIds
-            if len(requested) != len(set(requested)):
-                raise OwnerArgumentError('Do not select the same plugin twice')
-            if requested:
-                providers = await to_thread(configured_plugins, library_dir())
-                if any(name not in providers for name in requested):
-                    raise OwnerArgumentError('Only plugins configured by the KT operator can be enabled')
-                if not plugin._runtime_active or plugin.binding is not binding or plugin._record() != record:
-                    raise OwnerArgumentError('The tavern changed while setting plugins; try again')
-            plugin._save(play.model_copy(update={'legacy_plugins': requested}).model_dump())
-            view = plugin.ui_state()
-            plugin.ui_emit('state', view)
-            return {'enabled': requested}
         if action == "set_card_scripts" and plugin.mode == "tavern" and (record := plugin._record()) is not None:
             if set(args) != {"enabled"} or type(args["enabled"]) is not bool:
                 raise OwnerArgumentError("Expected an explicit script enable or disable choice")
@@ -426,22 +396,11 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             if args["enabled"]:
                 if play.mvu is None:
                     raise card_scripts_unavailable(play.scripts, play.mvu)
-                if not approved(play.scripts, play.script_state) and any(
-                        s.enabled and not s.module and (s.issue is None or s.issue in RETRYABLE_MODULE_ISSUES)
-                        for s in play.scripts):
-                    scripts = await to_thread(link_card_scripts, library_dir(), play.cardId, play.scripts)
-                    if not plugin._runtime_active or plugin.binding is not binding or plugin._record() != record:
-                        raise OwnerArgumentError("The tavern changed while linking modules; try again")
-                    if scripts != play.scripts:
-                        unchanged = {old.id for old, new in zip(play.scripts, scripts) if old == new}
-                        saved = {key: rows for key, rows in play.script_state.appended_buttons.items() if key in unchanged}
-                        play = play.model_copy(update={"scripts": scripts, "script_state": play.script_state.model_copy(
-                            update={'appended_buttons': saved})})
                 if not any(s.enabled and not s.issue for s in play.scripts):
                     plugin._save(play.model_dump())
                     plugin.ui_emit("state", plugin.ui_state())
                     raise card_scripts_unavailable(play.scripts, play.mvu)
-            consent = script_fingerprint(play.scripts) if args["enabled"] else None
+            consent = args['enabled']
             permission = play.script_state.model_copy(update={'approved': consent})
             if consent != play.script_state.approved:
                 permission = permission.model_copy(update={'mvu_listeners': {}, 'issues': {}, 'inactive_events': {}})
@@ -480,11 +439,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             ):
                 raise OwnerArgumentError("Choose existing variable paths only")
             pins = [key for key in play.header_pins if not key.startswith("mvu:") or key[4:] in selection]
-            legacy = play.legacy_opening_web
-            if legacy and legacy.counter and set(selection) != set(play.mvu_public):
-                legacy = legacy.model_copy(update={'counter_revision': legacy.counter_revision + 1})
-            plugin._save(play.model_copy(update={'mvu_public': selection, 'header_pins': pins,
-                                              'legacy_opening_web': legacy}).model_dump())
+            plugin._save(play.model_copy(update={'mvu_public': selection, 'header_pins': pins}).model_dump())
             view = plugin.ui_state()
             plugin.ui_emit("state", view)
             return view
@@ -582,7 +537,7 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             plugin._save(existing.model_copy(update=Notes.model_validate(args).model_dump()).model_dump())
         else:
             raise OwnerArgumentError(f"Action {action!r} is not available in the current {plugin.mode} session")
-    except (ValidationError, CardError, CardNotFound, PersonaNotFound, PresetNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, LegacyPluginError, SettlementRejected, PluginBlockError) as exc:
+    except (ValidationError, CardError, CardNotFound, PersonaNotFound, PresetNotFound, WorldbookNotFound, CardScriptError, SceneError, GameplayPackUnavailable, SettlementRejected, PluginBlockError) as exc:
         raise OwnerArgumentError(f"Invalid roleplay request: {exc}") from exc
     return emit_state(plugin)
 
@@ -649,16 +604,15 @@ async def swipe_greeting(plugin: RoleplayPlugin, args: dict[str, object]) -> Non
     card = await to_thread(get_card, library_dir(), play.cardId, with_scripts=True)
     check_target()
     # Use the session's player, card text, permissions and worldbook, not current library defaults.
-    choice = Play(cardId=play.cardId, greetingIndex=index, enableCardScripts=bool(play.script_state.approved),
-                  enableOpeningModules=False)
+    choice = Play(cardId=play.cardId, greetingIndex=index, enableCardScripts=bool(approved(play.scripts, play.script_state)))
     fresh, scripts = await prepare_tavern_opening(
         library_dir(), choice, card.model_copy(update={'fields': play.card, 'scripts': play.scripts}),
         prepared_worldbook=(play.worldbookRef, play.worldbook), player_snapshot=(play.player, play.personaId),
         has_script_clock=lambda: plugin._script_turn_index() is not None, ensure_current=check_target)
     check_target()
     update = {key: getattr(fresh, key) for key in ('greeting', 'greetingIndex', 'mvu', 'mvu_legacy', 'script_state',
-              'web_panel', 'web_panel_issue', 'legacy_opening_web')}
-    update.update(legacy_reply_web=None, lore_activation={})
+              'web_panel',)}
+    update['lore_activation'] = {}
     await complete_opening(plugin, play.model_copy(update=update), scripts, ticket, previous)
 
 
@@ -673,8 +627,6 @@ async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_s
             play = staged
         plugin.require_runtime(ticket)
         changes = {'openingId': opening_id, 'openingSent': bool(play.greeting), 'web_panel_ready': True}
-        if play.greeting and play.legacy_opening_web and play.mvu:
-            changes['legacy_opening_web'] = play.legacy_opening_web.model_copy(update={'values': play.mvu.values})
         play = play.model_copy(update=changes)
         check_unpublished_opening(plugin, play, ticket, previous)
         if play.greeting or play.card.alternate_greetings:

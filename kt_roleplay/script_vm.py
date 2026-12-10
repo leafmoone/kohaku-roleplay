@@ -162,26 +162,12 @@ def _sandbox_context():
     return context
 
 
-def _evaluate_module(context, code, deadline):
-    context.eval("globalThis.__ktModuleStatus = 'pending';")
-    context.set('__ktModuleCompletion', context.module(code))
-    context.eval("__ktModuleCompletion.then(() => { __ktModuleStatus = 'ready'; }, "
-                 "error => { __ktModuleStatus = error instanceof ReferenceError ? 'unsupported_api' : 'script_error'; });")
-    drain(context, deadline)
-    stage = context.eval('__ktModuleStatus')
-    if stage != 'ready':
-        raise VmFailure('script_limit' if stage == 'pending' else stage)
-
-
 def load_context(payload, deadline):
     context = _sandbox_context()
     data = json.dumps({k: payload[k] for k in ('values', 'event', 'args', 'buttons')}, allow_nan=False)
     context.eval('const __kt_card_worker = (' + _BRIDGE + ')(' + json.dumps(data) + ');')
-    if payload.get('module'):
-        _evaluate_module(context, payload['code'], deadline)
-    else:
-        context.eval(payload['code'])
-        drain(context, deadline)
+    context.eval(payload['code'])
+    drain(context, deadline)
     return context
 
 

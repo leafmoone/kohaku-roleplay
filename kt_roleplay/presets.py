@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 from .errors import CardError
-from .st_macros import MacroContext, clean_macros, has_unknown_macros, render_macros
+from .st_macros import clean_macros, has_unknown_macros
 
 MAX_PRESET_BYTES = 4 * 1024 * 1024
 BUILTIN_IMMERSIVE_ID = '__builtin_immersive__'
@@ -50,7 +50,7 @@ class PresetBlock(Model):
     enabled: bool = True
     slot: Slot
     groupId: Key
-    depth: int = Field(default=0, ge=0, le=999)
+    depth: int = Field(default=0, ge=0)
     order: int = 0
     sourceRole: PresetRole = 'user'
     issues: list[PresetIssueCode] = Field(default_factory=list)
@@ -64,7 +64,7 @@ class PresetSampling(Model):
     presencePenalty: float | None = Field(default=None, ge=-2, le=2)
     repetitionPenalty: float | None = Field(default=None, ge=0, le=10)
     maxTokens: int | None = Field(default=None, ge=1, le=2097152)
-    stopStrings: list[str] = Field(default_factory=list, max_length=16)
+    stopStrings: list[str] = Field(default_factory=list)
 
 
 class PresetRuntimeOptions(Model):
@@ -99,35 +99,6 @@ def compile_rule(pattern: str):
         source, sep, flags = pattern[1:].rpartition('/')
         if not sep or set(flags) - set('gimsu'):
             raise ValueError('Invalid regex literal or unsupported flags')
-    if (not 0 < len(source) <= 2000 or re.search(r'\(\?(?:R|0|&|P>|C|\d)|\{(?:\d{4,}|\d*,\d{4,})', source)
-            or source.count('(') > 80 or source.count('{') > 32):
-        raise ValueError('Unsupported recursive or oversized regex')
-    # Reject nested unbounded repeats; the runtime also enforces a deadline for every rule.
-    nested = [False]
-    in_class = escaped = False
-    for i, char in enumerate(source):
-        if escaped:
-            escaped = False
-        elif char == '\\':
-            escaped = True
-        elif char == '[':
-            in_class = True
-        elif char == ']':
-            in_class = False
-        elif not in_class and char == '(':
-            nested.append(False)
-        elif not in_class and char in '*+':
-            nested[-1] = True
-        elif not in_class and char == ')' and len(nested) > 1:
-            repeated_inside = nested.pop()
-            if repeated_inside and source[i+1:i+2] in ('*', '+'):
-                raise ValueError('Nested unbounded repeats are not supported')
-            nested[-1] |= repeated_inside
-    repeat_budget = 1
-    for bound in re.finditer(r'\{(\d*)(?:,(\d*))?\}', source):
-        repeat_budget *= max(1, int(bound[1] or 0), int(bound[2] or 0))
-        if repeat_budget > 1024:
-            raise ValueError('Preset regex exceeds the counted-repeat budget')
     try:
         return regex.compile(source, sum(v for k, v in [('i', regex.I), ('m', regex.M), ('s', regex.S)] if k in flags))
     except (regex.error, OverflowError, RecursionError) as exc:
@@ -415,9 +386,10 @@ def _sampling(source: dict, extensions: dict) -> tuple[PresetSampling, bool]:
         except json.JSONDecodeError:
             raw_stops = None
     invalid_stops = 'stop_strings' in source
-    if isinstance(raw_stops, list) and len(raw_stops) <= 16 and all(isinstance(s, str) for s in raw_stops):
-        result['stopStrings'] = raw_stops
-        invalid_stops = False
+    if isinstance(raw_stops, list):
+        result['stopStrings'] = [s for s in raw_stops if isinstance(s, str) and s]
+        invalid_stops = len(result['stopStrings']) != len(raw_stops)
+        consumed.add('stop_strings')
     return PresetSampling.model_validate(result), invalid_stops or bool((_SAMPLING - {'assistant_prefill'}).intersection(source) - consumed)
 
 
@@ -464,7 +436,8 @@ def _from_st(source: dict, name: str) -> PresetDocument:
         if i == placed:
             slot, group_id, group_name = 'tail', 'tail', 'Tail'
         key = p['identifier']
-        if p.get('marker') is True or key in _MARKERS:
+        authored = p.get('marker') is False and isinstance(p.get('content'), str) and p['content'].strip()
+        if p.get('marker') is True or (key in _MARKERS and not authored):
             markers += 1
             if key == 'chatHistory':
                 slot, group_id, group_name = 'tail', 'tail', 'Tail'
@@ -488,9 +461,9 @@ def _from_st(source: dict, name: str) -> PresetDocument:
         order = i
         if i < placed and p.get('injection_position') == 1:
             raw_depth = p.get('injection_depth') or 0
-            if type(raw_depth) is not int and not (isinstance(raw_depth, str) and re.fullmatch(r'-?\d{1,8}', raw_depth)):
+            if type(raw_depth) is not int and not (isinstance(raw_depth, str) and re.fullmatch(r'-?\d+', raw_depth)):
                 raise CardError('Invalid ST prompt injection depth')
-            depth = min(999, max(0, int(raw_depth)))
+            depth = max(0, int(raw_depth))
             target, gid, label = 'at_depth', f'depth_{depth}', f'@Depth {depth}'
             order = p['injection_order'] if type(p.get('injection_order')) is int else i
         if gid not in groups:
@@ -619,14 +592,6 @@ def active_counts(blocks: list[PresetBlock]) -> dict[str, int]:
     return {'activeCount': sum(b.enabled for b in blocks), 'activeDepthCount': sum(b.enabled and b.slot == 'at_depth' for b in blocks),
             'activeHeadCount': sum(b.enabled and b.slot == 'head' for b in blocks),
             'activeTailCount': sum(b.enabled and b.slot == 'tail' for b in blocks)}
-
-
-def render_preset_slots(preset: SessionPreset, *, char_name: str, player_name: str) -> tuple[str, str, dict[str, int]]:
-    parts: dict[Slot, list[str]] = {'head': [], 'tail': [], 'at_depth': []}
-    context = MacroContext({'char': char_name, 'user': player_name})
-    for block in sorted((b for b in preset.blocks if b.enabled), key=lambda b: b.order):
-        parts[block.slot].append(render_macros(block.content, context, block.order)[0].strip())
-    return '\n\n'.join(parts['head']), '\n\n'.join(parts['tail']), active_counts(preset.blocks)
 
 
 def same_tavern_inputs(before: dict, after: dict) -> bool:

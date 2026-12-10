@@ -71,7 +71,12 @@ def _parse(text: str) -> list[str | _Macro]:
                 start, fields = stack.pop()
                 header = ''.join(p if isinstance(p, str) else text[p.start:p.end] for p in fields[0]).strip()
                 name = '//' if header.startswith('//') else header.casefold()
-                (stack[-1][1][-1] if stack else out).append(_Macro(name, fields[1:], start, end))
+                args = fields[1:]
+                leading = fields[0][0] if fields[0] else ''
+                if name not in MACROS and name != 'setvar' and isinstance(leading, str) and (m := re.match(r'\s*(getvar|setvar|roll|random|pick)\s+', leading, re.IGNORECASE)):
+                    name = m[1].casefold()
+                    args = [[leading[m.end():], *fields[0][1:]], *args]
+                (stack[-1][1][-1] if stack else out).append(_Macro(name, args, start, end))
             case '::' if stack:
                 stack[-1][1].append([])
             case ':' if stack and len(stack[-1][1]) == 1 and ''.join(
@@ -107,17 +112,17 @@ def _variable(context: MacroContext, args: list[str], index: int) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
-def _roll(context: MacroContext, args: list[str], index: int) -> str:
-    if not args:
-        return ''
+def _roll(context: MacroContext, args: list[str], index: int) -> str | None:
+    if len(args) != 1:
+        return None
     try:
         count, sides, modifier = parse_expression(args[0])
     except ValueError:
-        return ''
+        return None
     return str(sum(roll_group(count, sides)) + modifier)
 
 
-_Resolve = Callable[[MacroContext, list[str], int], str]
+_Resolve = Callable[[MacroContext, list[str], int], str | None]
 _FIELDS = ('char', 'user', 'persona', 'scenario', 'description', 'personality',
            'lastmessage', 'lastusermessage', 'lastcharmessage')
 
@@ -149,7 +154,7 @@ def _known(part: _Macro) -> bool:
         node = pending.pop()
         if node.name in _SPECIAL:
             continue
-        if node.name not in MACROS:
+        if node.name not in MACROS and node.name != 'setvar':
             return False
         pending.extend(p for arg in node.args for p in arg if isinstance(p, _Macro))
     return True
@@ -165,6 +170,12 @@ def clean_macros(text: str, strip_unknown: bool) -> str:
 
 
 def render_macros(text: str, context: MacroContext, index: int) -> tuple[str, bool]:
+    return render_template(text, context, index, {})[:2]
+
+
+def render_template(text: str, context: MacroContext, index: int, variables: Mapping[str, str]) -> tuple[str, bool, dict[str, str]]:
+    """Propagate authored setvar values only within this request, never into persisted MVU state."""
+    local = dict(variables)
     volatile = False
 
     def join(parts: list[str | _Macro], replacements: dict[int, str]) -> str:
@@ -191,14 +202,24 @@ def render_macros(text: str, context: MacroContext, index: int) -> tuple[str, bo
     replacements: dict[int, str] = {}
     while pending:
         part, expanded = pending.pop()
-        if (resolve := MACROS.get(part.name)) is None:
+        resolve = MACROS.get(part.name)
+        if resolve is None and part.name != 'setvar':
             continue
         if expanded:
-            volatile |= part.name in _VOLATILE
             args = [join(arg, replacements).strip() for arg in part.args]
-            replacements[part.start] = resolve(context, args, index)
+            if part.name == 'setvar':
+                if len(args) == 1:
+                    args = args[0].split(maxsplit=1)
+                if len(args) == 2 and args[0]:
+                    local[args[0]] = args[1]
+                    replacements[part.start] = ''
+            elif resolve:
+                value = local[args[0]] if part.name == 'getvar' and args and args[0] in local else resolve(context, args, index)
+                if value is not None:
+                    replacements[part.start] = value
+                    volatile |= part.name in _VOLATILE
         else:
             pending.append((part, True))
             pending.extend((child, False) for arg in reversed(part.args)
                            for child in reversed(arg) if isinstance(child, _Macro))
-    return join(parts, replacements), volatile
+    return join(parts, replacements), volatile, local

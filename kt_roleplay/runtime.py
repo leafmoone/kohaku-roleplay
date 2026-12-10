@@ -2,7 +2,7 @@
 
 import json
 import logging
-from asyncio import Lock, Task, create_task, current_task, to_thread
+from asyncio import Lock, Task, create_task, current_task
 from collections.abc import Callable
 from contextvars import ContextVar
 from copy import copy
@@ -43,14 +43,6 @@ from .isolation import (
     owned_rp_tool,
     refresh_rp_prompt,
 )
-from .legacy_plugins import LegacyRequest, configured_plugins, request_plugin
-from .legacy_web import (
-    LegacyReplyCapture,
-    LegacyReplyState,
-    OpeningCounterWrite,
-    legacy_web_message,
-    mvu_reply_has_body,
-)
 from .memory_fork import due as memory_due
 from .memory_fork import finish_novel, novel_identity, novel_ticket, reservation
 from .memory_tables_session import UpdateMemoryTable
@@ -75,7 +67,6 @@ from .novel_revision import (
     reconcile_interrupted_rewrite,
     variant_id,
 )
-from .paths import library_dir
 from .play_controls import (
     RollDice,
     UpdateObjective,
@@ -129,7 +120,6 @@ class RoleplayPlugin(BasePlugin):
         self._publishing_opening = False
         self._scripts = ScriptSession(self)
         self._web_panel_scope = ''
-        self._legacy_reply_capture: LegacyReplyCapture | None = None
         self.report_watch = None
         self.can_open_scene = False
         self._scene_feedback: tuple[str, str] | None = None
@@ -229,8 +219,7 @@ class RoleplayPlugin(BasePlugin):
     def _capabilities(self):
         agent = self.binding.host_agent if self.binding else None
         llm = getattr(agent, 'llm', None)
-        model = getattr(getattr(llm, 'config', None), 'model', '') or getattr(self.binding, 'model', '')
-        return detect_provider_capabilities(llm, model)
+        return detect_provider_capabilities(llm)
 
     def _pack_owners(self):
         pack = (self._record() or {}).get('gameplay_pack') if self.mode == 'tavern' else None
@@ -357,9 +346,6 @@ class RoleplayPlugin(BasePlugin):
         self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
         agent = context.host_agent
         self._install_request_guard(context)
-        if self.mode == 'tavern' and agent is not None:
-            self._legacy_reply_capture = LegacyReplyCapture(self._capture_legacy_reply)
-            agent.output_router.add_secondary(self._legacy_reply_capture)
         if self.mode not in ("novel", "npc") or agent is None:
             return
         original = agent._collect_and_push_feedback
@@ -541,28 +527,6 @@ class RoleplayPlugin(BasePlugin):
         state = upgrade_script_clock(play.script_state, turn - int(before_current))
         self._save(play.model_copy(update={"script_state": state}).model_dump())
 
-    def _capture_legacy_reply(self, text: str) -> None:
-        if not self._runtime_active:
-            return
-        agent = self.binding.host_agent if self.binding else None
-        turn = self._script_turn_index()
-        if agent is None or not agent.is_processing or turn is None or turn == 0:
-            return
-        record = self._record()
-        if not record or not record.get('web_panel_ready', True) or not (opening := record.get('legacy_opening_web')):
-            return
-        marked = opening['marker'] in text
-        if not marked and not opening.get('mvu_status_adapter'):
-            return
-        play = TavernSession.model_validate(record)
-        if not marked and (not mvu_reply_has_body(text) or play.mvu is None
-                           or not approved(play.scripts, play.script_state)):
-            return
-        reply = LegacyReplyState(turn=turn, text=text, values=play.mvu.values if play.mvu else {})
-        if reply != play.legacy_reply_web:
-            self._save(play.model_copy(update={'legacy_reply_web': reply}).model_dump())
-            self.ui_emit('state', self.ui_state())
-
     def _detach_runtime_hooks(self) -> None:
         self._clear_request_state()
         self._runtime_active = False
@@ -575,11 +539,6 @@ class RoleplayPlugin(BasePlugin):
         self._guarded_chat = None
         if not self._publishing_opening:
             self._opening_id = None
-        if self._legacy_reply_capture is not None:
-            self._legacy_reply_capture.detach()
-            if self.binding and self.binding.host_agent:
-                self.binding.host_agent.output_router.remove_secondary(self._legacy_reply_capture)
-            self._legacy_reply_capture = None
         self._web_panel_scope = ''
         self._next_mvu_sibling = None
         self._checked_mvu_provider = None
@@ -803,13 +762,6 @@ class RoleplayPlugin(BasePlugin):
         changed = not json_equal(before, after)
         assert settled.mvu is not None
         settled = settled.model_copy(update={'mvu': settled.mvu.model_copy(update={'settled_turn': turn})})
-        legacy = play.legacy_opening_web
-        if legacy and legacy.counter and play.mvu and settled.mvu and self._script_turn_index() == play.openingTurn:
-            # Integer eligibility is stricter than Python's numeric equality (35 == 35.0).
-            old, new = play.mvu.values, settled.mvu.values
-            if old != new or legacy.counter.current(old) != legacy.counter.current(new):
-                opening = legacy.model_copy(update={'values': new, 'counter_revision': legacy.counter_revision + 1})
-                settled = settled.model_copy(update={'legacy_opening_web': opening})
         self._save(settled.model_dump())
         self.ui_emit('state', self.ui_state())
         return changed
@@ -830,51 +782,6 @@ class RoleplayPlugin(BasePlugin):
         except (ValueError, RecursionError) as exc:
             raise SceneError(str(exc)) from exc
         return play.model_copy(update={'mvu': mvu, 'script_state': state})
-
-    def _opening_web_message(self, play: TavernSession, values: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        return legacy_web_message(0, play.greeting, values, play.mvu_public)
-
-    def _opening_counter_value(self, play: TavernSession) -> int | None:
-        legacy = play.legacy_opening_web
-        agent = self.binding.host_agent if self.binding else None
-        if (not self._runtime_active or not agent or agent.is_processing or self._script_turn_index() != play.openingTurn or not play.openingSent
-                or not play.web_panel_ready or not play.mvu or not legacy or not legacy.mvu_read_enabled
-                or not legacy.counter or legacy.counter.public_id() not in play.mvu_public):
-            return None
-        return legacy.counter.current(play.mvu.values)
-
-    async def _write_opening_counter(self, requested: OpeningCounterWrite, token: str) -> dict:
-        binding = self.binding
-        if not binding or (store := binding.session_store) is None or (agent := binding.host_agent) is None:
-            raise OwnerArgumentError('The opening counter requires a persistent tavern session')
-
-        def same_session() -> bool:
-            return (self.binding is binding and binding.session_store is store and binding.host_agent is agent
-                    and token == self._web_panel_scope)
-
-        async with self._scripts.lock:
-            if not same_session() or not (record := self._record()):
-                raise OwnerArgumentError('The card web panel session changed; open the panel again')
-            play = TavernSession.model_validate(record)
-            legacy = play.legacy_opening_web
-            now = self._opening_counter_value(play)
-            if now is None or legacy is None or legacy.counter is None:
-                raise OwnerArgumentError('The opening counter is no longer writable')
-            if requested.revision != legacy.counter_revision or requested.expected != now:
-                raise OwnerArgumentError('The opening counter changed; read the current value again')
-            grant = legacy.counter
-            if abs(requested.value - now) != 1 or not grant.minimum <= requested.value <= grant.maximum:
-                raise OwnerArgumentError('The opening counter can only change by one step within its granted range')
-            change = MvuChange(path=grant.path, op='set', value=requested.value)
-            settled = await self._prepare_mvu_update(play, record, [change], 'manual')
-            if (not same_session() or self._record() != record or self._opening_counter_value(play) != now
-                    or settled.mvu is None or grant.current(settled.mvu.values) != requested.value):
-                raise OwnerArgumentError('The opening counter could not be settled in the current game')
-            after = legacy.model_copy(update={'values': settled.mvu.values, 'counter_revision': legacy.counter_revision + 1})
-            settled = settled.model_copy(update={'legacy_opening_web': after})
-            self._save(settled.model_dump())
-            self.ui_emit('state', self.ui_state())
-            return {'revision': after.counter_revision, 'data': self._opening_web_message(settled, after.values)['data']}
 
     def story(self) -> Story:
         if not self.novel or self.mode != "novel":
@@ -1002,21 +909,6 @@ class RoleplayPlugin(BasePlugin):
 
     def _used_note(self, note: AuthorNote) -> bool:
         return bool(note.once and note.text and self._note_ticket == self._note_key(note))
-
-    async def _request_legacy_plugin(self, call: LegacyRequest, panel_scope: str | None) -> dict[str, JsonValue]:
-        record = self._record()
-        if not record or call.pluginId not in record.get('legacy_plugins', []):
-            raise OwnerArgumentError(f'Legacy plugin {call.pluginId} is not enabled in this tavern')
-        binding = self.binding
-        providers = await to_thread(configured_plugins, library_dir())
-        if self.binding is not binding or not self._runtime_active:
-            raise OwnerArgumentError('The tavern changed before the plugin request; open the panel again')
-        current = self._record()
-        if panel_scope is not None and panel_scope != self._web_panel_scope:
-            raise OwnerArgumentError('The card web panel session changed; open the panel again')
-        if not current or call.pluginId not in current.get('legacy_plugins', []):
-            raise OwnerArgumentError(f'Legacy plugin {call.pluginId} is no longer enabled in this tavern')
-        return await to_thread(request_plugin, providers, call)
 
     async def ui_call(self, action: str, args: dict[str, object], context, *,
                       prepared_worldbook: WorldbookSnapshot | None = None, prepared_preset: SessionPreset | None = None,

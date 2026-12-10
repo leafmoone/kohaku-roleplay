@@ -32,7 +32,7 @@ def _run_worker(script: CardScript, values: dict[str, JsonValue], event: str, ar
     assert_js_numbers(values)
     assert_js_numbers(args)
     data = {"values": values, "event": event, "args": args, "buttons": _button_rows(buttons),
-            "code": script.content, "module": script.module}
+            "code": script.content}
     # User/reply text is already bounded in characters by the host, before JSON escaping.
     if event == "tool" and len(json.dumps(args, ensure_ascii=True, allow_nan=False).encode("ascii")) > 4096:
         raise CardScriptError("Card script arguments are too large")
@@ -93,7 +93,7 @@ def _appended_rows(buttons: list[ScriptButton], proposals: object) -> list[Scrip
 def run_mvu_update(scripts: list[CardScript], values: dict[str, JsonValue], update,
                    appended: dict[str, list[ScriptButton]]) -> tuple[dict[str, JsonValue], dict[str, list[str]], dict[str, list[ScriptButton]], list[str]]:
     current = {s.id: effective_buttons(s, appended.get(s.id, [])) for s in scripts}
-    bundle = [{'id': s.id, 'code': s.content, 'buttons': _button_rows(current[s.id]), 'module': s.module} for s in scripts]
+    bundle = [{'id': s.id, 'code': s.content, 'buttons': _button_rows(current[s.id])} for s in scripts]
     result = _worker_result({'scripts': bundle, 'values': values, 'update': update}, mvu=True)
     if not isinstance(result.get('values'), dict):
         raise CardScriptError('Invalid response from MVU worker')

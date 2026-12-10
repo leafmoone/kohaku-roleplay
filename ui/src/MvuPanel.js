@@ -431,7 +431,7 @@ export const MvuPanel = {
     };
 
     async function handleRetryFork() {
-      if (controlsLocked.value || !props.runtimeActive || typeof props.retryMvuFork !== "function") {
+      if (controlsLocked.value || typeof props.retryMvuFork !== "function") {
         return;
       }
       actionBusy.value = true;
@@ -623,7 +623,7 @@ export const MvuPanel = {
         <ActionButton
           v-if="canRetryFork"
           size="sm"
-          :disabled="controlsLocked || !runtimeActive"
+          :disabled="controlsLocked"
           data-testid="kt-rp-mvu-retry-fork-btn"
           @click="handleRetryFork"
         >

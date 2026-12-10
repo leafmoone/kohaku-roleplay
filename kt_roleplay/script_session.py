@@ -3,12 +3,11 @@
 from asyncio import Lock
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from .card_scripts import (
     CardScript,
     ScriptButton,
-    script_fingerprint,
     visible_script_buttons,
 )
 from .mvu_history import journal
@@ -19,7 +18,7 @@ from .script_tool import CardScriptError, effective_buttons, run_card_script
 
 class SessionScripts(BaseModel):
     model_config = ConfigDict(strict=True)
-    approved: str | None = None
+    approved: bool = False
     clock: Literal["history", "turn"] = "history"
     seen: dict[Literal["opening", "user", "assistant"], int] = Field(default_factory=dict)
     issues: dict[str, str] = Field(default_factory=dict)
@@ -27,6 +26,12 @@ class SessionScripts(BaseModel):
     inactive_events: dict[str, list[str]] = Field(default_factory=dict)
     appended_buttons: dict[str, list[ScriptButton]] = Field(default_factory=dict)
     button_receipts_current: bool = False
+
+    @field_validator('approved', mode='before')
+    @classmethod
+    def read_old_consent(cls, value: object) -> object:
+        # Historical saves stored a digest for an approved session snapshot and null for disabled.
+        return bool(value) if value is None or isinstance(value, str) else value
 
 
 def upgrade_button_receipts(state: SessionScripts) -> SessionScripts:
@@ -60,7 +65,7 @@ def upgrade_script_clock(state: SessionScripts, last_turn: int) -> SessionScript
 
 
 def approved(bundle: list[CardScript], state: SessionScripts) -> list[CardScript]:
-    if state.approved is None or state.approved != script_fingerprint(bundle):
+    if not state.approved:
         return []
     return [script for script in bundle if script.enabled and not script.issue]
 

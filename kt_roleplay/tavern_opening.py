@@ -1,23 +1,16 @@
 """Prepare a tavern snapshot without publishing or writing the session."""
-from asyncio import to_thread
 from collections.abc import Callable
 from pathlib import Path
 
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 
-from .card_scripts import CardScript, script_fingerprint
+from .card_scripts import CardScript
 from .cards import ParsedCard
-from .legacy_web import (
-    LegacyOpeningState,
-    has_mvu_status_adapter,
-)
 from .library import card_scripts_default
 from .lore import LoreBook
-from .module_linker import link_card_scripts
 from .mvu import MvuInit, inspect_initializers, is_initializer
 from .mvu_legacy import split_opening
 from .mvu_settlement import settle_mvu_candidate
-from .opening_page_library import cached_opening_panel
 from .persona_library import resolve_player_persona
 from .portraits import rules_for
 from .projections import Player, expand
@@ -93,16 +86,13 @@ async def prepare_tavern_opening(
     enable_requested = (choice.enableCardScripts if 'enableCardScripts' in choice.model_fields_set
                         else script_host_ok and mvu is not None and any(s.enabled for s in scripts)
                         and card_scripts_default(directory))
-    if enable_requested and script_host_ok and mvu is not None:
-        scripts = await to_thread(link_card_scripts, directory, choice.cardId, scripts)
-        ensure_current()
     script_card_ok = mvu is not None and any(s.enabled and not s.issue for s in scripts)
     if choice.enableCardScripts and not script_host_ok:
         raise OwnerArgumentError(SCRIPT_CLOCK_UNAVAILABLE)
     if choice.enableCardScripts and not script_card_ok:
         raise card_scripts_unavailable(scripts, mvu)
     enable_scripts = enable_requested and script_host_ok and script_card_ok
-    script_state = SessionScripts(clock='turn', approved=script_fingerprint(scripts) if enable_scripts else None,
+    script_state = SessionScripts(clock='turn', approved=enable_scripts,
                                   button_receipts_current=True)
     if block is not None and mvu is not None:
         try:
@@ -111,29 +101,7 @@ async def prepare_tavern_opening(
         except (ValueError, RecursionError):
             mvu = mvu.model_copy(update={'issues': {**mvu.issues, 'invalid_opening_update': 1}})
         ensure_current()
-    web_panel, legacy_state, web_panel_issue = card.web_panel, None, None
-    if web_panel is None:
-        rule = next((row for row in card.legacy_web_rules if row.marker in opening), None)
-        marker, mvu_read_enabled = None, False
-        if rule is not None:
-            web_panel, marker, web_panel_issue = rule.panel, rule.marker, None
-        elif (remote := card.legacy_remote_opening) is not None and remote.marker in opening:
-            web_panel, web_panel_issue, _ = await to_thread(
-                cached_opening_panel, directory, choice.cardId, remote,
-                allow_modules=choice.enableOpeningModules,
-                runtime=choice.openingPageRuntime, require_linked=choice.enableOpeningMvuRead,
-            )
-            ensure_current()
-            marker = remote.marker
-            mvu_read_enabled = choice.enableOpeningMvuRead
-        if web_panel is not None and marker is not None:
-            legacy_state = LegacyOpeningState(marker=marker, values={},
-                                              mvu_status_adapter=has_mvu_status_adapter(marker, card.scripts),
-                                              mvu_read_enabled=mvu_read_enabled)
-    if counter := choice.openingMvuCounter:
-        if not legacy_state or not legacy_state.mvu_read_enabled or not mvu or counter.current(mvu.values) is None:
-            raise OwnerArgumentError('Choose an existing initialized integer in the linked opening for this counter')
-        legacy_state = legacy_state.model_copy(update={'counter': counter})
+    web_panel = card.web_panel or next((r.panel for r in card.opening_panels if r.marker in opening), None)
     player, persona_id = player_snapshot
     return TavernSession(
         cardId=choice.cardId, card=card.fields, player=player, personaId=persona_id,
@@ -145,6 +113,6 @@ async def prepare_tavern_opening(
         native_panels=card.native_panels, invalid_native_panels=card.invalid_native_panels,
         mvu=mvu, mvu_legacy=legacy_mvu,
         gameplay_pack=card.gameplay_pack, web_panel=web_panel, web_panel_ready=web_panel is None,
-        web_panel_issue=web_panel_issue, legacy_opening_web=legacy_state, scripts=scripts,
+        scripts=scripts,
         script_state=script_state, display_regex_rules=card.display_regex_rules,
     ), enable_scripts

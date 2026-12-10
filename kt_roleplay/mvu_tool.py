@@ -6,6 +6,7 @@ from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field
 
 from .mvu import MvuChange
+from .mvu_legacy import MAX_UPDATE_CHARS
 from .tool_base import DirectTool
 
 
@@ -50,7 +51,7 @@ class UpdateMvu(DirectTool):
 
 class MvuLegacyArgs(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    update: str = Field(min_length=1, max_length=16_384)
+    update: str = Field(min_length=1, max_length=MAX_UPDATE_CHARS)
 
 
 class ApplyMvuUpdate(UpdateMvu):

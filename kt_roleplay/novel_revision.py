@@ -456,10 +456,3 @@ async def call_revision(host, action: str, args: dict[str, object]) -> dict[str,
                                        "lastPlayerInput": selected.lastPlayerInput if selected else ledger.lastPlayerInput})
     sync_story_to_cast(host, variant.story, metadata={LEDGER: ledger.model_dump()})
     return _emit(host)
-
-
-def canonical_chapters(story: Story) -> str:
-    rows = [{"number": chapter.number, "title": chapter.title, "cleanProse": split_choices(chapter.prose)[0][-1800:]}
-            for chapter in story_chapters(story)[-3:]]
-    return ("\nCanonical committed chapters (recent tails): " + json.dumps(rows, ensure_ascii=False) +
-            "\nThese chapters and the current Story state supersede earlier assistant drafts and adjudications in chat history.")

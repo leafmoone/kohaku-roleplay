@@ -134,6 +134,19 @@ def public_values(values: dict[str, JsonValue], selections: list[str]) -> list[d
     return [{**option, "value": value} for option, value in _leaves(values) if option["id"] in chosen]
 
 
+def public_tree(values: dict[str, JsonValue], selections: list[str]) -> dict[str, JsonValue]:
+    tree = {}
+    for row in public_values(values, selections):
+        identity = row['id']
+        assert isinstance(identity, str)
+        *prefix, key = json.loads(identity)
+        parent = tree
+        for part in prefix:
+            parent = parent.setdefault(part, {})
+        parent[key] = row['value']
+    return tree
+
+
 def is_described_value(value: JsonValue) -> TypeGuard[list[JsonValue]]:
     return (isinstance(value, list) and len(value) == 2 and isinstance(value[1], str)
             and not isinstance(value[0], (dict, list)))

@@ -13,9 +13,8 @@ from kohakuterrarium.modules.ui_owner import (
 )
 from pydantic import ValidationError
 
-from .card_assets import prepare_card_assets
 from .card_editor import CopyRequest, edit_draft, save_copy
-from .cards import MAX_CARD_BYTES, CardError, card_format, parse_card
+from .cards import MAX_CARD_BYTES, CardError, card_format
 from .charx import MAX_ARCHIVE_BYTES
 from .default_narrator import default_narrator_png_card, default_narrator_view
 from .library import (
@@ -29,14 +28,6 @@ from .library import (
     set_card_scripts_default,
 )
 from .library_view import card_detail, media_view, portrait_view
-from .module_library import snapshot_modules
-from .opening_page_library import (
-    opening_module_dependencies,
-    opening_module_plan,
-    opening_page_dependencies,
-    snapshot_opening_module,
-    snapshot_opening_page,
-)
 from .paths import library_dir
 from .persona_library import (
     CreateUserPersona,
@@ -62,8 +53,6 @@ from .preset_library import (
     set_default_preset,
 )
 from .presets import BUILTIN_IMMERSIVE_ID, MAX_PRESET_BYTES
-from .script_dependencies import script_dependencies
-from .tavern_artifacts import inspect_tavern_artifacts
 from .tavern_extension_manifest import inspect_tavern_extension
 from .worldbook_library import (
     MAX_WORLDBOOK_BYTES,
@@ -112,13 +101,6 @@ def _card_upload(args: dict[str, object]) -> bytes:
     if not isinstance(source, str) or not source.isascii() or len(source) > 4 * ((MAX_ARCHIVE_BYTES + 2) // 3):
         raise OwnerArgumentError("Expected a Base64-encoded JSON/PNG (12 MiB) or CHARX (32 MiB) card")
     return base64.b64decode(source, validate=True)
-
-
-def _preview_card_dependencies(args: dict[str, object]) -> dict:
-    card = parse_card(_card_upload(args))
-    return {"name": card.fields.name, "scripts": script_dependencies(card.scripts),
-            "tavernArtifacts": inspect_tavern_artifacts(card.book),
-            **({"remoteOpeningPage": page.model_dump()} if (page := card.legacy_remote_opening) else {})}
 
 
 def _copy_default_narrator(directory: Path) -> CardSummary:
@@ -244,50 +226,6 @@ class CardCatalog(UIOwnerMixin):
                 if 'manifest' not in args or set(args) - {'manifest', 'entry'}:
                     raise OwnerArgumentError('Provide a SillyTavern manifest and, optionally, its JavaScript entry')
                 return await asyncio.to_thread(inspect_tavern_extension, args['manifest'], args.get('entry'))
-            if action == "preview_card_dependencies":
-                if set(args) != {"data"}:
-                    raise OwnerArgumentError("Expected only the card file for dependency preview")
-                return await asyncio.to_thread(_preview_card_dependencies, args)
-            if action == "prepare_card_assets":
-                if set(args) != {"id"}:
-                    raise OwnerArgumentError("Choose one card to prepare its authored resources")
-                return await asyncio.to_thread(prepare_card_assets, directory, _id(args))
-            if action == "confirm_card_modules":
-                urls = args.get("urls")
-                if (set(args) != {"id", "urls"} or not isinstance(urls, list) or not urls
-                        or not all(isinstance(url, str) and 0 < len(url) <= 2048 for url in urls)):
-                    raise OwnerArgumentError("Confirm the card and its literal HTTPS module sources")
-                modules = await asyncio.to_thread(snapshot_modules, directory, _id(args), urls)
-                return {"modules": modules}
-            if action == "confirm_card_opening_page":
-                url = args.get("url")
-                if set(args) != {"id", "url"} or not isinstance(url, str) or not 0 < len(url) <= 2048:
-                    raise OwnerArgumentError("Confirm the card and its exact external opening page URL")
-                page = await asyncio.to_thread(snapshot_opening_page, directory, _id(args), url)
-                return {"openingPage": page}
-            if action == "preview_card_opening_dependencies":
-                if set(args) != {"id"}:
-                    raise OwnerArgumentError("Choose the card with the saved opening page")
-                return await asyncio.to_thread(opening_page_dependencies, directory, _id(args))
-            if action == "preview_card_opening_module_plan":
-                if set(args) != {"id"}:
-                    raise OwnerArgumentError("Choose a card to inspect its saved opening-page modules")
-                return await asyncio.to_thread(opening_module_plan, directory, _id(args))
-            if action == "preview_card_opening_module_dependencies":
-                url = args.get("url")
-                if set(args) != {"id", "url"} or not isinstance(url, str) or not 0 < len(url) <= 2048:
-                    raise OwnerArgumentError("Choose the card and its saved parent opening module")
-                return await asyncio.to_thread(opening_module_dependencies, directory, _id(args), url)
-            if action == "confirm_card_opening_module":
-                url = args.get("url")
-                parent = args.get("parentUrl")
-                if (set(args) not in ({"id", "url"}, {"id", "url", "parentUrl"})
-                        or not isinstance(url, str) or not 0 < len(url) <= 2048
-                        or ("parentUrl" in args and (not isinstance(parent, str) or not 0 < len(parent) <= 2048))):
-                    raise OwnerArgumentError("Confirm the card and one module URL from its saved opening page or parent module")
-                assert parent is None or isinstance(parent,str)
-                module = await asyncio.to_thread(snapshot_opening_module, directory, _id(args), url, parent_url=parent)
-                return {"openingModule": module}
             if action == "import":
                 card = await asyncio.to_thread(import_card, directory, _card_upload(args))
                 self.ui_emit("state", await self.ui_state(context))

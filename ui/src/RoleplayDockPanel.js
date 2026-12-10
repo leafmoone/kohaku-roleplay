@@ -29,6 +29,7 @@ import {
   normalizeTavernQuickReplies,
   preserveFresherPresetSlice,
   projectNovelView,
+  requestOpenCardWebApp,
   resolveDefaultPersonaForLaunch,
   resolveEffectiveStoryChoices,
   resolveSessionPresetRevision,
@@ -38,7 +39,6 @@ import {
   splitNovelProseParagraphs,
 } from "./helpers.js";
 import { CardMediaGallery } from "./CardMediaGallery.js";
-import { CardWebPanel } from "./CardWebPanel.js";
 import { CharacterSheetView } from "./CharacterSheetView.js";
 import { DirectorControls } from "./DirectorControls.js";
 import { DockPersonaStyleBar } from "./DockPersonaStyleBar.js";
@@ -77,7 +77,6 @@ export const RoleplayDockPanel = {
   components: {
     ActionButton,
     CardMediaGallery,
-    CardWebPanel,
     CharacterSheetView,
     DirectorControls,
     DockPersonaStyleBar,
@@ -173,7 +172,9 @@ export const RoleplayDockPanel = {
     const headerPinsBusy = ref(false);
     const headerPinsError = ref("");
     const headerPinsSaved = ref(false);
+    const headerPinsLimitReached = ref(false);
     const panelMoreExpanded = ref(false);
+    const libraryNavUnavailable = ref(typeof openTab !== "function");
     let headerPinsSeq = 0;
 
     const resumingScene = ref(false);
@@ -215,8 +216,7 @@ export const RoleplayDockPanel = {
     const tavernJsonlError = ref("");
     const webAppOpening = ref(false);
     let webAppSeq = 0;
-    const legacyWebPanelFallback = ref(false);
-    const webAppOpenedNotice = ref("");
+    const webAppNotice = ref("");
 
     const authoritativeState = shallowRef(owner.state.value || null);
     const state = computed(() => authoritativeState.value || {});
@@ -579,15 +579,6 @@ export const RoleplayDockPanel = {
       { flush: "sync" },
     );
     const sessionPresetRevision = computed(() => resolveSessionPresetRevision(state.value));
-    const mvuPublicSignature = computed(() => {
-      const selected = state.value.mvu?.selected;
-      if (!Array.isArray(selected)) return "[]";
-      const ids = selected
-        .filter((id) => typeof id === "string" && id)
-        .slice()
-        .sort();
-      return JSON.stringify(ids);
-    });
     const mvuTelemetryRefreshKey = computed(() => {
       const mvu = state.value.mvu;
       if (!mvu || typeof mvu !== "object") return "";
@@ -601,12 +592,11 @@ export const RoleplayDockPanel = {
       ]);
     });
     watch(
-      [tavernScopeKey, mvuPublicSignature, () => Boolean(state.value?.webPanel)],
+      [tavernScopeKey, () => Boolean(state.value?.webPanel)],
       () => {
         webAppSeq += 1;
         webAppOpening.value = false;
-        legacyWebPanelFallback.value = false;
-        webAppOpenedNotice.value = "";
+        webAppNotice.value = "";
       },
       { flush: "sync" },
     );
@@ -1116,6 +1106,7 @@ export const RoleplayDockPanel = {
       headerPinsBusy.value = false;
       headerPinsError.value = "";
       headerPinsSaved.value = false;
+      headerPinsLimitReached.value = false;
       branchActionBusy.value = false;
       greetingSwipeBusy.value = false;
       storyChoicesBusy.value = false;
@@ -1144,8 +1135,7 @@ export const RoleplayDockPanel = {
       tavernJsonlError.value = "";
       webAppSeq += 1;
       webAppOpening.value = false;
-      legacyWebPanelFallback.value = false;
-      webAppOpenedNotice.value = "";
+      webAppNotice.value = "";
     });
 
     watch(
@@ -1173,6 +1163,7 @@ export const RoleplayDockPanel = {
         if (!summary) {
           headerPinsDraft.value = [];
           headerPinsDirty.value = false;
+          headerPinsLimitReached.value = false;
           return;
         }
         const optionIds = new Set(summary.options.map((o) => o.id));
@@ -1180,6 +1171,9 @@ export const RoleplayDockPanel = {
           headerPinsDraft.value = [...summary.pinned];
         } else {
           headerPinsDraft.value = headerPinsDraft.value.filter((id) => optionIds.has(id));
+        }
+        if (headerPinsDraft.value.length < summary.maxPins) {
+          headerPinsLimitReached.value = false;
         }
       },
       { immediate: true, deep: true },
@@ -1710,7 +1704,7 @@ export const RoleplayDockPanel = {
       return `kt-rp-header-pin-option-${encodeURIComponent(id)}`;
     }
 
-    function toggleHeaderPinOption(id) {
+    function toggleHeaderPinOption(id, event) {
       const summary = sessionHeaderSummary.value;
       if (!summary || busy.value || headerPinsBusy.value || !id) return;
       if (!summary.options.some((o) => o.id === id)) return;
@@ -1722,12 +1716,20 @@ export const RoleplayDockPanel = {
         headerPinsDirty.value = true;
         headerPinsError.value = "";
         headerPinsSaved.value = false;
+        headerPinsLimitReached.value = false;
       } else if (list.length < summary.maxPins) {
         list.push(id);
         headerPinsDraft.value = list;
         headerPinsDirty.value = true;
         headerPinsError.value = "";
         headerPinsSaved.value = false;
+        headerPinsLimitReached.value = false;
+      } else {
+        if (event?.target) {
+          event.target.checked = false;
+        }
+        headerPinsSaved.value = false;
+        headerPinsLimitReached.value = true;
       }
     }
 
@@ -1738,12 +1740,16 @@ export const RoleplayDockPanel = {
       const seq = ++headerPinsSeq;
       const pushSnap = livePushSeq;
       const optionIds = new Set(summary.options.map((o) => o.id));
-      const ids = headerPinsDraft.value
-        .filter((id) => optionIds.has(id))
-        .slice(0, summary.maxPins);
+      const ids = headerPinsDraft.value.filter((id) => optionIds.has(id));
+      if (ids.length > summary.maxPins) {
+        headerPinsLimitReached.value = true;
+        headerPinsError.value = t("headerSummaryLimitReached", { max: summary.maxPins });
+        return;
+      }
       headerPinsBusy.value = true;
       headerPinsError.value = "";
       headerPinsSaved.value = false;
+      headerPinsLimitReached.value = false;
       actionError.value = "";
       try {
         const nextView = await owner.call("set_header_pins", { ids });
@@ -2096,23 +2102,17 @@ export const RoleplayDockPanel = {
       const scopeSnap = tavernScopeKey.value;
       const seq = ++webAppSeq;
       webAppOpening.value = true;
-      webAppOpenedNotice.value = "";
+      webAppNotice.value = "";
       try {
-        const res = await owner.call("open_card_web_app", {});
+        const result = await requestOpenCardWebApp(owner, t);
         if (seq !== webAppSeq || tavernScopeKey.value !== scopeSnap) return;
-        if (res && typeof res === "object" && res.opened === true) {
-          webAppOpenedNotice.value = t("cardWebPanelCanvasOpened");
-          notify(t("cardWebPanelCanvasOpened"), "success");
-          return;
-        }
-      } catch {
-        if (seq !== webAppSeq || tavernScopeKey.value !== scopeSnap) return;
+        webAppNotice.value = result.message;
+        notify(result.message, result.opened ? "success" : "info");
       } finally {
         if (seq === webAppSeq) {
           webAppOpening.value = false;
         }
       }
-      legacyWebPanelFallback.value = true;
     }
 
     async function toggleStoryChoices() {
@@ -2228,28 +2228,47 @@ export const RoleplayDockPanel = {
       }
     }
 
-    function openLibraryTab() {
+    function tryOpenTabTarget(target) {
+      if (typeof openTab !== "function") return false;
       try {
-        openTab("kohaku-roleplay/studio");
+        return openTab(target) !== false;
       } catch {
-        openLibrarySettings();
+        return false;
       }
+    }
+
+    function openLibrarySettings() {
+      if (
+        tryOpenTabTarget({
+          kind: "settings",
+          id: "settings",
+          section: "ext:kohaku-roleplay/library",
+        })
+      ) {
+        libraryNavUnavailable.value = false;
+        return true;
+      }
+      libraryNavUnavailable.value = true;
+      notify(t("openLibraryUnavailable"), "info");
+      return false;
+    }
+
+    function openLibraryTab() {
+      if (tryOpenTabTarget("kohaku-roleplay/studio")) {
+        libraryNavUnavailable.value = false;
+        return true;
+      }
+      return openLibrarySettings();
     }
 
     function openWorldbooksTab() {
-      try {
-        openTab("kohaku-roleplay/worldbooks");
-      } catch {
-        openLibraryTab();
-      }
+      if (tryOpenTabTarget("kohaku-roleplay/worldbooks")) return true;
+      return openLibraryTab();
     }
 
     function openPresetsTab() {
-      try {
-        openTab("kohaku-roleplay/presets");
-      } catch {
-        openLibraryTab();
-      }
+      if (tryOpenTabTarget("kohaku-roleplay/presets")) return true;
+      return openLibraryTab();
     }
 
     function openNovelReaderTab() {
@@ -2262,14 +2281,6 @@ export const RoleplayDockPanel = {
         privileged.creatureId ||
         "";
       openNovelReaderModal(sid, rootCid, overlayHostId);
-    }
-
-    function openLibrarySettings() {
-      try {
-        openTab({ kind: "settings", id: "settings", section: "ext:kohaku-roleplay/library" });
-      } catch {
-        // Fallback no-op when host doesn't expose settings navigation.
-      }
     }
 
     return {
@@ -2303,7 +2314,6 @@ export const RoleplayDockPanel = {
       tavernStateFields,
       tavernScopeKey,
       memoryScopeKey,
-      mvuPublicSignature,
       mvuTelemetryRefreshKey,
       saveMvuSelection,
       fetchMvuTree,
@@ -2343,7 +2353,9 @@ export const RoleplayDockPanel = {
       headerPinsBusy,
       headerPinsError,
       headerPinsSaved,
+      headerPinsLimitReached,
       panelMoreExpanded,
+      libraryNavUnavailable,
       headerPinTestId,
       toggleHeaderPinOption,
       saveHeaderSummaryPins,
@@ -2386,8 +2398,7 @@ export const RoleplayDockPanel = {
       triggerTavernJsonlImport,
       handleTavernJsonlFileChange,
       webAppOpening,
-      legacyWebPanelFallback,
-      webAppOpenedNotice,
+      webAppNotice,
       openTavernWebPanel,
       sessionPresentationStyle,
       presentationStyleOptions: PRESENTATION_STYLES,
@@ -2457,6 +2468,8 @@ export const RoleplayDockPanel = {
             size="sm"
             variant="ghost"
             icon="i-carbon-notebook"
+            :disabled="libraryNavUnavailable"
+            :title="libraryNavUnavailable ? t('openLibraryUnavailable') : undefined"
             data-testid="kt-rp-open-worldbooks-btn"
             @click="openWorldbooksTab"
           >
@@ -2466,6 +2479,8 @@ export const RoleplayDockPanel = {
             size="sm"
             variant="ghost"
             icon="i-carbon-sliders"
+            :disabled="libraryNavUnavailable"
+            :title="libraryNavUnavailable ? t('openLibraryUnavailable') : undefined"
             data-testid="kt-rp-open-presets-btn"
             @click="openPresetsTab"
           >
@@ -2475,6 +2490,8 @@ export const RoleplayDockPanel = {
             size="sm"
             variant="ghost"
             icon="i-carbon-book"
+            :disabled="libraryNavUnavailable"
+            :title="libraryNavUnavailable ? t('openLibraryUnavailable') : undefined"
             data-testid="kt-rp-open-library-btn"
             @click="openLibraryTab"
           >
@@ -3382,7 +3399,7 @@ export const RoleplayDockPanel = {
           </div>
 
           <div
-            v-if="state.webPanel && !legacyWebPanelFallback"
+            v-if="state.webPanel"
             class="ktrp-card-box ktrp-web-panel-box"
             data-testid="kt-rp-web-panel-section"
           >
@@ -3392,7 +3409,7 @@ export const RoleplayDockPanel = {
                   {{ state.webPanel?.title || t('cardWebPanelDefaultTitle') }}
                 </strong>
                 <span
-                  v-if="!runtimeActive || state.webPanel?.readOnly"
+                  v-if="!runtimeActive"
                   class="ktrp-chip ktrp-chip--warn"
                   data-testid="kt-rp-web-panel-readonly-badge"
                 >
@@ -3412,27 +3429,14 @@ export const RoleplayDockPanel = {
               </div>
             </div>
             <p
-              v-if="webAppOpenedNotice"
+              v-if="webAppNotice"
               class="ktrp-muted"
               role="status"
               data-testid="kt-rp-web-app-opened-status"
             >
-              {{ webAppOpenedNotice }}
+              {{ webAppNotice }}
             </p>
           </div>
-          <CardWebPanel
-            v-else-if="state.webPanel || state.webPanelIssue"
-            :key="'web:' + tavernScopeKey + ':' + mvuPublicSignature"
-            :owner="owner"
-            :scope-key="tavernScopeKey"
-            :mvu-public-signature="mvuPublicSignature"
-            :web-panel-meta="state.webPanel || null"
-            :web-panel-issue="state.webPanelIssue || ''"
-            :runtime-active="runtimeActive"
-            :player-name="state.player?.name || 'Player'"
-            :character-name="state.name || ''"
-            :auto-open="legacyWebPanelFallback"
-          />
 
           <div
             v-if="tavernStateFields.length"
@@ -3692,6 +3696,14 @@ export const RoleplayDockPanel = {
             <p class="ktrp-muted">
               {{ t('headerSummaryHint', { max: sessionHeaderSummary.maxPins }) }}
             </p>
+            <p
+              v-if="headerPinsLimitReached || headerPinsDraft.length >= sessionHeaderSummary.maxPins"
+              class="ktrp-muted"
+              role="status"
+              data-testid="kt-rp-header-pins-limit-hint"
+            >
+              {{ t('headerSummaryLimitReached', { max: sessionHeaderSummary.maxPins }) }}
+            </p>
 
             <div
               v-if="headerPinsError"
@@ -3721,15 +3733,10 @@ export const RoleplayDockPanel = {
                   <input
                     type="checkbox"
                     :checked="headerPinsDraft.includes(opt.id)"
-                    :disabled="
-                      busy ||
-                      headerPinsBusy ||
-                      (!headerPinsDraft.includes(opt.id) &&
-                        headerPinsDraft.length >= sessionHeaderSummary.maxPins)
-                    "
+                    :disabled="busy || headerPinsBusy"
                     :data-testid="headerPinTestId(opt.id)"
                     :data-pin-id="opt.id"
-                    @change="toggleHeaderPinOption(opt.id)"
+                    @change="toggleHeaderPinOption(opt.id, $event)"
                   />
                   <span>{{ opt.label }}</span>
                 </label>
@@ -3859,7 +3866,14 @@ export const RoleplayDockPanel = {
             <div v-else-if="cardsLoading && !cards.length" class="ktrp-muted">{{ t('loading') }}</div>
             <div v-else-if="!cards.length" class="ktrp-empty" data-testid="kt-rp-panel-no-cards">
               <p>{{ t('noCardsInPanel') }}</p>
-              <ActionButton size="sm" @click="openLibraryTab">{{ t('openLibrary') }}</ActionButton>
+              <ActionButton
+                size="sm"
+                :disabled="libraryNavUnavailable"
+                :title="libraryNavUnavailable ? t('openLibraryUnavailable') : undefined"
+                @click="openLibraryTab"
+              >
+                {{ t('openLibrary') }}
+              </ActionButton>
             </div>
             <select
               v-else

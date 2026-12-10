@@ -1,5 +1,6 @@
 """Read the self-contained page declared by an author in a CHARX archive."""
 
+import re
 from zipfile import ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -20,6 +21,28 @@ class WebPanel(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
     title: str
     html: str
+
+
+class OpeningPanel(BaseModel):
+    marker: str
+    panel: WebPanel
+
+
+def read_opening_panels(rules: object, greetings: list[str]) -> dict[int, OpeningPanel]:
+    """Discover literal opening markers backed by an authored HTML document, not a remote loader."""
+    panels: dict[int, OpeningPanel] = {}
+    for index, rule in enumerate(rules if isinstance(rules, list) else []):
+        if (not isinstance(rule, dict) or rule.get('disabled') or rule.get('promptOnly')
+                or rule.get('placement') != [2] or rule.get('minDepth') not in (0, None) or rule.get('trimStrings')):
+            continue
+        marker, title, html = (rule.get(key) for key in ('findRegex', 'scriptName', 'replaceString'))
+        if (not isinstance(marker, str) or not re.fullmatch(r'<[\w-]+\s*/>', marker)
+                or not any(marker in text for text in greetings) or not isinstance(title, str) or not isinstance(html, str)):
+            continue
+        page = re.fullmatch(r'\s*(?:```(?:html)?\s*\n)?((?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>.*</html>)\s*(?:```)?\s*', html, re.IGNORECASE | re.DOTALL)
+        if page and '{{' not in html and not re.search(r"\$(?:[0-9&`'$]|<)", html):
+            panels[index] = OpeningPanel(marker=marker, panel=WebPanel(title=title, html=page[1]))
+    return panels
 
 
 def read_web_panel(archive: ZipFile, members: dict[str, ZipInfo], declaration: object) -> WebPanel:

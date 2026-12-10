@@ -73,8 +73,8 @@ def _compile(text: str) -> str | None:
         tail = re.sub(r'^\r?\n', '', tail)
     chunks.append('$ktOutput(' + json.dumps(tail) + ');')
     compiled = 'async ($ktOutput, getvar, _, $ktPlayer) => {\n' + '\n'.join(chunks) + '\n}'
-    refs, invalid, truncated = scan_modules(compiled)
-    return None if refs or invalid or truncated else compiled
+    refs, invalid = scan_modules(compiled)
+    return None if refs or invalid else compiled
 
 
 def render_templates(texts: list[str], values: dict, player: str) -> tuple[dict[str, str], int]:

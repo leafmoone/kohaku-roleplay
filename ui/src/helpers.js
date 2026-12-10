@@ -11,17 +11,12 @@ export const DEFAULT_MAX_PRESET_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_NOVEL_MEDIA_BYTES = 8 * 1024 * 1024;
 export const PRESENTATION_STYLES = ["prose", "interactive", "game"];
 
-export function validateWorldbookFile(file, maxBytes = DEFAULT_MAX_WORLDBOOK_BYTES) {
-  if (!file || typeof file.size !== "number") {
+export function validateWorldbookFile(file, maxBytes) {
+  if (!file || typeof file.size !== "number" || file.size <= 0) {
     return { ok: false, code: "size" };
   }
-  const name = String(file.name || "").toLowerCase();
-  const mime = String(file.type || "").toLowerCase();
-  const isJson = name.endsWith(".json") || mime === "application/json" || mime === "text/json";
-  if (!isJson) {
-    return { ok: false, code: "type" };
-  }
-  if (file.size <= 0 || file.size > maxBytes) {
+  const limit = Number(maxBytes);
+  if (Number.isFinite(limit) && limit > 0 && file.size > limit) {
     return { ok: false, code: "size" };
   }
   return { ok: true };
@@ -85,29 +80,34 @@ const STORY_OR_INSTRUCTION_LINE_RE =
   /(\{\{(char|user|original)\}\}|<\/?[a-z_]+>|^(system|instruction|rules?|scenario|example|dialogue|plot)\s*:|^\s*["“「*])/i;
 
 /**
- * Validate a selected character card file before reading its bytes.
+ * Validate a selected character card file without rejecting unexpected filename extensions.
  */
-export function validateCardFile(
-  file,
-  maxBytes = DEFAULT_MAX_CARD_BYTES,
-  maxArchiveBytes = DEFAULT_MAX_ARCHIVE_BYTES,
-) {
-  if (!file || typeof file.size !== "number") {
-    return { ok: false, code: "size" };
+export function validateCardFile(file, maxBytes, maxArchiveBytes) {
+  const name = String(file?.name || "").toLowerCase();
+  const mime = String(file?.type || "").toLowerCase();
+  const isArchiveHint =
+    name.endsWith(".charx") || name.endsWith(".zip") || mime === "application/zip";
+  const isPngHint = name.endsWith(".png") || mime === "image/png";
+  const inferredKind = isArchiveHint ? "charx" : isPngHint ? "png" : "json";
+  if (!file || typeof file.size !== "number" || file.size <= 0) {
+    return { ok: false, code: "size", kind: inferredKind };
   }
-  const name = String(file.name || "").toLowerCase();
-  const mime = String(file.type || "").toLowerCase();
-  const isJson = name.endsWith(".json") || mime === "application/json" || mime === "text/json";
-  const isPng = name.endsWith(".png") || mime === "image/png";
-  const isCharx = name.endsWith(".charx");
-  if (!isJson && !isPng && !isCharx) {
-    return { ok: false, code: "type" };
+  const archiveCeiling = Number(maxArchiveBytes);
+  const cardCeiling = Number(maxBytes);
+  const ceiling =
+    Number.isFinite(archiveCeiling) && archiveCeiling > 0
+      ? archiveCeiling
+      : Number.isFinite(cardCeiling) && cardCeiling > 0
+        ? cardCeiling
+        : 0;
+  if (ceiling > 0 && file.size > ceiling) {
+    return {
+      ok: false,
+      code: "size",
+      kind: Number.isFinite(archiveCeiling) && archiveCeiling > 0 ? "charx" : inferredKind,
+    };
   }
-  const limit = isCharx ? maxArchiveBytes : maxBytes;
-  if (file.size <= 0 || file.size > limit) {
-    return { ok: false, code: "size", kind: isCharx ? "charx" : isPng ? "png" : "json" };
-  }
-  return { ok: true, kind: isCharx ? "charx" : isPng ? "png" : "json" };
+  return { ok: true, kind: inferredKind };
 }
 
 /**
@@ -1459,20 +1459,14 @@ export function resolveDefaultPersonaForLaunch(catalogSlice, cardId) {
 }
 
 /**
- * Validate a selected preset JSON file against type and byte budget limits.
+ * Validate a selected preset file without rejecting unexpected filename extensions.
  */
 export function validatePresetFile(file, maxBytes) {
-  if (!file || typeof file.size !== "number") {
+  if (!file || typeof file.size !== "number" || file.size <= 0) {
     return { ok: false, code: "size" };
   }
-  const limit = Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_MAX_PRESET_BYTES;
-  const name = String(file.name || "").toLowerCase();
-  const mime = String(file.type || "").toLowerCase();
-  const isJson = name.endsWith(".json") || mime === "application/json" || mime === "text/json";
-  if (!isJson) {
-    return { ok: false, code: "type" };
-  }
-  if (file.size <= 0 || file.size > limit) {
+  const limit = Number(maxBytes);
+  if (Number.isFinite(limit) && limit > 0 && file.size > limit) {
     return { ok: false, code: "size" };
   }
   return { ok: true };
@@ -2802,4 +2796,214 @@ export function formatPresentationStyleLabel(t, styleKey) {
   if (styleKey === "prose") return t("presentationStyleProse");
   if (styleKey === "game") return t("presentationStyleGame");
   return t("presentationStyleInteractive");
+}
+
+/**
+ * Attempt to open a card's native Canvas web app and return crisp player feedback.
+ */
+export async function requestOpenCardWebApp(owner, t) {
+  if (!owner || typeof owner.call !== "function") {
+    return { opened: false, message: t("cardWebPanelUnavailable") };
+  }
+  try {
+    const res = await owner.call("open_card_web_app", {});
+    if (res && typeof res === "object" && res.opened === true) {
+      return { opened: true, message: t("cardWebPanelCanvasOpened") };
+    }
+    return { opened: false, message: t("cardWebPanelUnavailable") };
+  } catch (err) {
+    return {
+      opened: false,
+      message: err?.message || t("cardWebPanelUnavailable"),
+    };
+  }
+}
+
+function clampSummaryMeter(item) {
+  const min = Number.isFinite(Number(item?.min)) ? Number(item.min) : 0;
+  const max = Number.isFinite(Number(item?.max)) ? Number(item.max) : 100;
+  const val = Number.isFinite(Number(item?.value)) ? Number(item.value) : min;
+  return {
+    min,
+    max,
+    value: Math.min(max, Math.max(min, val)),
+  };
+}
+
+/**
+ * Normalize raw summary entries to valid non-empty id/label items without mutating input.
+ */
+export function normalizeHeaderSummaryItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems.filter(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      typeof item.id === "string" &&
+      item.id &&
+      typeof item.label === "string" &&
+      item.label,
+  );
+}
+
+/**
+ * Format a compact single-line summary value shared across header strip and mini panel.
+ */
+export function formatCompactSummaryValue(item, t) {
+  if (!item || typeof item !== "object") return "";
+  const type = item.type;
+  if (type === "meter") {
+    const { max, value } = clampSummaryMeter(item);
+    return `${item.value ?? value}/${max}`;
+  }
+  if (type === "inventory") {
+    const list = Array.isArray(item.items) ? item.items : [];
+    if (!list.length) return t("nativeInventoryEmpty");
+    const preview = list
+      .slice(0, 2)
+      .map((entry) =>
+        t("nativeInventoryItem", {
+          label: entry?.label || "",
+          quantity: entry?.quantity ?? 1,
+        }),
+      )
+      .join(", ");
+    return list.length > 2 ? `${preview} +${list.length - 2}` : preview;
+  }
+  if (type === "quest") {
+    const done = Boolean(item.completed);
+    const status = typeof item.status === "string" ? item.status.trim() : "";
+    const badge = t(done ? "nativeCompleted" : "nativeNotCompleted");
+    return status ? `${status} (${badge})` : badge;
+  }
+  if (type === "list") {
+    const arr = Array.isArray(item.value) ? item.value.map((v) => String(v ?? "")) : [];
+    if (!arr.length) return t("stateFieldEmpty");
+    const joined = arr.slice(0, 3).join(", ");
+    return arr.length > 3 ? `${joined} +${arr.length - 3}` : joined;
+  }
+  if (type === "number") {
+    const hasMin = typeof item.min === "number" && Number.isFinite(item.min);
+    const hasMax = typeof item.max === "number" && Number.isFinite(item.max);
+    if (hasMin && hasMax) return `${item.value}/${item.max}`;
+    return String(item.value ?? "");
+  }
+  if (type === "mvu") {
+    const val = item.value;
+    if (val !== null && typeof val === "object") {
+      try {
+        const raw = JSON.stringify(val);
+        return raw.length > 48 ? `${raw.slice(0, 45)}…` : raw;
+      } catch {
+        return String(val);
+      }
+    }
+    return String(val ?? "");
+  }
+  const str = String(item.value ?? "").trim();
+  if (!str) return t("stateFieldEmpty");
+  return str.length > 48 ? `${str.slice(0, 45)}…` : str;
+}
+
+/**
+ * Format an expanded multi-line summary value for detailed mini-panel rows.
+ */
+export function formatFullSummaryValue(item, t) {
+  if (!item || typeof item !== "object") return "";
+  const type = item.type;
+  if (type === "meter") {
+    const { min, max, value } = clampSummaryMeter(item);
+    return `${item.value ?? value}/${max} (${min}..${max})`;
+  }
+  if (type === "inventory") {
+    const list = Array.isArray(item.items) ? item.items : [];
+    if (!list.length) return t("nativeInventoryEmpty");
+    return list
+      .map((entry) =>
+        t("nativeInventoryItem", {
+          label: entry?.label || "",
+          quantity: entry?.quantity ?? 1,
+        }),
+      )
+      .join("\n");
+  }
+  if (type === "quest") {
+    const done = Boolean(item.completed);
+    const status = typeof item.status === "string" ? item.status.trim() : "";
+    const badge = t(done ? "nativeCompleted" : "nativeNotCompleted");
+    const head = status ? `${status} (${badge})` : badge;
+    const objectives = Array.isArray(item.objectives)
+      ? item.objectives.filter((obj) => obj && typeof obj === "object" && obj.label)
+      : [];
+    if (!objectives.length) return head;
+    const objLines = objectives.map((obj) => {
+      const objBadge = t(obj.done ? "nativeCompleted" : "nativeNotCompleted");
+      return `${obj.label} (${objBadge})`;
+    });
+    return [head, ...objLines].join("\n");
+  }
+  if (type === "list") {
+    const arr = Array.isArray(item.value) ? item.value.map((v) => String(v ?? "")) : [];
+    if (!arr.length) return t("stateFieldEmpty");
+    return arr.join("\n");
+  }
+  if (type === "number") {
+    const hasMin = typeof item.min === "number" && Number.isFinite(item.min);
+    const hasMax = typeof item.max === "number" && Number.isFinite(item.max);
+    if (hasMin && hasMax) return `${item.value}/${item.max} (${item.min}..${item.max})`;
+    if (hasMin) return `${item.value} (>= ${item.min})`;
+    if (hasMax) return `${item.value} (<= ${item.max})`;
+    return String(item.value ?? "");
+  }
+  if (type === "mvu") {
+    const val = item.value;
+    if (val !== null && typeof val === "object") {
+      try {
+        return JSON.stringify(val, null, 2);
+      } catch {
+        return String(val);
+      }
+    }
+    return String(val ?? "");
+  }
+  const str = String(item.value ?? "");
+  if (!str.trim()) return t("stateFieldEmpty");
+  return str;
+}
+
+/**
+ * Project a summary item into compact display text and meter fill percentages.
+ */
+export function projectSummaryRow(item, t) {
+  const hasMeter =
+    item.type === "meter" ||
+    (item.type === "number" &&
+      typeof item.min === "number" &&
+      typeof item.max === "number" &&
+      item.max > item.min);
+  let meterPercent = 0;
+  let meterMin = 0;
+  let meterMax = 100;
+  let meterValue = 0;
+  if (hasMeter) {
+    const clamped = clampSummaryMeter(item);
+    meterMin = clamped.min;
+    meterMax = clamped.max;
+    meterValue = clamped.value;
+    meterPercent =
+      meterMax > meterMin
+        ? Math.round(((meterValue - meterMin) / (meterMax - meterMin)) * 100)
+        : 0;
+  }
+  return {
+    id: item.id,
+    label: item.label,
+    type: String(item.type || "text"),
+    displayValue: formatCompactSummaryValue(item, t),
+    hasMeter,
+    meterPercent,
+    meterMin,
+    meterMax,
+    meterValue,
+  };
 }

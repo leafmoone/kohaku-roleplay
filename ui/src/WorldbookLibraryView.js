@@ -260,12 +260,9 @@ export const WorldbookLibraryView = {
       pendingImportedBook.value = null;
       resetEntryFilters();
 
-      const check = validateWorldbookFile(file, maxWorldbookBytes.value);
+      const check = validateWorldbookFile(file, state.value.maxWorldbookBytes);
       if (!check.ok) {
-        actionError.value =
-          check.code === "type"
-            ? t("worldbookInvalidType")
-            : t("worldbookSizeLimitError", { mb: maxWorldbookMiB.value });
+        actionError.value = t("worldbookSizeLimitError", { mb: maxWorldbookMiB.value });
         return;
       }
 

@@ -32,9 +32,6 @@ def _open(directory: Path) -> Iterator[sqlite3.Connection]:
         database.execute("CREATE TABLE IF NOT EXISTS worldbooks (id TEXT PRIMARY KEY, name TEXT NOT NULL, original BLOB NOT NULL, entry_count INTEGER NOT NULL, supported_count INTEGER NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS card_worldbooks (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, worldbook_id TEXT NOT NULL REFERENCES worldbooks(id) ON DELETE CASCADE)")
         database.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)))")
-        database.execute("CREATE TABLE IF NOT EXISTS card_modules (card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL, PRIMARY KEY (card_id, url))")
-        database.execute("CREATE TABLE IF NOT EXISTS card_opening_pages (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL)")
-        database.execute("CREATE TABLE IF NOT EXISTS card_opening_modules (card_id TEXT NOT NULL REFERENCES card_opening_pages(card_id) ON DELETE CASCADE, url TEXT NOT NULL, source BLOB NOT NULL, PRIMARY KEY (card_id, url))")
         database.execute("CREATE TABLE IF NOT EXISTS presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, original BLOB NOT NULL, document TEXT NOT NULL, block_count INTEGER NOT NULL, flagged_count INTEGER NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS card_presets (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, preset_id TEXT NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS user_personas (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
@@ -91,10 +88,10 @@ def get_card(directory: Path, key: str, *, with_scripts: bool = False) -> Parsed
     card = ParsedCard.model_validate_json(row[0])
     missing = set()
     if with_scripts:
-        missing = {'scripts', 'web_panel', 'legacy_web_rules'} - card.model_fields_set
+        missing = {'scripts', 'web_panel', 'opening_panels'} - card.model_fields_set
         if any('buttons_enabled' not in script.model_fields_set for script in card.scripts):
             missing.add('scripts')
-    missing.update({'legacy_remote_opening', 'display_regex_rules'} - card.model_fields_set)
+    missing.update({'display_regex_rules'} - card.model_fields_set)
     if missing == {'scripts'}:
         card = card.model_copy(update={'scripts': read_card_scripts(original_card(directory, key))})
     elif missing:

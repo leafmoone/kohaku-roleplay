@@ -20,7 +20,13 @@ from .presets import (
     get_builtin_preset,
 )
 from .projections import render_tavern_text
-from .st_macros import MacroContext, canonical_text, history_values, render_macros
+from .st_macros import (
+    MacroContext,
+    canonical_text,
+    history_values,
+    render_macros,
+    render_template,
+)
 
 if TYPE_CHECKING:
     from .tavern_state import TavernGuest
@@ -82,7 +88,7 @@ def _transport(llm) -> str:
     }.get(name, "unknown")
 
 
-def detect_provider_capabilities(llm, model_name: str) -> ProviderCapabilities:
+def detect_provider_capabilities(llm) -> ProviderCapabilities:
     transport = _transport(llm)
 
     tier: Literal["full", "anthropic", "antigravity", "codex"] = "full"
@@ -336,7 +342,7 @@ def _rewrite(text: str, rule: PromptRegexRule, deadline: float, bindings: Mappin
 
 
 def _filtered(history, rules, notes):
-    end = perf_counter() + 0.030
+    end = perf_counter() + 0.200
     result = history.copy()
     total = 0
     for rule in rules:
@@ -345,7 +351,7 @@ def _filtered(history, rules, notes):
         if perf_counter() >= end:
             notes.append("Prompt regex budget exhausted.")
             break
-        deadline = min(end, perf_counter() + 0.005)
+        deadline = min(end, perf_counter() + 0.040)
         edits = []
         try:
             for depth, message in enumerate(reversed(result)):
@@ -386,9 +392,8 @@ def apply_display_regex(
 def project_display_chapters(
     chapters: list[str], rules: list[PromptRegexRule], bindings: Mapping[str, str]
 ) -> list[str]:
-    end = perf_counter() + 0.20
-    return [_display_regex(text, rules, 'assistant', depth, bindings, end, None)[0]
-            for depth, text in enumerate(chapters)]
+    return [apply_display_regex(text, rules, role='assistant', depth=len(chapters) - 1 - idx, bindings=bindings)[0]
+            for idx, text in enumerate(chapters)]
 
 
 def _display_regex(
@@ -423,7 +428,7 @@ def squash_messages(messages: list[dict]) -> list[dict]:
     for row in messages:
         previous = result[-1] if result else None
         if (previous is not None and row.keys() == previous.keys() == {'role', 'content'}
-                and row['role'] == previous['role'] and row['role'] not in ('tool', 'function')
+                and row['role'] == previous['role'] and row['role'] in ('user', 'assistant')
                 and isinstance(row['content'], str) and isinstance(previous['content'], str)):
             result[-1] = {**previous, 'content': f"{previous['content']}\n\n{row['content']}"}
         else:
@@ -465,6 +470,7 @@ def compile_rp_messages(
         'char': char_name, 'user': player_name,
         **history_values((m.get('role', ''), canonical_text(m.get('content'))) for m in messages),
     })
+    variables: dict[str, str] = {}
     volatile_head = False
     # Imported authority needs a separate host decision, never a role label supplied by the file.
     builtin = get_builtin_preset(preset.presetId) if preset else None
@@ -478,7 +484,7 @@ def compile_rp_messages(
         if preset
         else ()
     ):
-        text, volatile = render_macros(block.content, context, block.order)
+        text, volatile, variables = render_template(block.content, context, block.order, variables)
         volatile_head |= block.slot == 'head' and volatile
         text = _CATGODML_MARKERS.sub('', text).strip()
         if not text:
@@ -583,10 +589,13 @@ def compile_rp_messages(
     ) + tail
     inserts[suffix].extend(suffix_rows)
     compiled = list(prefix)
-    for i, row in enumerate(history):
-        compiled.extend(inserts[i])
-        compiled.append(row)
-    compiled.extend(inserts[len(history)])
+    # Depth offsets refer to original history. Insertions split, rather than participate in, squash runs.
+    offset = 0
+    for boundary in sorted({*inserts, len(history)}):
+        span = history[offset:boundary]
+        compiled.extend(squash_messages(span) if preset and preset.runtimeOptions.squashMessages else span)
+        compiled.extend(inserts[boundary])
+        offset = boundary
     last = history[-1] if history else {}
     requested = bool(preset and preset.runtimeOptions.allowPrefill)
     can_prefill = (
@@ -607,7 +616,7 @@ def compile_rp_messages(
         else:
             compiled[-1] = {**compiled[-1], "role": "user"}
     if preset and preset.prefill and can_prefill:
-        text, _ = render_macros(preset.prefill, context, len(preset.blocks))
+        text, _, _ = render_template(preset.prefill, context, len(preset.blocks), variables)
         if text.strip():
             explicit_prefill = text
             if trailing:
@@ -620,8 +629,6 @@ def compile_rp_messages(
             applied = True
     if requested and (trailing or (preset and preset.prefill)) and not can_prefill:
         notes.append("Assistant prefill omitted for this provider or tool turn.")
-    if preset and preset.runtimeOptions.squashMessages:
-        compiled = [*squash_messages(compiled[:-1]), compiled[-1]] if applied else squash_messages(compiled)
     return CompiledRequest(
         compiled,
         json.dumps(prefix, ensure_ascii=False, sort_keys=True),
@@ -664,13 +671,11 @@ def sync_session_sampling(preset, capabilities, llm):
         else:
             extra[key] = list(stops)
             applied['stopStrings'] = list(stops)
-    if values and not capabilities.samplingParams:
-        return {}, {}, [*notes, 'Sampling overrides omitted for this transport.']
     for key, field in SAMPLING_KEYS.items():
         if field not in values:
             continue
         value = values[field]
-        if key in ("max_tokens", "temperature"):
+        if capabilities.samplingParams and key in ("max_tokens", "temperature"):
             kwargs[key] = value
         elif transport == "chat_completions" and key in ("top_p", "frequency_penalty", "presence_penalty") or transport == "anthropic" and key in ("top_p", "top_k"):
             extra[key] = value

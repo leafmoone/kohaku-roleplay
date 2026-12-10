@@ -7,7 +7,6 @@ import {
   useSession,
 } from "@kohakuterrarium/ui-sdk";
 
-import { CardWebPanel } from "./CardWebPanel.js";
 import { CharacterSheetView } from "./CharacterSheetView.js";
 import { normalizeObjectivesList } from "./DirectorControls.js";
 import { MvuStatusBar, isPlainObject } from "./MvuStatusBar.js";
@@ -16,12 +15,16 @@ import { PresetControls } from "./PresetControls.js";
 import {
   extractExplicitPresetRevision,
   findPrivilegedRootCreature,
+  formatFullSummaryValue,
   isRoleplayRuntimeActive,
   normalizeActorMemory,
+  normalizeHeaderSummaryItems,
   normalizeSheet,
   normalizeStateFields,
   preserveFresherPresetSlice,
   projectNovelView,
+  projectSummaryRow,
+  requestOpenCardWebApp,
   resolveSessionPresetRevision,
   shouldApplyPresetStateReply,
 } from "./helpers.js";
@@ -30,170 +33,6 @@ import { allocateOverlayHostId, openNovelReaderModal } from "./readerState.js";
 import { useRoleplayText } from "./strings.js";
 
 const MAX_FALLBACK_SUMMARY_ITEMS = 8;
-
-function clampMeter(item) {
-  const min = Number.isFinite(Number(item?.min)) ? Number(item.min) : 0;
-  const max = Number.isFinite(Number(item?.max)) ? Number(item.max) : 100;
-  const val = Number.isFinite(Number(item?.value)) ? Number(item.value) : min;
-  return {
-    min,
-    max,
-    value: Math.min(max, Math.max(min, val)),
-  };
-}
-
-function formatCompactValue(item, t) {
-  if (!item || typeof item !== "object") return "";
-  const type = item.type;
-  if (type === "meter") {
-    const { max, value } = clampMeter(item);
-    return `${item.value ?? value}/${max}`;
-  }
-  if (type === "inventory") {
-    const list = Array.isArray(item.items) ? item.items : [];
-    if (!list.length) return t("nativeInventoryEmpty");
-    const preview = list
-      .slice(0, 2)
-      .map((entry) =>
-        t("nativeInventoryItem", {
-          label: entry?.label || "",
-          quantity: entry?.quantity ?? 1,
-        }),
-      )
-      .join(", ");
-    return list.length > 2 ? `${preview} +${list.length - 2}` : preview;
-  }
-  if (type === "quest") {
-    const done = Boolean(item.completed);
-    const status = typeof item.status === "string" ? item.status.trim() : "";
-    const badge = t(done ? "nativeCompleted" : "nativeNotCompleted");
-    return status ? `${status} (${badge})` : badge;
-  }
-  if (type === "list") {
-    const arr = Array.isArray(item.value) ? item.value.map((v) => String(v ?? "")) : [];
-    if (!arr.length) return t("stateFieldEmpty");
-    const joined = arr.slice(0, 3).join(", ");
-    return arr.length > 3 ? `${joined} +${arr.length - 3}` : joined;
-  }
-  if (type === "number") {
-    const hasMin = typeof item.min === "number" && Number.isFinite(item.min);
-    const hasMax = typeof item.max === "number" && Number.isFinite(item.max);
-    if (hasMin && hasMax) return `${item.value}/${item.max}`;
-    return String(item.value ?? "");
-  }
-  if (type === "mvu") {
-    const val = item.value;
-    if (val !== null && typeof val === "object") {
-      try {
-        const raw = JSON.stringify(val);
-        return raw.length > 48 ? `${raw.slice(0, 45)}…` : raw;
-      } catch {
-        return String(val);
-      }
-    }
-    return String(val ?? "");
-  }
-  const str = String(item.value ?? "").trim();
-  if (!str) return t("stateFieldEmpty");
-  return str.length > 48 ? `${str.slice(0, 45)}…` : str;
-}
-
-function formatFullValue(item, t) {
-  if (!item || typeof item !== "object") return "";
-  const type = item.type;
-  if (type === "meter") {
-    const { min, max, value } = clampMeter(item);
-    return `${item.value ?? value}/${max} (${min}..${max})`;
-  }
-  if (type === "inventory") {
-    const list = Array.isArray(item.items) ? item.items : [];
-    if (!list.length) return t("nativeInventoryEmpty");
-    return list
-      .map((entry) =>
-        t("nativeInventoryItem", {
-          label: entry?.label || "",
-          quantity: entry?.quantity ?? 1,
-        }),
-      )
-      .join("\n");
-  }
-  if (type === "quest") {
-    const done = Boolean(item.completed);
-    const status = typeof item.status === "string" ? item.status.trim() : "";
-    const badge = t(done ? "nativeCompleted" : "nativeNotCompleted");
-    const head = status ? `${status} (${badge})` : badge;
-    const objectives = Array.isArray(item.objectives)
-      ? item.objectives.filter((obj) => obj && typeof obj === "object" && obj.label)
-      : [];
-    if (!objectives.length) return head;
-    const objLines = objectives.map((obj) => {
-      const objBadge = t(obj.done ? "nativeCompleted" : "nativeNotCompleted");
-      return `${obj.label} (${objBadge})`;
-    });
-    return [head, ...objLines].join("\n");
-  }
-  if (type === "list") {
-    const arr = Array.isArray(item.value) ? item.value.map((v) => String(v ?? "")) : [];
-    if (!arr.length) return t("stateFieldEmpty");
-    return arr.join("\n");
-  }
-  if (type === "number") {
-    const hasMin = typeof item.min === "number" && Number.isFinite(item.min);
-    const hasMax = typeof item.max === "number" && Number.isFinite(item.max);
-    if (hasMin && hasMax) return `${item.value}/${item.max} (${item.min}..${item.max})`;
-    if (hasMin) return `${item.value} (>= ${item.min})`;
-    if (hasMax) return `${item.value} (<= ${item.max})`;
-    return String(item.value ?? "");
-  }
-  if (type === "mvu") {
-    const val = item.value;
-    if (val !== null && typeof val === "object") {
-      try {
-        return JSON.stringify(val, null, 2);
-      } catch {
-        return String(val);
-      }
-    }
-    return String(val ?? "");
-  }
-  const str = String(item.value ?? "");
-  if (!str.trim()) return t("stateFieldEmpty");
-  return str;
-}
-
-function projectSummaryRow(item, t) {
-  const hasMeter =
-    item.type === "meter" ||
-    (item.type === "number" &&
-      typeof item.min === "number" &&
-      typeof item.max === "number" &&
-      item.max > item.min);
-  let meterPercent = 0;
-  let meterMin = 0;
-  let meterMax = 100;
-  let meterValue = 0;
-  if (hasMeter) {
-    const clamped = clampMeter(item);
-    meterMin = clamped.min;
-    meterMax = clamped.max;
-    meterValue = clamped.value;
-    meterPercent =
-      meterMax > meterMin
-        ? Math.round(((meterValue - meterMin) / (meterMax - meterMin)) * 100)
-        : 0;
-  }
-  return {
-    id: item.id,
-    label: item.label,
-    type: String(item.type || "text"),
-    displayValue: formatCompactValue(item, t),
-    hasMeter,
-    meterPercent,
-    meterMin,
-    meterMax,
-    meterValue,
-  };
-}
 
 function isFiniteNumericValue(val) {
   return typeof val === "number" && Number.isFinite(val);
@@ -271,7 +110,6 @@ export const RoleplayMiniPanel = {
   name: "RoleplayMiniPanel",
   components: {
     ActionButton,
-    CardWebPanel,
     CharacterSheetView,
     MvuStatusBar,
     NovelReaderModalHost,
@@ -331,6 +169,10 @@ export const RoleplayMiniPanel = {
 
     const miniObjectiveBusy = ref(false);
     let miniObjectiveSeq = 0;
+
+    const webAppOpening = ref(false);
+    const webAppNotice = ref("");
+    let webAppSeq = 0;
 
     let unmounted = false;
     let focusEpoch = 0;
@@ -570,15 +412,6 @@ export const RoleplayMiniPanel = {
     const tavernScopeKey = computed(() =>
       JSON.stringify([session.value?.id || "", creature.value?.name || "", state.value.cardId || ""]),
     );
-    const mvuPublicSignature = computed(() => {
-      const selected = state.value.mvu?.selected;
-      if (!Array.isArray(selected)) return "[]";
-      const ids = selected
-        .filter((id) => typeof id === "string" && id)
-        .slice()
-        .sort();
-      return JSON.stringify(ids);
-    });
 
     const hasPublicMvuStatus = computed(() => {
       if (!isActiveTavern.value || !state.value.mvu) return false;
@@ -624,15 +457,7 @@ export const RoleplayMiniPanel = {
           ? state.value.headerSummary.maxPins
           : MAX_FALLBACK_SUMMARY_ITEMS;
       return Array.isArray(pinnedItems) && pinnedItems.length > 0
-        ? pinnedItems.filter(
-            (item) =>
-              item &&
-              typeof item === "object" &&
-              typeof item.id === "string" &&
-              item.id &&
-              typeof item.label === "string" &&
-              item.label,
-          )
+        ? normalizeHeaderSummaryItems(pinnedItems)
         : buildPublicFallbackItems(state.value, maxPins, !hasPublicMvuStatus.value);
     });
 
@@ -644,7 +469,7 @@ export const RoleplayMiniPanel = {
       if (!summaryExpanded.value) return [];
       return rawSummaryItems.value.map((raw, idx) => ({
         ...summaryItems.value[idx],
-        fullValue: formatFullValue(raw, t),
+        fullValue: formatFullSummaryValue(raw, t),
       }));
     });
 
@@ -710,6 +535,9 @@ export const RoleplayMiniPanel = {
       diceError.value = "";
       diceNotice.value = "";
       miniObjectiveBusy.value = false;
+      webAppSeq += 1;
+      webAppOpening.value = false;
+      webAppNotice.value = "";
     }
 
     watch(
@@ -1256,6 +1084,36 @@ export const RoleplayMiniPanel = {
       openNovelReaderModal(sid, rootCid, overlayHostId);
     }
 
+    async function openMiniWebPanel() {
+      if (unmounted || webAppOpening.value || !isActiveTavern.value || !state.value?.webPanel) {
+        return;
+      }
+      const epochSnap = focusEpoch;
+      const focusSnap = focusScopeKey.value;
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++webAppSeq;
+      webAppOpening.value = true;
+      webAppNotice.value = "";
+      try {
+        const result = await requestOpenCardWebApp(owner, t);
+        if (
+          unmounted ||
+          epochSnap !== focusEpoch ||
+          focusScopeKey.value !== focusSnap ||
+          tavernScopeKey.value !== scopeSnap ||
+          seq !== webAppSeq
+        ) {
+          return;
+        }
+        webAppNotice.value = result.message;
+        notify(result.message, result.opened ? "success" : "info");
+      } finally {
+        if (!unmounted && seq === webAppSeq) {
+          webAppOpening.value = false;
+        }
+      }
+    }
+
     function itemTestId(id) {
       return `kt-rp-mini-summary-item-${encodeURIComponent(id)}`;
     }
@@ -1285,7 +1143,6 @@ export const RoleplayMiniPanel = {
       storyChoicesBusy,
       headerTitle,
       tavernScopeKey,
-      mvuPublicSignature,
       hasPublicMvuStatus,
       activeObjectivesPreview,
       hasPendingAuthorNote,
@@ -1334,6 +1191,9 @@ export const RoleplayMiniPanel = {
       sessionPresetRevision,
       callPresetAction,
       refreshSessionState,
+      webAppOpening,
+      webAppNotice,
+      openMiniWebPanel,
       openNovelReader,
       itemTestId,
       detailTestId,
@@ -1605,17 +1465,45 @@ export const RoleplayMiniPanel = {
           {{ t('miniPanelNoPublicSummary') }}
         </p>
 
-        <CardWebPanel
+        <div
           v-if="state.webPanel"
-          :key="'mini-web:' + tavernScopeKey + ':' + mvuPublicSignature"
-          :owner="owner"
-          :scope-key="tavernScopeKey"
-          :mvu-public-signature="mvuPublicSignature"
-          :web-panel-meta="state.webPanel"
-          :runtime-active="runtimeActive"
-          :player-name="state.player?.name || 'Player'"
-          :character-name="state.name || ''"
-        />
+          class="ktrp-card-box ktrp-web-panel-box"
+          data-testid="kt-rp-web-panel-section"
+        >
+          <div class="ktrp-row-between ktrp-web-panel-toolbar" data-testid="kt-rp-web-panel-toolbar">
+            <div class="ktrp-inline-actions">
+              <strong class="ktrp-box-head" data-testid="kt-rp-web-panel-title">
+                {{ state.webPanel?.title || t('cardWebPanelDefaultTitle') }}
+              </strong>
+              <span
+                v-if="!runtimeActive"
+                class="ktrp-chip ktrp-chip--warn"
+                data-testid="kt-rp-web-panel-readonly-badge"
+              >
+                {{ t('cardWebPanelReadOnlyBadge') }}
+              </span>
+            </div>
+            <div class="ktrp-inline-actions">
+              <ActionButton
+                size="sm"
+                variant="primary"
+                :disabled="webAppOpening"
+                data-testid="kt-rp-web-panel-open-btn"
+                @click="openMiniWebPanel"
+              >
+                {{ t('cardWebPanelOpenBtn') }}
+              </ActionButton>
+            </div>
+          </div>
+          <p
+            v-if="webAppNotice"
+            class="ktrp-muted"
+            role="status"
+            data-testid="kt-rp-web-app-opened-status"
+          >
+            {{ webAppNotice }}
+          </p>
+        </div>
 
         <div
           v-if="runnableScriptButtonGroups.length"

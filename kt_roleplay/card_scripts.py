@@ -1,11 +1,12 @@
 """Describe the two Tavern Helper declarations; importing a card does not run them."""
 
 import re
-from hashlib import sha256
+from functools import lru_cache
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-_LOCAL_IMPORT = re.compile(r"(?m)(?:^|;)\s*(?:import\s*(?:\(|[\"'{*]|[\w$.]+\s+from\b)|export\s+[^\n]*\bfrom\b)")
+from .script_dependencies import scan_modules
+
 _MAX_CODE_BYTES = 64 * 1024
 _MAX_SCRIPTS = 12
 MAX_SCRIPT_BUTTONS = 32
@@ -18,6 +19,11 @@ class ScriptButton(BaseModel):
     visible: bool
 
 
+@lru_cache(maxsize=32)
+def _requires_module(code: str) -> bool:
+    return ('import' in code or 'export' in code) and bool(scan_modules(code)[0])
+
+
 class CardScript(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     id: str = Field(min_length=1, max_length=120)
@@ -27,7 +33,19 @@ class CardScript(BaseModel):
     buttons: list[str] = Field(default_factory=list, max_length=MAX_SCRIPT_BUTTONS)
     buttons_enabled: bool = True
     issue: str | None = None
-    module: bool = False
+
+    @model_validator(mode='before')
+    @classmethod
+    def local_script(cls, raw: object) -> object:
+        if not isinstance(raw, dict):
+            return raw
+        # Never reinterpret previously linked code as a normal script or broaden its old consent.
+        if raw.get('module') is True:
+            return {**{k: v for k, v in raw.items() if k != 'module'}, 'content': '', 'issue': 'dependency_missing'}
+        data = {k: v for k, v in raw.items() if k != 'module'}
+        if isinstance(code := data.get('content'), str) and _requires_module(code):
+            data['issue'] = 'dependency_missing'
+        return data
 
     def view(self) -> dict[str, object]:
         view = self.model_dump(exclude={'content', 'buttons_enabled'})
@@ -72,8 +90,6 @@ def inspect_card_scripts(extensions: dict | None) -> list[CardScript]:
             code_size = _MAX_CODE_BYTES + 1
         if not code.strip() or code_size > _MAX_CODE_BYTES:
             code, issue = "", "invalid_script"
-        elif _LOCAL_IMPORT.search(code):
-            issue = "module_dependency"
         group = data.get('button')
         buttons = data.get('buttons', group)
         buttons_enabled = not isinstance(group, dict) or group.get('enabled', True) is True
@@ -97,17 +113,3 @@ def visible_script_buttons(script: CardScript, appended: list[ScriptButton]) -> 
     if not script.buttons_enabled:
         return []
     return [*script.buttons, *(row.name for row in appended if row.visible)]
-
-
-def script_fingerprint(bundle: list[CardScript]) -> str:
-    """Scope explicit consent to this version of the declared scripts, not just a card name."""
-    def encode(script: CardScript) -> str:
-        omitted = set()
-        if not script.module:
-            omitted.add('module')
-        if script.buttons_enabled:
-            # Existing snapshots had implicit permission for their visible buttons.
-            omitted.add('buttons_enabled')
-        return script.model_dump_json(ensure_ascii=True, exclude=omitted)
-
-    return sha256('\x1e'.join(map(encode, bundle)).encode('ascii')).hexdigest()

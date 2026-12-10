@@ -21,11 +21,10 @@ from pydantic import (
 
 from .card_scripts import CardScript, inspect_card_scripts
 from .card_state import StateField, decode_fields
-from .card_web import WebPanel, read_web_panel
+from .card_web import OpeningPanel, WebPanel, read_opening_panels, read_web_panel
 from .charx import CardMedia, inspect_charx_media, is_charx, open_charx, read_charx_card
 from .errors import CardError
 from .gameplay_pack import GameplayPack
-from .legacy_web import LegacyRemoteOpening, LegacyWebRule, opening_web_rules
 from .lore import LoreBook
 from .panels import NativePanel, read_panels
 from .portraits import PortraitAsset, PortraitRule, read_portraits
@@ -95,9 +94,8 @@ class ParsedCard(BaseModel):
     scripts: list[CardScript] = Field(default_factory=list)
     gameplay_pack: GameplayPack | None = None
     web_panel: WebPanel | None = None
-    legacy_web_rules: list[LegacyWebRule] = Field(default_factory=list)
+    opening_panels: list[OpeningPanel] = Field(default_factory=list)
     display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
-    legacy_remote_opening: LegacyRemoteOpening | None = None
 
     @cached_property
     def lore(self) -> LoreBook | None:
@@ -220,18 +218,18 @@ def _parse_document(version: Literal[1, 2, 3], data: dict, portrait: bytes | Non
     if cover is not None:
         portrait = base64.b64decode(cover.data)
     openings = [fields.first_mes, *fields.alternate_greetings]
-    legacy_web, remote_opening, consumed = opening_web_rules(extensions, openings, warnings)
     raw_regex = extensions.get('regex_scripts') if isinstance(extensions, dict) else None
+    panels_by_rule = read_opening_panels(raw_regex, openings)
     display_regex, _ = parse_st_regex_rules([
-        row for i, row in enumerate(raw_regex) if i not in consumed
+        row for i, row in enumerate(raw_regex) if i not in panels_by_rule
         and isinstance(row, dict) and st_display_rule(row)
     ] if isinstance(raw_regex, list) else [])
     card = ParsedCard(version=version, fields=fields, book=book, warnings=warnings,
                       portrait=portrait, state_fields=definitions, portraits=portraits, source_format=fmt,
                       native_panels=panels, invalid_native_panels=bad_panels,
                       scripts=inspect_card_scripts(extensions),
-                      gameplay_pack=pack, legacy_web_rules=legacy_web,
-                      legacy_remote_opening=remote_opening, display_regex_rules=display_regex)
+                      gameplay_pack=pack, opening_panels=list(panels_by_rule.values()),
+                      display_regex_rules=display_regex)
     if book is not None:
         _ = card.lore
     return card

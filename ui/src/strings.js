@@ -166,7 +166,6 @@ const EN_FALLBACK = {
   actionFailed: "Action failed",
   sizeLimitError: "Choose a JSON or PNG file up to {mb} MiB.",
   archiveSizeLimitError: "Choose a CHARX file up to {mb} MiB.",
-  invalidFileType: "Only .json, .png, or .charx files are supported.",
   charxReadonlyNotice: "CHARX cards are read-only; inspect media or launch directly.",
   mediaSectionTitle: "Local card media",
   mediaCountBadge: "{count} image(s)",
@@ -378,7 +377,6 @@ const EN_FALLBACK = {
   worldbookRemoveConfirm: "Remove \"{name}\"? Active sessions keep their snapshot.",
   worldbookRemoveTitle: "Remove worldbook",
   worldbookExportBtn: "Export JSON",
-  worldbookInvalidType: "Only .json worldbook files are supported.",
   worldbookSizeLimitError: "Choose a JSON file up to {mb} MiB.",
   worldbookEntriesDirectoryTitle: "Entries ({count})",
   worldbookEntrySearchPlaceholder: "Filter entries by title or keyword…",
@@ -450,90 +448,25 @@ const EN_FALLBACK = {
   sessionScriptsFollowDefaultOff: "Use global default (Disabled)",
   sessionScriptsExplicitOn: "Explicitly enable for this session",
   sessionScriptsExplicitOff: "Explicitly disable for this session",
-  cardDepsPreviewBadge: "External script check",
-  cardDepsPreviewTitle: "Review script files for \"{name}\"",
-  cardDepsPreviewHint: "This card links external script files. Cache selected or skip.",
-  cardDepsImportConfirmModulesBtn: "Import card & download selected modules ({count})",
-  cardDepsImportWithoutModulesBtn: "Import card without remote modules",
-  cardDepsCancelImportBtn: "Cancel import",
-  cardDepsKeepImportedWithoutModulesBtn: "Keep imported card without modules",
-  cardDepsRetryConfirmModulesBtn: "Retry downloading selected modules ({count})",
-  cardDepsImportedDownloadFailedBanner: "\"{name}\" imported, but download failed: {error}",
-  cardDepsImportedRefreshFailedBanner: "\"{name}\" imported, but list refresh failed.",
-  cardDepsRetryRefreshBtn: "Retry refresh",
-  cardDepsDetailTitle: "Script Resources & Cache",
-  cardDepsDetailHint: "Inspect external script files and local cache.",
-  cardDepsSavedModulesTitle: "Cached files ({count})",
-  cardDepsNoSavedModules: "No cached script files yet.",
-  cardDepsConfirmSelectedBtn: "Cache selected ({count})",
-  cardDepsModulesSavedToast: "Cached {count} resource file(s).",
-  cardDepsScriptSyntaxErrorBadge: "Syntax error (cannot download modules)",
-  cardDepsScriptTruncatedBadge: "Reference list truncated (cannot download modules)",
-  cardDepsRefKindHttps: "External link (eligible)",
-  cardDepsRefKindHttpsIneligible: "External link (inactive or invalid)",
-  cardDepsRefKindHttpsSaved: "Cached ({size} bytes)",
-  cardDepsRefKindRelative: "Bundled asset (local)",
-  cardDepsRefKindUnsupported: "Unsupported import",
-  cardDepsRefUnspecified: "(non-literal or dynamic specifier)",
-  cardDepsNoteExternalMvuZod: "Uses an external state validation extension.",
   headerSummaryTitle: "Mini panel summary pins",
   headerSummaryHint: "Pin up to {max} public items in the mini window.",
   headerSummaryCount: "{count}/{max} pinned",
   headerSummarySaveBtn: "Save panel pins",
   headerSummarySavingBtn: "Saving pins…",
   headerSummarySavedToast: "Saved mini panel summary pins.",
+  headerSummaryLimitReached: "Maximum of {max} pinned items reached.",
   headerSummaryNoOptions: "No public items available to pin.",
   panelMoreSectionTitle: "Configuration, worldbooks & diagnostics",
   panelMoreExpandBtn: "Show tools & diagnostics",
   panelMoreCollapseBtn: "Hide tools & diagnostics",
   cardWebPanelDefaultTitle: "Card web panel",
   cardWebPanelOpenBtn: "Open web panel",
-  cardWebPanelReloadBtn: "Reload",
-  cardWebPanelLoadingBtn: "Loading…",
-  cardWebPanelExpandBtn: "Expand",
-  cardWebPanelCollapseBtn: "Compact",
   cardWebPanelCloseBtn: "Close",
-  cardWebPanelSnapshotOpeningBtn: "Opening",
-  cardWebPanelSnapshotLatestBtn: "Latest turn",
-  cardWebIssueEntryUnconfirmed: "External opening page is not cached yet.",
-  cardWebIssueEntryNeedsResources: "Opening page links external resources unavailable offline.",
-  cardWebIssueEntryUnsupported: "Opening page uses unsupported HTML tags.",
   cardScriptsFloatingBarTitle: "Script actions",
   cardScriptsFloatingBarCount: "{count} action(s)",
   cardScriptsFloatingCollapseBtn: "Hide actions",
   cardScriptsFloatingExpandBtn: "Show actions",
   cardScriptsEntryButtonsSummary: "Action bar ({count}): {buttons}",
-  openingPlanSectionTitle: "External Opening Page",
-  openingPlanSectionHint: "Inspect and cache the card's opening page files.",
-  openingPlanRefreshBtn: "Refresh plan",
-  openingPlanEntryDefaultTitle: "External opening page",
-  openingPlanEntrySavedBadge: "Saved locally",
-  openingPlanEntryConfirmBtn: "Confirm & snapshot opening HTML",
-  openingPlanConfirmModuleBtn: "Confirm & snapshot module",
-  openingPlanConfirmingBtn: "Downloading…",
-  openingPlanStatusEntryUnconfirmed: "Page not cached",
-  openingPlanStatusSelfContained: "Self-contained HTML",
-  openingPlanStatusModulesMissing: "Pending resources",
-  openingPlanStatusStaticGraphComplete: "Resources cached",
-  openingPlanStatusOtherResources: "External assets unsupported",
-  openingPlanStatusUnsupported: "Unsupported HTML",
-  openingPlanStaticGraphCompleteNote: "Known page resources are cached locally.",
-  openingPlanOtherResourcesNote: "Contains external stylesheets or media not supported offline.",
-  openingPlanUnsupportedNote: "Opening page uses unsupported HTML or script syntax.",
-  openingPlanSavedModulesTitle: "Cached page resources ({count})",
-  openingPlanNoSavedModules: "No opening page resources cached yet.",
-  openingPlanPendingModulesTitle: "Pending page resources ({count})",
-  openingPlanPendingFromEntry: "Linked from opening page",
-  openingPlanPendingFromParent: "Linked by parent: {parentUrl}",
-  studioLaunchOpeningModulesLabel: "Enable cached opening page extensions",
-  studioLaunchOpeningModulesHint: "Enable cached opening page extensions for this session.",
-  studioLaunchCachedOpeningAutoHint: "Cached opening page loads automatically in new sessions.",
-  cardAssetsSectionTitle: "Card Resources",
-  cardAssetsSectionHint: "Cache external web and script files for this card.",
-  cardAssetsPrepareBtn: "Prepare card assets",
-  cardAssetsPreparingBtn: "Preparing assets…",
-  cardAssetsPreparedToast: "Card assets prepared.",
-  cardAssetsIssuesTitle: "Resource notices ({count})",
   miniPanelNoPublicSummary: "No public summary variables or panels projected yet.",
   miniPanelInactiveHint: "No active session yet. Start one in the Role panel.",
   playWindowMoveLabel: "Drag window",
@@ -878,7 +811,6 @@ const EN_FALLBACK = {
   presetEmptyLibrary: "No presets yet. Import a JSON file to start.",
   presetNoMatches: "No presets match your filter.",
   presetSelectHint: "Select a preset or import a JSON file.",
-  presetInvalidType: "Only .json preset files are supported.",
   presetSizeLimitError: "Preset file must be non-empty and under {mb} MiB.",
   presetPreviewBadge: "Import preview (not saved yet)",
   presetNameInputLabel: "Preset name",
@@ -1109,7 +1041,6 @@ const EN_FALLBACK = {
   memAutoIntervalApplyBtn: "Apply",
   memAutoIntervalHint: "Consolidates memory every N turns (0 turns off).",
   cardWebPanelReadOnlyBadge: "Read-only",
-  cardWebReadOnlyActionBlocked: "Paused session: wake assistant to interact.",
   chatStatusWidgetStatusOn: "Chat Status Bar: On",
   chatStatusWidgetStatusOff: "Chat Status Bar: Off",
   chatStatusWidgetPausedStatus: "Chat Status Bar: Paused (Prose)",
@@ -1159,7 +1090,20 @@ const EN_FALLBACK = {
   tavernJsonlExportToast: "Exported {filename} ({count} messages).",
   tavernJsonlImportToast: "Imported {count} messages.",
   cardWebPanelCanvasOpened: "Opened in Canvas.",
+  cardWebPanelUnavailable: "Canvas web panel is unavailable.",
+  openLibraryUnavailable: "Roleplay library navigation is unavailable here.",
 };
+
+export function isChineseLocale(localeValue) {
+  return String(localeValue || "")
+    .trim()
+    .toLowerCase()
+    .startsWith("zh");
+}
+
+export function resolveRoleplayLocale(localeValue) {
+  return isChineseLocale(localeValue) ? "zh-CN" : "en";
+}
 
 function interpolate(template, params = {}) {
   return String(template).replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
@@ -1182,13 +1126,13 @@ export function useRoleplayText() {
     watch(
       () => locale.value,
       (value) => {
-        if (value === "zh-CN") loadChineseBundle(kt, chinese);
+        if (isChineseLocale(value)) loadChineseBundle(kt, chinese);
       },
       { immediate: true },
     );
   }
   return (key, params = {}) => {
-    if (locale.value === "zh-CN" && chinese) {
+    if (isChineseLocale(locale.value) && chinese) {
       const translated = chinese.bundle.value?.[key];
       if (typeof translated === "string") return interpolate(translated, params);
     }

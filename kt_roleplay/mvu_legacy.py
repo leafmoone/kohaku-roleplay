@@ -263,6 +263,7 @@ def _apply(tree, item, observe):
     return change_node(tree, "add", [*path, key], args[-1], observe)
 
 
+MAX_UPDATE_CHARS = 16_384
 CommandFilter = Callable[[dict, list[dict], str], tuple[dict, list[int]]]
 
 
@@ -273,7 +274,7 @@ def apply_literal_update(
     observe: MvuObserver | None = None,
     command_filter: CommandFilter | None = None,
 ) -> dict[str, JsonValue]:
-    if len(text.encode()) > 16384 or not (block := _BLOCK.fullmatch(text.strip())):
+    if len(text) > MAX_UPDATE_CHARS or not (block := _BLOCK.fullmatch(text.strip())):
         raise MvuDataError("Expected one bounded <UpdateVariable> block")
     body = _ANALYSIS.sub("", block[1], count=1).strip()
     if patch := _PATCH.fullmatch(body):

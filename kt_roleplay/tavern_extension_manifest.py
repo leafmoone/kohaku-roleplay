@@ -70,7 +70,7 @@ def inspect_tavern_extension(manifest: object, source: object) -> dict:
     if source is not None:
         if not isinstance(source, str):
             raise CardError('The optional extension entry must be JavaScript text')
-        refs, invalid, truncated = scan_modules(source)
-        entry = {'references': refs, 'syntaxError': invalid, 'truncated': truncated}
+        refs, invalid = scan_modules(source)
+        entry = {'references': refs, 'syntaxError': invalid, 'truncated': False}
     return {'manifest': parsed.model_dump(exclude_none=True), 'entry': entry, 'declaredRequirements': requires,
             'hostApiUsage': 'not_inspected', 'status': 'inspection_only'}
