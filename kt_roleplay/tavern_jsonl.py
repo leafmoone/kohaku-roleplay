@@ -1,0 +1,127 @@
+"""Translate SillyTavern text chats to and from KT's native branch journal."""
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import PureWindowsPath
+from uuid import uuid4
+
+from kohakuterrarium.core.conversation.continuation import (
+    persist_branch_view,
+    selected_branch_view,
+)
+from kohakuterrarium.modules.ui_owner import OwnerArgumentError
+from kohakuterrarium.session.history.replay import (
+    replay_conversation,
+    select_live_event_ids,
+)
+from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
+from kohakuterrarium.studio.attach._event_stream import StreamOutput
+
+from .st_macros import canonical_text
+from .tavern_turns import synthetic_input
+
+
+def export_tavern_jsonl(events: list[dict], *, player_name: str, char_name: str) -> tuple[str, int]:
+    date = datetime.now(UTC).isoformat()
+    header = {'user_name': player_name, 'character_name': char_name, 'create_date': date, 'chat_metadata': {}}
+    lines = [json.dumps(header, ensure_ascii=False)]
+    for message in replay_conversation(events):
+        role = message['role']
+        text = canonical_text(message.get('content'))
+        if role not in ('user', 'assistant') or not text or (message.get('metadata') or {}).get('kind'):
+            continue
+        if role == 'user' and synthetic_input(text):
+            continue
+        lines.append(json.dumps({'name': player_name if role == 'user' else char_name, 'is_user': role == 'user',
+                                 'is_system': False, 'send_date': date, 'mes': text}, ensure_ascii=False))
+    return '\n'.join(lines) + '\n', len(lines) - 1
+
+
+def parse_tavern_jsonl(content: str) -> list[tuple[bool, str]]:
+    result: list[tuple[bool, str]] = []
+    first = True
+    for number, line in enumerate(content.removeprefix('\ufeff').split('\n'), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise OwnerArgumentError(f'Invalid chat JSON at line {number}: {exc.msg}') from exc
+        if not isinstance(row, dict):
+            raise OwnerArgumentError(f'Chat line {number} must be a JSON object')
+        if first and 'mes' not in row and any(k in row for k in ('chat_metadata', 'character_name', 'user_name')):
+            first = False
+            continue
+        first = False
+        if row.get('is_system') is True:
+            continue
+        if type(row.get('is_user')) is not bool or not isinstance(row.get('mes'), str):
+            raise OwnerArgumentError(f'Chat line {number} needs a boolean is_user and string mes')
+        result.append((row['is_user'], row['mes']))
+    if not result:
+        raise OwnerArgumentError('The chat contains no player or character messages')
+    return result
+
+
+def export_file(binding, play) -> dict[str, object]:
+    events = binding.session_store.get_events(binding.agent_name)
+    selected = select_live_event_ids(events, branch_view=selected_branch_view(binding.host_agent))
+    text, count = export_tavern_jsonl([e for e in events if e['event_id'] in selected],
+                                      player_name=play.player.name, char_name=play.card.name)
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', play.card.name).strip(' .') or 'chat'
+    if PureWindowsPath(name).is_reserved():
+        name = '_' + name
+    return {'filename': name + '.jsonl', 'content': text, 'messageCount': count}
+
+
+async def import_messages(plugin, binding, play, messages: list[tuple[bool, str]]) -> None:
+    agent, store, controller = binding.host_agent, binding.session_store, binding.controller
+    if not agent or not controller or not store or not agent.is_running or agent.is_processing or agent.paused:
+        raise OwnerArgumentError('Import requires an idle, running tavern')
+    ticket = plugin.require_runtime()
+    ns = binding.agent_name
+    events = store.get_events(ns)
+    live = select_live_event_ids(events, branch_view=selected_branch_view(agent))
+    if any(e['type'] == 'user_message' and e['event_id'] in live and not synthetic_input(canonical_text(e.get('content'))) for e in events):
+        raise OwnerArgumentError('Import requires a branch with no real player turns')
+    if any(e['type'] == 'assistant_message' and not e.get('turn_index') for e in events):
+        raise OwnerArgumentError('This legacy greeting cannot be replaced. Import into a new tavern instead')
+    if plugin._opening_id:
+        raise OwnerArgumentError('Wait for the opening to finish before importing')
+    maxima: dict[int, int] = {}
+    for e in events:
+        if (turn := e.get('turn_index')) and (branch := e.get('branch_id')):
+            maxima[turn] = max(maxima.get(turn, 0), branch)
+    await agent.rewind_to(0)
+    plugin.require_runtime(ticket)
+    plugin._clear_request_state()
+    plugin._web_panel_scope = uuid4().hex
+    opening_id = uuid4().hex if not messages[0][0] else None
+    turn = 0
+    view: dict[int, int] = {}
+    parents: list[tuple[int, int]] = []
+    for i, (user, text) in enumerate(messages):
+        if i == 0 or user:
+            parents = list(view.items())
+            turn += 1
+            view[turn] = maxima.get(turn, 0) + 1
+        branch = view[turn]
+        lineage = {'turn_index': turn, 'branch_id': branch, 'parent_branch_path': parents}
+        if user:
+            store.append_event(ns, 'user_message', {'content': text}, **lineage)
+            controller.conversation.append('user', text)
+        else:
+            _, start = store.append_event(ns, 'assistant_round_start', {}, **lineage)
+            meta = {'roleplayOpeningId': opening_id} if i == 0 else {}
+            msg = controller.conversation.append('assistant', text, metadata=meta)
+            store.append_event(ns, 'assistant_message', {'round_start_event_id': start,
+                               'message': {**msg.to_dict(), 'metadata': meta}}, **lineage)
+    agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, view[turn], parents
+    persist_branch_view(store, ns, view)
+    save_agent_snapshot(store, ns, agent, controller.conversation.snapshot_messages())
+    plugin._save(play.model_copy(update={'openingSent': True, 'openingId': opening_id, 'openingTurn': 1 if opening_id else 0,
+                                        'greeting': messages[0][1] if opening_id else ''}).model_dump())
+    for output in agent.output_router._secondary_outputs:
+        if isinstance(output, StreamOutput):
+            output._put({'type': 'idle'})

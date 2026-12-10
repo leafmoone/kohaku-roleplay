@@ -20,10 +20,12 @@ from .novel_media import media_pool
 from .novel_reader import can_continue_chapter
 from .novel_revision import revision_view
 from .panels import public_panels
+from .paths import library_dir
 from .play_controls import recent_dice
 from .portraits import chosen_key
 from .presets import PromptRegexRule, SessionPreset, preset_state
 from .projections import Persona
+from .quick_replies import list_quick_replies
 from .rp_engine import (
     apply_display_regex,
     effective_story_choices,
@@ -52,6 +54,8 @@ def display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> 
 
 def ui_state(plugin: RoleplayPlugin) -> dict[str, object]:
     view = roleplay_view(plugin)
+    if plugin.mode == 'tavern':
+        view['quickReplies'] = list_quick_replies(library_dir())
     view['runtimeActive'] = plugin._runtime_active and plugin.binding is not None
     if plugin.mode in PURE_MODES:
         view.update(isolation=plugin._isolation, isolationDegradations=list(plugin._isolation_notes), providerCapabilities=plugin._capabilities().model_dump())
@@ -104,7 +108,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         return {"mode": plugin.mode, "active": False, **({'preset': None, 'presetRevision': 0,
             'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None,
             'presentationStyle': 'interactive', 'playerPersonaId': None,
-            'canContinue': False, 'canSwipe': False, 'greetingCount': 0, 'canSwipeGreeting': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
+            'canContinue': False, 'canSwipe': False, 'guests': [], 'greetingCount': 0, 'canSwipeGreeting': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
     if plugin.mode == "persona":
         return {"mode": plugin.mode, "active": True, **Attach.model_validate(record).model_dump()}
     play = TavernSession.model_validate(record)
@@ -112,6 +116,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             "player": play.player.model_dump(), "greeting": play.greeting, "greetingIndex": play.greetingIndex,
             'playerPersonaId': play.personaId, 'presentationStyle': play.presentationStyle,
             'enableChatStatusWidget': play.enableChatStatusWidget,
+            'guests': [guest.model_dump(include={'cardId', 'name', 'hasPortrait'}) for guest in play.guests],
             'effectiveStoryChoices': effective_story_choices(play.enableStoryChoices, play.presentationStyle),
             "enableStoryChoices": play.enableStoryChoices, "openingSent": play.openingSent, "hasPortrait": play.hasPortrait, "notes": play.notes,
             "worldbookEntries": len(play.worldbook.entries) if play.worldbook else None,

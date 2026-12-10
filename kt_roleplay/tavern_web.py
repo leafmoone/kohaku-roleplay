@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 
 from .card_state import public_fields
+from .chat_status_widget import (
+    app_available,
+    app_data,
+    bridge_document,
+    open_tavern_app,
+)
 from .gameplay import Actions
 from .legacy_plugins import LegacyWebRequest
 from .legacy_web import OpeningCounterWrite, legacy_web_message
@@ -17,7 +23,7 @@ if TYPE_CHECKING:
     from .runtime import RoleplayPlugin
 
 
-WEB_ACTIONS = frozenset({'card_web_panel', 'card_web_state', 'card_web_gameplay', 'card_web_plugin_request',
+WEB_ACTIONS = frozenset({'open_card_web_app', 'card_web_panel', 'card_web_state', 'card_web_gameplay', 'card_web_plugin_request',
                          'card_web_mvu_counter'})
 
 
@@ -25,6 +31,18 @@ async def call_web_panel(plugin: RoleplayPlugin, action: str, args: dict[str, ob
     record = plugin._record()
     play = TavernSession.model_validate(record) if record is not None else None
     scope = plugin._web_panel_scope
+    if action == 'open_card_web_app':
+        if args:
+            raise OwnerArgumentError('Opening a native card panel takes no arguments')
+        if not play or not play.web_panel_ready or not play.web_panel or not scope:
+            return {'opened': False, 'reason': 'no_ready_panel'}
+        binding = plugin.binding
+        if not plugin._runtime_active or not binding or not app_available(binding):
+            return {'opened': False, 'reason': 'renderer_unavailable'}
+        data = app_data(play, plugin._script_turn_index(), 'canvas')
+        widget = await open_tavern_app(plugin, binding, bridge_document(play.web_panel.html), play.web_panel.title, 'canvas', data)
+        return ({'opened': True, 'surface': 'canvas', 'widgetId': widget} if widget else
+                {'opened': False, 'reason': 'renderer_unavailable'})
     if play is None or play.web_panel is None or not play.web_panel_ready or not scope:
         raise OwnerArgumentError('This tavern has no ready card web panel')
     if action == 'card_web_panel':

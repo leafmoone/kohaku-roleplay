@@ -154,6 +154,7 @@ class RoleplayPlugin(BasePlugin):
         self._prompt_epoch = object()
         self._dice_in_flight: set[str] = set()
         self._status_listener: Task | None = None
+        self._panel_listener: Task | None = None
         self._status_turn: Task | None = None
         self._memory_inflight = None
         self._memory_archive_lock = Lock()
@@ -201,7 +202,13 @@ class RoleplayPlugin(BasePlugin):
             self._status_listener.cancel()
             self._status_listener = None
 
+    def stop_panel_listener(self) -> None:
+        if self._panel_listener is not None:
+            self._panel_listener.cancel()
+            self._panel_listener = None
+
     def _detach_status_actions(self) -> None:
+        self.stop_panel_listener()
         self.stop_status_listener()
         if self._status_turn is not None:
             self._status_turn.cancel()

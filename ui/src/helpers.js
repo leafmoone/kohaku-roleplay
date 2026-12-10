@@ -2064,6 +2064,48 @@ export function normalizeDisplayPreview(rawPreview) {
   };
 }
 
+/**
+ * Normalize Tavern quick-reply presets ({ id, label, text }).
+ */
+export function normalizeTavernQuickReplies(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const label = typeof item.label === "string" ? item.label.trim() : "";
+    const text = typeof item.text === "string" ? item.text : "";
+    if (!id || !label || !text.trim() || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label, text });
+  }
+  return out;
+}
+
+/**
+ * Normalize Tavern group-chat guest entries ({ cardId, name, hasPortrait }).
+ */
+export function normalizeTavernGuests(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const cardId = typeof item.cardId === "string" ? item.cardId.trim() : "";
+    if (!cardId || seen.has(cardId)) continue;
+    seen.add(cardId);
+    const name =
+      typeof item.name === "string" && item.name.trim() ? item.name.trim() : cardId;
+    out.push({
+      cardId,
+      name,
+      hasPortrait: Boolean(item.hasPortrait),
+    });
+  }
+  return out;
+}
+
 function normalizeExplicitCapabilityState(rawVal) {
   if (typeof rawVal !== "string") return "";
   const s = rawVal.trim().toLowerCase().replace(/-/g, "_");
@@ -2382,6 +2424,9 @@ function normalizeSessionDisplaySlice(state) {
   const canSwipeGreeting = state.mode === "tavern" ? Boolean(state.canSwipeGreeting) : false;
   const enableChatStatusWidget =
     state.mode === "tavern" ? state.enableChatStatusWidget !== false : false;
+  const quickReplies =
+    state.mode === "tavern" ? normalizeTavernQuickReplies(state.quickReplies) : [];
+  const guests = state.mode === "tavern" ? normalizeTavernGuests(state.guests) : [];
   const canContinueChapter =
     state.mode === "novel" ? Boolean(state.canContinueChapter) : false;
   return {
@@ -2400,6 +2445,8 @@ function normalizeSessionDisplaySlice(state) {
           greetingCount,
           canSwipeGreeting,
           enableChatStatusWidget,
+          quickReplies,
+          guests,
         }
       : {
           canContinueChapter,
@@ -2437,6 +2484,8 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
             greetingCount: 1,
             canSwipeGreeting: false,
             enableChatStatusWidget: nextState.enableChatStatusWidget !== false,
+            quickReplies: [],
+            guests: [],
           }
         : {
             canContinueChapter: false,
@@ -2501,6 +2550,12 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
       }
       if (curState.enableChatStatusWidget !== undefined) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
+      }
+      if (curState.quickReplies !== undefined) {
+        merged.quickReplies = normalizeTavernQuickReplies(curState.quickReplies);
+      }
+      if (curState.guests !== undefined) {
+        merged.guests = normalizeTavernGuests(curState.guests);
       }
     }
     if (sameSessionCard && nextState.mode === "novel" && curState.canContinueChapter !== undefined) {
@@ -2601,6 +2656,18 @@ export function preserveFresherPresetSlice(curState, nextState, allowInactiveRes
         curState.enableChatStatusWidget !== undefined
       ) {
         merged.enableChatStatusWidget = Boolean(curState.enableChatStatusWidget);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "quickReplies") &&
+        curState.quickReplies !== undefined
+      ) {
+        merged.quickReplies = normalizeTavernQuickReplies(curState.quickReplies);
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(nextState, "guests") &&
+        curState.guests !== undefined
+      ) {
+        merged.guests = normalizeTavernGuests(curState.guests);
       }
     }
     if (nextState.mode === "novel" && !isTransitionToDormant && sameSessionCard) {

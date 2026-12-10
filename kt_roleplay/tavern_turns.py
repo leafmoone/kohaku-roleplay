@@ -11,13 +11,25 @@ CONTINUE_INPUT = ('[OOC: Continue seamlessly from your previous reply without re
                   'and without speaking or acting for the player.]')
 
 
+_SPEAKER_PREFIX = '[OOC: Room speaker — reply strictly in character as '
+_SPEAKER_SUFFIX = ', sharing the scene without speaking or acting for the player.]'
+
+
+def speaker_input(name: str) -> str:
+    return _SPEAKER_PREFIX + name + _SPEAKER_SUFFIX
+
+
+def synthetic_input(text: str) -> bool:
+    return text == CONTINUE_INPUT or (text.startswith(_SPEAKER_PREFIX) and text.endswith(_SPEAKER_SUFFIX))
+
+
 def generation_trigger(binding: PluginContext) -> str:
     agent = binding.host_agent
     if getattr(agent, '_branch_id', 1) > 1:
         return 'swipe'
     history = binding.controller.conversation.get_messages() if binding.controller else ()
     player = next((m for m in reversed(history) if m.role == 'user' and not (m.metadata or {}).get('kind')), None)
-    return 'continue' if player and player.get_text_content() == CONTINUE_INPUT else 'normal'
+    return 'continue' if player and synthetic_input(player.get_text_content()) else 'normal'
 
 
 @dataclass(frozen=True)
@@ -30,7 +42,7 @@ class TavernTurn:
 
     @property
     def is_player_turn(self) -> bool:
-        return self.player != CONTINUE_INPUT
+        return not synthetic_input(self.player)
 
 
 def has_completed_reply(message: dict) -> bool:
@@ -46,7 +58,7 @@ def greeting_turn(events: list[dict], view: dict[int, int], opening_id: str | No
     for event in events:
         if event.get('event_id') not in live:
             continue
-        if event['type'] == 'user_message' and canonical_text(event.get('content')) != CONTINUE_INPUT:
+        if event['type'] == 'user_message' and not synthetic_input(canonical_text(event.get('content'))):
             return None
         if (event['type'] == 'assistant_message' and event.get('turn_index') and event.get('branch_id')
                 and (event['message'].get('metadata') or {}).get('roleplayOpeningId') == opening_id):

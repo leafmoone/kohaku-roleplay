@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterator
 from html.parser import HTMLParser
 from itertools import chain, islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from kohakuterrarium.builtins.tools.app.documents import AppDocumentStore, app_spec
@@ -22,6 +22,7 @@ from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from pydantic import JsonValue
 
 from .card_state import FieldUpdate, Value
+from .legacy_web import selected_message_values
 from .mvu import check_value, is_described_value
 from .mvu_legacy import parse_mvu_path
 from .mvu_session import call_mvu
@@ -115,9 +116,14 @@ def status_document(fragments: list[str]) -> str | None:
             parts.append(fragment[fragment.index('<'):fragment.rindex('>') + 1])
     if not parts:
         return None
-    html = '\n'.join(parts)
+    return bridge_document('\n'.join(parts))
+
+
+def bridge_document(html: str) -> str:
     if head := re.match(r'\s*(?:<!doctype\s+html[^>]*>\s*)?(?:<html\b[^>]*>\s*)?<head\b[^>]*>', html, re.IGNORECASE):
         return html[:head.end()] + _BRIDGE + html[head.end():]
+    if root := re.match(r'\s*(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>', html, re.IGNORECASE):
+        return html[:root.end()] + '<head>' + _BRIDGE + '</head>' + html[root.end():]
     return '<!doctype html><html><head><meta charset="utf-8">' + _BRIDGE + '</head><body>' + html + '</body></html>'
 
 
@@ -141,12 +147,20 @@ def _status_data(play: TavernSession, turn: int | None) -> dict:
             'turn': turn, 'diff': (play.mvu.last_diff or {}).get('changes', []) if play.mvu else []}
 
 
+def app_data(play: TavernSession, turn: int | None, surface: Literal['chat', 'canvas']) -> dict:
+    data = _status_data(play, turn)
+    if surface == 'canvas' and (legacy := play.legacy_opening_web):
+        data['stat_data'] = selected_message_values(data['stat_data'], play.mvu_public) if legacy.mvu_read_enabled else {}
+        data['diff'] = []
+    return data
+
+
 def _task_done(task: asyncio.Task) -> None:
     if not task.cancelled() and (error := task.exception()) is not None:
         logging.getLogger(__name__).warning('Status widget action failed: %s', error)
 
 
-async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: WidgetHandle, spec: dict) -> None:
+async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: WidgetHandle, spec: dict, surface: Literal['chat', 'canvas']) -> None:
     agent = binding.host_agent
     if agent is None:
         return
@@ -154,7 +168,7 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
         if not plugin._runtime_active or plugin.binding is not binding or handle.closed:
             return
         play = TavernSession.model_validate(plugin._record())
-        if not play.enableChatStatusWidget or play.presentationStyle == 'prose':
+        if surface == 'chat' and (not play.enableChatStatusWidget or play.presentationStyle == 'prose'):
             continue
         if agent.is_processing or agent.paused or not agent.is_running:
             continue
@@ -165,6 +179,8 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
                 plugin._status_turn.add_done_callback(_task_done)
             continue
         try:
+            if surface == 'canvas' and play.legacy_opening_web:
+                raise OwnerArgumentError('This legacy opening is read-only through the native panel')
             path = parse_mvu_path(msg.data.get('path'))
             if 'value' not in msg.data:
                 raise ValueError('setvar requires a value')
@@ -179,10 +195,41 @@ async def _listen(plugin: RoleplayPlugin, binding: PluginContext, handle: Widget
                                                          'path': path, 'value': value})
             else:
                 raise ValueError('Unknown public state field')
-            data = _status_data(TavernSession.model_validate(plugin._record()), spec['data']['turn'])
+            data = app_data(TavernSession.model_validate(plugin._record()), spec['data']['turn'], surface)
             await handle.update(spec={**spec, 'data': data})
         except (ValueError, OwnerArgumentError) as exc:
             await handle.update(state={'actionError': str(exc)})
+
+
+def app_available(binding: PluginContext) -> bool:
+    router = getattr(binding.host_agent, 'output_router', None)
+    return bool(binding.widgets and router and router.ui_renderers().get('kt.app', 0) >= 1)
+
+
+async def open_tavern_app(plugin: RoleplayPlugin, binding: PluginContext, html: str, title: str,
+                          surface: Literal['chat', 'canvas'], data: dict) -> str | None:
+    documents = AppDocumentStore()
+    store = binding.session_store
+    doc = documents.put(html, store, data)
+    spec = app_spec(doc, _HOSTS)
+    try:
+        handle = await binding.widgets.open('kt.app', spec, title=title, surface=surface, fallback=title, routing='drop')
+    except RendererUnavailable:
+        return None
+    documents.bind(handle.id, doc, store)
+    if plugin._runtime_active and plugin.binding is binding:
+        if surface == 'chat':
+            plugin.stop_status_listener()
+        else:
+            plugin.stop_panel_listener()
+        task = asyncio.create_task(_listen(plugin, binding, handle, spec, surface))
+        if surface == 'chat':
+            plugin._status_listener = task
+        else:
+            plugin._panel_listener = task
+        task.add_done_callback(_task_done)
+        await asyncio.sleep(0)  # Register the message consumer before returning the open widget.
+    return handle.id
 
 
 async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play: TavernSession, reply: str, turn: int | None) -> None:
@@ -194,26 +241,10 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     stats, diff, fields = data['stat_data'], data['diff'], data['fields']
     declared = [f for f in play.state_fields if f.visibility == 'public']
     names = {'char': play.card.name, 'user': play.player.name}
-    widgets = binding.widgets
-    if play.apply_display_regex and play.display_regex_rules and widgets and router.ui_renderers().get('kt.app', 0) >= 1:
+    if play.apply_display_regex and play.display_regex_rules and app_available(binding):
         html = status_document(display_fragments(reply, play.display_regex_rules, names))
-        if html:
-            documents = AppDocumentStore()
-            store = binding.session_store
-            doc = documents.put(html, store, data)
-            spec = app_spec(doc, _HOSTS)
-            try:
-                handle = await widgets.open('kt.app', spec, title=title, surface='chat', fallback=title, routing='drop')
-            except RendererUnavailable:
-                pass  # An attached renderer can detach after the capability check.
-            else:
-                documents.bind(handle.id, doc, store)
-                if plugin._runtime_active and plugin.binding is binding:
-                    plugin.stop_status_listener()
-                    plugin._status_listener = asyncio.create_task(_listen(plugin, binding, handle, spec))
-                    plugin._status_listener.add_done_callback(_task_done)
-                    await asyncio.sleep(0)  # Register the message consumer before returning the open widget.
-                return
+        if html and await open_tavern_app(plugin, binding, html, title, 'chat', data):
+            return
     if not (stats or fields):
         return
     rows = chain(((f.label, fields[f.key]) for f in declared), _leaves(stats, ()))

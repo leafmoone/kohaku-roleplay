@@ -71,10 +71,12 @@ from .presets import (
     preset_state,
 )
 from .projections import Player
+from .quick_replies import delete_quick_reply, save_quick_reply
 from .recovery import resume_scene
 from .runtime_views import Attach, idle_tavern, tavern_actions
 from .script_session import approved
 from .script_tool import CardScriptError
+from .tavern_jsonl import export_file, import_messages, parse_tavern_jsonl
 from .tavern_media import attach_scene_image, save_scene_image, scene_image
 from .tavern_opening import (
     SCRIPT_CLOCK_UNAVAILABLE,
@@ -83,8 +85,14 @@ from .tavern_opening import (
     prepare_tavern_opening,
     resolve_tavern_player,
 )
-from .tavern_state import Arguments, Play, PresentationSelection, TavernSession
-from .tavern_turns import CONTINUE_INPUT, greeting_turn
+from .tavern_state import (
+    Arguments,
+    Play,
+    PresentationSelection,
+    TavernGuest,
+    TavernSession,
+)
+from .tavern_turns import CONTINUE_INPUT, greeting_turn, speaker_input
 from .tavern_web import WEB_ACTIONS, call_web_panel
 from .worldbook import read_worldbook
 from .worldbook_library import WorldbookNotFound, snapshot_detail, worldbook_for_play
@@ -106,6 +114,32 @@ class MvuSelection(Arguments):
 
 class DisplayRegexToggle(Arguments):
     enabled: bool
+
+
+class QuickReply(Arguments):
+    id: str | None = None
+    label: str
+    text: str
+
+
+class ReplyId(Arguments):
+    id: str
+
+
+class PlayerText(Arguments):
+    text: str
+
+
+class ChatImport(Arguments):
+    content: str
+
+
+class GuestId(Arguments):
+    cardId: str
+
+
+class Speaker(Arguments):
+    cardId: str | None = None
 
 
 class TavernContinuation(Arguments):
@@ -221,6 +255,50 @@ async def set_player_persona(plugin: RoleplayPlugin, binding: PluginContext, sel
                     'player': player.model_dump() if player is not None else record['player']})
 
 
+def update_room(plugin: RoleplayPlugin, play: TavernSession, action: str, key: str) -> dict[str, object]:
+    guests = [g for g in play.guests if g.cardId != key]
+    if action == 'add_tavern_guest':
+        if key == play.cardId or len(guests) != len(play.guests) or len(guests) >= 6:
+            raise OwnerArgumentError('Choose a different card; a room can hold at most six guests')
+        card = get_card(library_dir(), key)
+        guests.append(TavernGuest(cardId=key, hasPortrait=card.portrait is not None,
+                      **card.fields.model_dump(include={'name', 'description', 'personality', 'mes_example'})))
+    elif len(guests) == len(play.guests):
+        raise OwnerArgumentError('The selected card is not a guest in this room')
+    plugin._save(play.model_copy(update={'guests': guests}).model_dump())
+    return emit_state(plugin)
+
+
+async def chat_action(plugin: RoleplayPlugin, action: str, args: dict[str, object]) -> dict[str, object]:
+    binding = plugin.binding
+    if binding is None or binding.session_store is None or (record := plugin._record()) is None:
+        raise OwnerArgumentError('Start a persistent tavern session before using this action')
+    play = TavernSession.model_validate(record)
+    if action == 'export_tavern_jsonl':
+        Arguments.model_validate(args)
+        return export_file(binding, play)
+    if action in ('add_tavern_guest', 'remove_tavern_guest'):
+        return update_room(plugin, play, action, GuestId.model_validate(args).cardId)
+    if not idle_tavern(plugin._runtime_active, binding) or binding.host_agent is None or plugin._opening_id:
+        raise OwnerArgumentError('This action requires an idle, running tavern')
+    if action == 'import_tavern_jsonl':
+        messages = parse_tavern_jsonl(ChatImport.model_validate(args).content)
+        await import_messages(plugin, binding, play, messages)
+        return {'importedCount': len(messages), **emit_state(plugin)}
+    if action == 'send_quick_reply':
+        text = PlayerText.model_validate(args).text
+        if not text.strip():
+            raise OwnerArgumentError('The quick reply cannot be empty')
+    else:
+        key = Speaker.model_validate(args).cardId
+        name = play.card.name if key is None else next((g.name for g in play.guests if g.cardId == key), None)
+        if name is None:
+            raise OwnerArgumentError('The selected speaker is not in this room')
+        text = speaker_input(name)
+    await binding.host_agent.inject_input(text, source='web', branch_view=selected_branch_view(binding.host_agent))
+    return {'started': True, **emit_state(plugin)}
+
+
 async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], context, *,
                   prepared_worldbook: WorldbookSnapshot | None, prepared_preset: SessionPreset | None,
                   prepared_player: tuple[Player, str | None] | None) -> dict[str, object] | None:
@@ -230,7 +308,8 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
     # A stopped graph may expose saved state, not a model turn, script, or external panel action.
     if not plugin._runtime_active and action not in {
         'start_tavern', 'resume_scene', 'cards', 'detail', 'portrait', 'media', 'novel_worldbook_detail',
-        'bind_novel_worldbook', 'unbind_novel_worldbook',
+        'bind_novel_worldbook', 'unbind_novel_worldbook', 'export_tavern_jsonl', 'open_card_web_app',
+        'save_quick_reply', 'delete_quick_reply', 'add_tavern_guest', 'remove_tavern_guest',
         'worldbook_slot_detail', 'set_worldbook', 'bind_library_worldbook', 'set_notes', 'set_story_choices', 'set_display_regex',
         'list_personas', 'set_player_persona', 'set_presentation_style', 'set_chat_status_widget',
         'list_library_presets', 'bind_session_preset', 'toggle_preset_block', 'reset_preset_blocks', 'update_preset_options',
@@ -240,6 +319,16 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
     }:
         raise OwnerArgumentError('Start this creature in KT before using this action')
     try:
+        if plugin.mode == 'tavern' and action in ('save_quick_reply', 'delete_quick_reply'):
+            if action == 'save_quick_reply':
+                reply = QuickReply.model_validate(args)
+                save_quick_reply(library_dir(), reply.id, reply.label, reply.text)
+            else:
+                delete_quick_reply(library_dir(), ReplyId.model_validate(args).id)
+            return emit_state(plugin)
+        if plugin.mode == 'tavern' and action in ('export_tavern_jsonl', 'import_tavern_jsonl', 'send_quick_reply',
+                                                 'add_tavern_guest', 'remove_tavern_guest', 'trigger_tavern_speaker'):
+            return await chat_action(plugin, action, args)
         if plugin.mode == 'tavern' and action in ('continue_tavern', 'swipe_tavern'):
             if binding is None:
                 raise OwnerArgumentError('Start a tavern before continuing or swiping')
@@ -655,6 +744,7 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
             check_unpublished_opening(plugin, opening, ticket, previous)
             agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, branch, []
             plugin.stop_status_listener()
+            plugin.stop_panel_listener()
             plugin._web_panel_scope = uuid4().hex
         elif agent._turn_index == 0 and agent._branch_id == 0:
             agent._turn_index, agent._branch_id, agent._parent_branch_path = 1, 1, []

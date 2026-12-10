@@ -79,7 +79,17 @@ def normalize_saved_tavern_record(record):
     return saved
 
 
+class TavernGuest(Arguments):
+    cardId: str
+    name: str
+    description: str
+    personality: str
+    mes_example: str
+    hasPortrait: bool
+
+
 class TavernSession(Arguments):
+    guests: list[TavernGuest] = Field(default_factory=list)
     preset: SessionPreset | None = None
     preset_revision: int = Field(default=0, ge=0)
     cardId: str

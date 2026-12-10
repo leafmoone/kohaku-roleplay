@@ -39,6 +39,7 @@ def _open(directory: Path) -> Iterator[sqlite3.Connection]:
         database.execute("CREATE TABLE IF NOT EXISTS card_presets (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, preset_id TEXT NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS user_personas (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
         database.execute("CREATE TABLE IF NOT EXISTS card_persona_defaults (card_id TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE, persona_id TEXT NOT NULL REFERENCES user_personas(id) ON DELETE CASCADE)")
+        database.execute('CREATE TABLE IF NOT EXISTS quick_replies (id TEXT PRIMARY KEY, label TEXT NOT NULL, text TEXT NOT NULL, sort_order INTEGER NOT NULL)')
         yield database
 
 

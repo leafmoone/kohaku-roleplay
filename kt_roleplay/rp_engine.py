@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 from time import perf_counter
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
 
@@ -21,6 +21,9 @@ from .presets import (
 )
 from .projections import render_tavern_text
 from .st_macros import MacroContext, canonical_text, history_values, render_macros
+
+if TYPE_CHECKING:
+    from .tavern_state import TavernGuest
 
 PresentationStyle = Literal['prose', 'interactive', 'game']
 
@@ -144,7 +147,17 @@ def _lore_sections(lore):
     ]
 
 
-def render_prose_tavern_head(card, player, notes, lore):
+def room_cast(guests: list['TavernGuest'], player_name: str) -> str:
+    if not guests:
+        return ''
+    from .projections import expand
+
+    profiles = [{'name': g.name, **{k: expand(getattr(g, k), g.name, player_name, '')
+                 for k in ('description', 'personality', 'mes_example')}} for g in guests]
+    return 'Multiple characters share this scene. Guest profiles:\n' + json.dumps(profiles, ensure_ascii=False)
+
+
+def render_prose_tavern_head(card, player, notes, lore, guests):
     def render(text):
         return render_tavern_text(text, card, player)
 
@@ -159,6 +172,7 @@ def render_prose_tavern_head(card, player, notes, lore):
             ("Player", f"{player.name}\n{player.description}"),
             *_lore_sections({k: v for k, v in lore.items() if k not in ('before_em', 'after_em')}),
             ("Session Notes", notes),
+            ('Room Cast', room_cast(guests, player.name)),
         ]
     )
 

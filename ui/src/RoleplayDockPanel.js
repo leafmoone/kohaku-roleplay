@@ -25,11 +25,14 @@ import {
   normalizePersonaCatalogSlice,
   normalizePresentationStyle,
   normalizeStateFields,
+  normalizeTavernGuests,
+  normalizeTavernQuickReplies,
   preserveFresherPresetSlice,
   projectNovelView,
   resolveDefaultPersonaForLaunch,
   resolveEffectiveStoryChoices,
   resolveSessionPresetRevision,
+  sanitizeDownloadFilename,
   shouldApplyPresetStateReply,
   shouldRefreshTavernOnWorkChange,
   splitNovelProseParagraphs,
@@ -196,6 +199,24 @@ export const RoleplayDockPanel = {
     const novelWorldbookBusy = ref(false);
     const novelWorldbookError = ref("");
     let novelWorldbookSeq = 0;
+    const quickReplyBusy = ref(false);
+    const quickReplySeq = { value: 0 };
+    const quickReplyFormOpen = ref(false);
+    const quickReplyLabelDraft = ref("");
+    const quickReplyTextDraft = ref("");
+    const quickReplyError = ref("");
+    const tavernGuestBusy = ref(false);
+    const tavernGuestSeq = { value: 0 };
+    const selectedTavernGuestCardId = ref("");
+    const tavernGuestError = ref("");
+    const tavernJsonlBusy = ref(false);
+    let tavernJsonlSeq = 0;
+    const tavernJsonlInput = ref(null);
+    const tavernJsonlError = ref("");
+    const webAppOpening = ref(false);
+    let webAppSeq = 0;
+    const legacyWebPanelFallback = ref(false);
+    const webAppOpenedNotice = ref("");
 
     const authoritativeState = shallowRef(owner.state.value || null);
     const state = computed(() => authoritativeState.value || {});
@@ -312,6 +333,26 @@ export const RoleplayDockPanel = {
         : state.value?.player?.description || "",
     );
     const tavernStateFields = computed(() => normalizeStateFields(state.value.stateFields));
+    const tavernQuickReplies = computed(() =>
+      mode.value === "tavern" && active.value
+        ? normalizeTavernQuickReplies(state.value?.quickReplies)
+        : [],
+    );
+    const tavernGuests = computed(() =>
+      mode.value === "tavern" && active.value
+        ? normalizeTavernGuests(state.value?.guests)
+        : [],
+    );
+    const availableTavernGuestCards = computed(() => {
+      const primaryId = String(state.value?.cardId || "");
+      const used = new Set(tavernGuests.value.map((guest) => guest.cardId));
+      return cards.value.filter(
+        (card) => card && typeof card.id === "string" && card.id && card.id !== primaryId && !used.has(card.id),
+      );
+    });
+    const canImportTavernJsonl = computed(
+      () => mode.value === "tavern" && active.value && runtimeActive.value && !canSwipeTavern.value,
+    );
     const tavernScopeKey = computed(() =>
       JSON.stringify([session.value?.id, creature.value?.name, state.value.cardId]),
     );
@@ -558,6 +599,24 @@ export const RoleplayDockPanel = {
         attempt ? Boolean(attempt.ok) : null,
         typeof attempt?.source === "string" ? attempt.source : "",
       ]);
+    });
+    watch(
+      [tavernScopeKey, mvuPublicSignature, () => Boolean(state.value?.webPanel)],
+      () => {
+        webAppSeq += 1;
+        webAppOpening.value = false;
+        legacyWebPanelFallback.value = false;
+        webAppOpenedNotice.value = "";
+      },
+      { flush: "sync" },
+    );
+    watch(availableTavernGuestCards, (list) => {
+      if (
+        selectedTavernGuestCardId.value &&
+        !list.some((card) => card.id === selectedTavernGuestCardId.value)
+      ) {
+        selectedTavernGuestCardId.value = "";
+      }
     });
     const saveMvuSelection = (ids) => owner.call("set_mvu_public", { ids });
     const fetchMvuTree = () => owner.call("get_mvu_tree", {});
@@ -1070,6 +1129,23 @@ export const RoleplayDockPanel = {
       novelWorldbookBusy.value = false;
       novelWorldbookError.value = "";
       selectedNovelLibraryWorldbookId.value = "";
+      quickReplySeq.value += 1;
+      quickReplyBusy.value = false;
+      quickReplyFormOpen.value = false;
+      quickReplyLabelDraft.value = "";
+      quickReplyTextDraft.value = "";
+      quickReplyError.value = "";
+      tavernGuestSeq.value += 1;
+      tavernGuestBusy.value = false;
+      selectedTavernGuestCardId.value = "";
+      tavernGuestError.value = "";
+      tavernJsonlSeq += 1;
+      tavernJsonlBusy.value = false;
+      tavernJsonlError.value = "";
+      webAppSeq += 1;
+      webAppOpening.value = false;
+      legacyWebPanelFallback.value = false;
+      webAppOpenedNotice.value = "";
     });
 
     watch(
@@ -1717,25 +1793,32 @@ export const RoleplayDockPanel = {
       requireRuntimeActive,
       busyRef,
       seqCounter,
+      errorRef,
     }) {
-      if (busy.value || busyRef.value || !active.value) return;
-      if (!allowedModes.includes(mode.value)) return;
-      if (requireRuntimeActive && !runtimeActive.value) return;
+      if (busy.value || busyRef.value || !active.value) return false;
+      if (!allowedModes.includes(mode.value)) return false;
+      if (requireRuntimeActive && !runtimeActive.value) return false;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++seqCounter.value;
       const pushSnap = livePushSeq;
       busyRef.value = true;
-      actionError.value = "";
+      errorRef.value = "";
       try {
         const nextView = await owner.call(action, payload);
-        if (seq !== seqCounter.value || tavernScopeKey.value !== scopeSnap) return;
+        if (seq !== seqCounter.value || tavernScopeKey.value !== scopeSnap) return false;
         if (nextView && typeof nextView === "object") {
-          commitMutationStateReply(nextView, false, pushSnap);
+          if (typeof nextView.mode === "string") {
+            commitMutationStateReply(nextView, false, pushSnap);
+          } else if (livePushSeq === pushSnap) {
+            await refreshSessionState();
+          }
         }
+        return true;
       } catch (err) {
         if (seq === seqCounter.value && tavernScopeKey.value === scopeSnap) {
-          actionError.value = err?.message || String(err);
+          errorRef.value = err?.message || String(err);
         }
+        return false;
       } finally {
         if (seq === seqCounter.value) {
           busyRef.value = false;
@@ -1752,6 +1835,7 @@ export const RoleplayDockPanel = {
         requireRuntimeActive: true,
         busyRef: branchActionBusy,
         seqCounter: branchActionSeq,
+        errorRef: actionError,
       });
     }
 
@@ -1773,6 +1857,7 @@ export const RoleplayDockPanel = {
         requireRuntimeActive: true,
         busyRef: greetingSwipeBusy,
         seqCounter: greetingSwipeSeq,
+        errorRef: actionError,
       });
     }
 
@@ -1790,7 +1875,244 @@ export const RoleplayDockPanel = {
         requireRuntimeActive: false,
         busyRef,
         seqCounter,
+        errorRef: actionError,
       });
+    }
+
+    function toggleQuickReplyAddForm() {
+      quickReplyError.value = "";
+      quickReplyFormOpen.value = !quickReplyFormOpen.value;
+    }
+
+    async function sendQuickReply(item) {
+      const text = typeof item?.text === "string" ? item.text : "";
+      if (!text.trim() || branchActionBusy.value || greetingSwipeBusy.value) return;
+      await runScopedSessionAction({
+        action: "send_quick_reply",
+        payload: { text },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: true,
+        busyRef: quickReplyBusy,
+        seqCounter: quickReplySeq,
+        errorRef: quickReplyError,
+      });
+    }
+
+    async function saveQuickReply() {
+      const label = quickReplyLabelDraft.value.trim();
+      const text = quickReplyTextDraft.value.trim();
+      if (!label || !text) return;
+      const ok = await runScopedSessionAction({
+        action: "save_quick_reply",
+        payload: { label, text },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: false,
+        busyRef: quickReplyBusy,
+        seqCounter: quickReplySeq,
+        errorRef: quickReplyError,
+      });
+      if (ok) {
+        quickReplyLabelDraft.value = "";
+        quickReplyTextDraft.value = "";
+        quickReplyFormOpen.value = false;
+        notify(t("quickReplySavedToast"), "success");
+      }
+    }
+
+    async function deleteQuickReply(id) {
+      if (typeof id !== "string" || !id.trim()) return;
+      await runScopedSessionAction({
+        action: "delete_quick_reply",
+        payload: { id },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: false,
+        busyRef: quickReplyBusy,
+        seqCounter: quickReplySeq,
+        errorRef: quickReplyError,
+      });
+    }
+
+    async function addTavernGuest() {
+      const cardId = selectedTavernGuestCardId.value.trim();
+      if (!cardId) return;
+      const ok = await runScopedSessionAction({
+        action: "add_tavern_guest",
+        payload: { cardId },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: false,
+        busyRef: tavernGuestBusy,
+        seqCounter: tavernGuestSeq,
+        errorRef: tavernGuestError,
+      });
+      if (ok) {
+        selectedTavernGuestCardId.value = "";
+        notify(t("tavernGuestAddedToast"), "success");
+      }
+    }
+
+    async function removeTavernGuest(cardId) {
+      if (typeof cardId !== "string" || !cardId.trim()) return;
+      await runScopedSessionAction({
+        action: "remove_tavern_guest",
+        payload: { cardId },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: false,
+        busyRef: tavernGuestBusy,
+        seqCounter: tavernGuestSeq,
+        errorRef: tavernGuestError,
+      });
+    }
+
+    async function triggerTavernSpeaker(cardId) {
+      if (branchActionBusy.value || greetingSwipeBusy.value) return;
+      const normalizedCardId = typeof cardId === "string" && cardId.trim() ? cardId.trim() : null;
+      await runScopedSessionAction({
+        action: "trigger_tavern_speaker",
+        payload: { cardId: normalizedCardId },
+        allowedModes: ["tavern"],
+        requireRuntimeActive: true,
+        busyRef: tavernGuestBusy,
+        seqCounter: tavernGuestSeq,
+        errorRef: tavernGuestError,
+      });
+    }
+
+    async function exportTavernJsonl() {
+      if (busy.value || tavernJsonlBusy.value || mode.value !== "tavern" || !active.value) return;
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++tavernJsonlSeq;
+      tavernJsonlBusy.value = true;
+      tavernJsonlError.value = "";
+      try {
+        const res = await owner.call("export_tavern_jsonl", {});
+        if (seq !== tavernJsonlSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (!res || typeof res !== "object" || typeof res.content !== "string") {
+          throw new Error("Invalid tavern JSONL export response");
+        }
+        const rawFilename =
+          (typeof res.filename === "string" && res.filename.trim()) ||
+          state.value?.name ||
+          "tavern-chat";
+        const baseName = sanitizeDownloadFilename(
+          rawFilename.replace(/\.jsonl$/i, ""),
+          "json",
+        ).replace(/\.json$/i, ".jsonl");
+        const blob = new Blob([res.content], { type: "application/jsonl;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        try {
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = baseName;
+          link.style.display = "none";
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        notify(
+          t("tavernJsonlExportToast", {
+            filename: baseName,
+            count: Number(res.messageCount) || 0,
+          }),
+          "success",
+        );
+      } catch (err) {
+        if (seq === tavernJsonlSeq && tavernScopeKey.value === scopeSnap) {
+          tavernJsonlError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === tavernJsonlSeq) {
+          tavernJsonlBusy.value = false;
+        }
+      }
+    }
+
+    function triggerTavernJsonlImport() {
+      if (!canImportTavernJsonl.value || busy.value || tavernJsonlBusy.value) return;
+      tavernJsonlError.value = "";
+      tavernJsonlInput.value?.click();
+    }
+
+    async function handleTavernJsonlFileChange(event) {
+      const file = event.target?.files?.[0];
+      if (event.target) event.target.value = "";
+      if (!file || busy.value || tavernJsonlBusy.value || !canImportTavernJsonl.value) return;
+      tavernJsonlError.value = "";
+      if (file.size <= 0 || file.size > 16 * 1024 * 1024) {
+        tavernJsonlError.value = t("tavernJsonlInvalidFile");
+        return;
+      }
+      let content = "";
+      try {
+        content = await file.text();
+      } catch {
+        tavernJsonlError.value = t("tavernJsonlInvalidFile");
+        return;
+      }
+      if (!content.trim()) {
+        tavernJsonlError.value = t("tavernJsonlInvalidFile");
+        return;
+      }
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++tavernJsonlSeq;
+      const pushSnap = livePushSeq;
+      tavernJsonlBusy.value = true;
+      try {
+        const nextView = await owner.call("import_tavern_jsonl", { content });
+        if (seq !== tavernJsonlSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (nextView && typeof nextView === "object" && typeof nextView.mode === "string") {
+          commitMutationStateReply(nextView, false, pushSnap);
+        } else if (livePushSeq === pushSnap) {
+          await refreshSessionState();
+        }
+        notify(
+          t("tavernJsonlImportToast", {
+            count: Number(nextView?.importedCount) || 0,
+          }),
+          "success",
+        );
+      } catch (err) {
+        if (seq === tavernJsonlSeq && tavernScopeKey.value === scopeSnap) {
+          tavernJsonlError.value = err?.message || String(err);
+        }
+      } finally {
+        if (seq === tavernJsonlSeq) {
+          tavernJsonlBusy.value = false;
+        }
+      }
+    }
+
+    async function openTavernWebPanel() {
+      if (
+        busy.value ||
+        webAppOpening.value ||
+        !active.value ||
+        mode.value !== "tavern" ||
+        !state.value?.webPanel
+      ) {
+        return;
+      }
+      const scopeSnap = tavernScopeKey.value;
+      const seq = ++webAppSeq;
+      webAppOpening.value = true;
+      webAppOpenedNotice.value = "";
+      try {
+        const res = await owner.call("open_card_web_app", {});
+        if (seq !== webAppSeq || tavernScopeKey.value !== scopeSnap) return;
+        if (res && typeof res === "object" && res.opened === true) {
+          webAppOpenedNotice.value = t("cardWebPanelCanvasOpened");
+          notify(t("cardWebPanelCanvasOpened"), "success");
+          return;
+        }
+      } catch {
+        if (seq !== webAppSeq || tavernScopeKey.value !== scopeSnap) return;
+      } finally {
+        if (seq === webAppSeq) {
+          webAppOpening.value = false;
+        }
+      }
+      legacyWebPanelFallback.value = true;
     }
 
     async function toggleStoryChoices() {
@@ -2038,6 +2360,35 @@ export const RoleplayDockPanel = {
       canSwipeGreeting,
       greetingCounterLabel,
       swipeGreeting,
+      tavernQuickReplies,
+      quickReplyBusy,
+      quickReplyFormOpen,
+      quickReplyLabelDraft,
+      quickReplyTextDraft,
+      quickReplyError,
+      toggleQuickReplyAddForm,
+      sendQuickReply,
+      saveQuickReply,
+      deleteQuickReply,
+      tavernGuests,
+      availableTavernGuestCards,
+      selectedTavernGuestCardId,
+      tavernGuestBusy,
+      tavernGuestError,
+      addTavernGuest,
+      removeTavernGuest,
+      triggerTavernSpeaker,
+      tavernJsonlBusy,
+      tavernJsonlInput,
+      tavernJsonlError,
+      canImportTavernJsonl,
+      exportTavernJsonl,
+      triggerTavernJsonlImport,
+      handleTavernJsonlFileChange,
+      webAppOpening,
+      legacyWebPanelFallback,
+      webAppOpenedNotice,
+      openTavernWebPanel,
       sessionPresentationStyle,
       presentationStyleOptions: PRESENTATION_STYLES,
       presentationStyleLabel,
@@ -2673,6 +3024,229 @@ export const RoleplayDockPanel = {
             @apply-persona="applySessionPersona"
           />
 
+          <div class="ktrp-card-box" data-testid="kt-rp-quick-replies-card">
+            <div class="ktrp-row-between">
+              <strong class="ktrp-box-head">{{ t('quickRepliesTitle') }}</strong>
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                :aria-expanded="String(quickReplyFormOpen)"
+                :disabled="busy || quickReplyBusy"
+                data-testid="kt-rp-quick-reply-add-toggle"
+                @click="toggleQuickReplyAddForm"
+              >
+                {{ quickReplyFormOpen ? t('quickReplyAddCloseBtn') : t('quickReplyAddBtn') }}
+              </ActionButton>
+            </div>
+            <div v-if="tavernQuickReplies.length" class="ktrp-inline-actions">
+              <span
+                v-for="qr in tavernQuickReplies"
+                :key="qr.id"
+                class="ktrp-quick-reply-item"
+              >
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  :disabled="busy || quickReplyBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : qr.text"
+                  data-testid="kt-rp-quick-reply-send-btn"
+                  :data-quick-reply-id="qr.id"
+                  @click="sendQuickReply(qr)"
+                >
+                  {{ qr.label }}
+                </ActionButton>
+                <button
+                  type="button"
+                  class="ktrp-chip-x"
+                  :disabled="busy || quickReplyBusy"
+                  :aria-label="t('quickReplyDeleteBtn')"
+                  :title="t('quickReplyDeleteBtn')"
+                  data-testid="kt-rp-quick-reply-delete-btn"
+                  :data-quick-reply-id="qr.id"
+                  @click="deleteQuickReply(qr.id)"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+            <p v-else class="ktrp-muted">{{ t('quickRepliesEmpty') }}</p>
+            <div v-if="quickReplyFormOpen" class="ktrp-stack" data-testid="kt-rp-quick-reply-form">
+              <div class="ktrp-row-between">
+                <input
+                  v-model="quickReplyLabelDraft"
+                  type="text"
+                  class="ktrp-input"
+                  maxlength="40"
+                  :disabled="busy || quickReplyBusy"
+                  :placeholder="t('quickReplyLabelPlaceholder')"
+                  data-testid="kt-rp-quick-reply-label-input"
+                />
+                <ActionButton
+                  size="sm"
+                  variant="primary"
+                  :disabled="busy || quickReplyBusy || !quickReplyLabelDraft.trim() || !quickReplyTextDraft.trim()"
+                  data-testid="kt-rp-quick-reply-save-btn"
+                  @click="saveQuickReply"
+                >
+                  {{ t('quickReplySaveBtn') }}
+                </ActionButton>
+              </div>
+              <textarea
+                v-model="quickReplyTextDraft"
+                rows="2"
+                class="ktrp-textarea"
+                maxlength="2000"
+                :disabled="busy || quickReplyBusy"
+                :placeholder="t('quickReplyTextPlaceholder')"
+                data-testid="kt-rp-quick-reply-text-input"
+              />
+            </div>
+            <p
+              v-if="quickReplyError"
+              class="ktrp-error-inline"
+              role="alert"
+              data-testid="kt-rp-quick-reply-error"
+            >
+              {{ quickReplyError }}
+            </p>
+          </div>
+
+          <div class="ktrp-card-box" data-testid="kt-rp-tavern-guests-card">
+            <div class="ktrp-row-between">
+              <strong class="ktrp-box-head">{{ t('tavernGuestsTitle') }}</strong>
+              <span class="ktrp-chip">{{ 1 + tavernGuests.length }}</span>
+            </div>
+            <div class="ktrp-chip-row">
+              <span class="ktrp-quick-reply-item ktrp-chip ktrp-chip--accent">
+                <span>{{ state.name }}</span>
+                <span class="ktrp-muted">{{ t('tavernPrimarySpeakerBadge') }}</span>
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
+                  data-testid="kt-rp-tavern-speaker-btn"
+                  :data-card-id="state.cardId || ''"
+                  @click="triggerTavernSpeaker(null)"
+                >
+                  {{ t('tavernSpeakBtn') }}
+                </ActionButton>
+              </span>
+              <span
+                v-for="guest in tavernGuests"
+                :key="guest.cardId"
+                class="ktrp-quick-reply-item ktrp-chip"
+              >
+                <span>{{ guest.name }}</span>
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
+                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
+                  data-testid="kt-rp-tavern-speaker-btn"
+                  :data-card-id="guest.cardId"
+                  @click="triggerTavernSpeaker(guest.cardId)"
+                >
+                  {{ t('tavernSpeakBtn') }}
+                </ActionButton>
+                <button
+                  type="button"
+                  class="ktrp-chip-x"
+                  :disabled="busy || tavernGuestBusy"
+                  :aria-label="t('tavernGuestRemoveBtn')"
+                  :title="t('tavernGuestRemoveBtn')"
+                  data-testid="kt-rp-tavern-guest-remove-btn"
+                  :data-card-id="guest.cardId"
+                  @click="removeTavernGuest(guest.cardId)"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+            <div class="ktrp-row-between">
+              <select
+                v-model="selectedTavernGuestCardId"
+                class="ktrp-select"
+                :disabled="busy || tavernGuestBusy || cardsLoading"
+                data-testid="kt-rp-tavern-guest-select"
+              >
+                <option value="">{{ t('tavernGuestSelectPlaceholder') }}</option>
+                <option
+                  v-for="card in availableTavernGuestCards"
+                  :key="card.id"
+                  :value="card.id"
+                >
+                  {{ card.name }}
+                </option>
+              </select>
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                :disabled="busy || tavernGuestBusy || !selectedTavernGuestCardId"
+                data-testid="kt-rp-tavern-guest-add-btn"
+                @click="addTavernGuest"
+              >
+                {{ t('tavernGuestAddBtn') }}
+              </ActionButton>
+            </div>
+            <p
+              v-if="tavernGuestError"
+              class="ktrp-error-inline"
+              role="alert"
+              data-testid="kt-rp-tavern-guest-error"
+            >
+              {{ tavernGuestError }}
+            </p>
+          </div>
+
+          <div class="ktrp-card-box" data-testid="kt-rp-tavern-jsonl-bar">
+            <div class="ktrp-inline-actions">
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                :disabled="busy || tavernJsonlBusy"
+                data-testid="kt-rp-tavern-export-jsonl-btn"
+                @click="exportTavernJsonl"
+              >
+                {{ t('tavernJsonlExportBtn') }}
+              </ActionButton>
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                :disabled="busy || tavernJsonlBusy || !canImportTavernJsonl"
+                :title="
+                  !runtimeActive
+                    ? t('dormantActionBlocked')
+                    : canSwipeTavern
+                      ? t('tavernJsonlImportDisabledHint')
+                      : ''
+                "
+                data-testid="kt-rp-tavern-import-jsonl-btn"
+                @click="triggerTavernJsonlImport"
+              >
+                {{ t('tavernJsonlImportBtn') }}
+              </ActionButton>
+              <input
+                ref="tavernJsonlInput"
+                type="file"
+                accept=".jsonl,.txt,application/json,text/plain"
+                hidden
+                tabindex="-1"
+                :disabled="busy || tavernJsonlBusy || !canImportTavernJsonl"
+                data-testid="kt-rp-tavern-import-jsonl-input"
+                @change="handleTavernJsonlFileChange"
+              />
+            </div>
+            <p
+              v-if="tavernJsonlError"
+              class="ktrp-error-inline"
+              role="alert"
+              data-testid="kt-rp-tavern-jsonl-error"
+            >
+              {{ tavernJsonlError }}
+            </p>
+          </div>
+
           <div
             v-if="sessionDisplayPreview && sessionDisplayPreview.changed"
             class="ktrp-card-box ktrp-display-preview-card"
@@ -2807,8 +3381,47 @@ export const RoleplayDockPanel = {
             </div>
           </div>
 
+          <div
+            v-if="state.webPanel && !legacyWebPanelFallback"
+            class="ktrp-card-box ktrp-web-panel-box"
+            data-testid="kt-rp-web-panel-section"
+          >
+            <div class="ktrp-row-between ktrp-web-panel-toolbar" data-testid="kt-rp-web-panel-toolbar">
+              <div class="ktrp-inline-actions">
+                <strong class="ktrp-box-head" data-testid="kt-rp-web-panel-title">
+                  {{ state.webPanel?.title || t('cardWebPanelDefaultTitle') }}
+                </strong>
+                <span
+                  v-if="!runtimeActive || state.webPanel?.readOnly"
+                  class="ktrp-chip ktrp-chip--warn"
+                  data-testid="kt-rp-web-panel-readonly-badge"
+                >
+                  {{ t('cardWebPanelReadOnlyBadge') }}
+                </span>
+              </div>
+              <div class="ktrp-inline-actions">
+                <ActionButton
+                  size="sm"
+                  variant="primary"
+                  :disabled="busy || webAppOpening"
+                  data-testid="kt-rp-web-panel-open-btn"
+                  @click="openTavernWebPanel"
+                >
+                  {{ t('cardWebPanelOpenBtn') }}
+                </ActionButton>
+              </div>
+            </div>
+            <p
+              v-if="webAppOpenedNotice"
+              class="ktrp-muted"
+              role="status"
+              data-testid="kt-rp-web-app-opened-status"
+            >
+              {{ webAppOpenedNotice }}
+            </p>
+          </div>
           <CardWebPanel
-            v-if="state.webPanel || state.webPanelIssue"
+            v-else-if="state.webPanel || state.webPanelIssue"
             :key="'web:' + tavernScopeKey + ':' + mvuPublicSignature"
             :owner="owner"
             :scope-key="tavernScopeKey"
@@ -2818,6 +3431,7 @@ export const RoleplayDockPanel = {
             :runtime-active="runtimeActive"
             :player-name="state.player?.name || 'Player'"
             :character-name="state.name || ''"
+            :auto-open="legacyWebPanelFallback"
           />
 
           <div

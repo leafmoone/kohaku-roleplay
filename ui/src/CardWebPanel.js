@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ActionButton } from "@kohakuterrarium/ui-sdk";
 
 import { useRoleplayText } from "./strings.js";
@@ -649,6 +649,7 @@ export const CardWebPanel = {
     runtimeActive: { type: Boolean, default: true },
     playerName: { type: String, default: "Player" },
     characterName: { type: String, default: "" },
+    autoOpen: { type: Boolean, default: false },
   },
   setup(props) {
     const t = useRoleplayText();
@@ -1107,6 +1108,12 @@ export const CardWebPanel = {
     if (typeof window !== "undefined") {
       window.addEventListener("message", handleWindowMessage);
     }
+
+    onMounted(() => {
+      if (props.autoOpen && props.webPanelMeta && !isOpen.value) {
+        void openOrReloadPanel("latest");
+      }
+    });
 
     onBeforeUnmount(() => {
       unmounted = true;

@@ -3750,3 +3750,10 @@ html.dark .ktrp-role-badge.is-assistant {
   min-width: 4rem;
   text-align: center;
 }
+
+.ktrp-quick-reply-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+}

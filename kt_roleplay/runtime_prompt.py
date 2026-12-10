@@ -312,7 +312,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 static_lore[position] = [render_tavern_text(entry.content, play.card, play.player)
                                          for entry in entries if entry.position == position]
                 dynamic_lore.pop(position, None)
-        head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
+        head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore, play.guests)
         presentation = render_presentation_guidance(play.presentationStyle) + '\n' + tavern_choices_guidance(play, ticket[0])
         state = []
         if play.state_fields:
