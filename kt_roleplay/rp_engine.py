@@ -24,6 +24,9 @@ from .st_macros import MacroContext, canonical_text, history_values, render_macr
 
 PresentationStyle = Literal['prose', 'interactive', 'game']
 
+# SillyTavern framework scaffolding markers (catgodml) that imported presets carry as literal text.
+_CATGODML_MARKERS = re.compile(r'<<<\|catgodml\|.*?>>>')
+
 
 def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
     return enabled and style != 'prose'
@@ -461,7 +464,7 @@ def compile_rp_messages(
     ):
         text, volatile = render_macros(block.content, context, block.order)
         volatile_head |= block.slot == 'head' and volatile
-        text = text.strip()
+        text = _CATGODML_MARKERS.sub('', text).strip()
         if not text:
             continue
         role = "user"
