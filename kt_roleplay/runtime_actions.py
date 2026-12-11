@@ -34,7 +34,7 @@ from .memory_fork import finish_tavern
 from .memory_tables_session import ACTIONS as MEMORY_ACTIONS
 from .memory_tables_session import call_memory
 from .mvu import public_options
-from .mvu_legacy import response_span
+from .mvu_legacy import response_span, strip_ui_markers
 from .mvu_session import MVU_ACTIONS, call_mvu
 from .novel import SceneError, StoryChoicesToggle
 from .novel_reader import READER_ACTIONS, call_reader
@@ -826,7 +826,21 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
             except ValueError:
                 span = None
             if span:
-                rewritten = (response[:span[0]] + response[span[1]:]).rstrip()
+                rewritten = strip_ui_markers((response[:span[0]] + response[span[1]:]).rstrip())
+    else:
+        # MVU is dormant: cards that seed variables through an opening block instead of an
+        # [initvar] entry still emit top-level UpdateVariable blocks. Keep the block and its
+        # trailing UI marker out of the chat so the reply renders as prose.
+        try:
+            span = response_span(response)
+        except ValueError:
+            span = None
+        if span:
+            rewritten = strip_ui_markers((response[:span[0]] + response[span[1]:]).rstrip())
+    if rewritten is None:
+        cleaned = strip_ui_markers(response)
+        if cleaned and cleaned != response:
+            rewritten = cleaned
     if record.get('scene_media_rules'):
         image = await tavern_scene_image(plugin, None)
         if (image is not None and plugin._runtime_active and plugin.binding is binding and not controller._interrupted

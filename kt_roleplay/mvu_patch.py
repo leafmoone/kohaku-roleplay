@@ -39,11 +39,25 @@ def node_at(tree, path):
     return tree
 
 
-def change_node(tree, op, path, value, observe):
-    """Mutate only the caller's isolated candidate; deliver structural changes to listeners."""
+def _ensure_parent(tree, path: list[str]):
+    for part in path:
+        if isinstance(tree, dict):
+            tree = tree.setdefault(part, {})
+        else:
+            tree = tree[existing_key(tree, part)]
+    return tree
+
+
+def change_node(tree, op, path, value, observe, create=False):
+    """Mutate only the caller's isolated candidate; deliver structural changes to listeners.
+
+    ``create`` lets a ``replace`` establish a missing key, which is how an
+    opening block seeds an otherwise empty variable tree.
+    """
     check_path(path)
     check_value(value)
-    parent = node_at(tree, path[:-1])
+    resolve_parent = _ensure_parent if create and op in ('add', 'replace') else node_at
+    parent = resolve_parent(tree, path[:-1])
     token = path[-1]
     if isinstance(parent, list):
         index = array_index(token, len(parent), inserting=op == "add")
@@ -57,7 +71,7 @@ def change_node(tree, op, path, value, observe):
         key = index
     elif isinstance(parent, dict):
         key = token
-        if op != "add" and key not in parent:
+        if op != "add" and key not in parent and not (create and op == "replace"):
             raise MvuDataError("Unknown MVU variable path")
     else:
         raise MvuDataError("MVU path parent is not a collection")
@@ -81,6 +95,7 @@ def apply_json_patch(
     limit: int,
     *,
     observe: MvuObserver | None = None,
+    create: bool = False,
 ) -> dict[str, JsonValue]:
     try:
         commands = json.loads(text, object_pairs_hook=_json_mapping)
@@ -105,5 +120,5 @@ def apply_json_patch(
         path = [
             part.replace("~1", "/").replace("~0", "~") for part in ptr[1:].split("/")
         ]
-        tree = change_node(tree, op, path, command.get("value"), observe)
+        tree = change_node(tree, op, path, command.get("value"), observe, create=create)
     return validate_updated_values(tree)

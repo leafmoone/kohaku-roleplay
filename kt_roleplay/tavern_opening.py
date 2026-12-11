@@ -9,7 +9,7 @@ from .cards import ParsedCard
 from .library import card_scripts_default
 from .lore import LoreBook
 from .mvu import MvuInit, inspect_initializers, is_initializer
-from .mvu_legacy import split_opening
+from .mvu_legacy import split_opening, strip_ui_markers
 from .mvu_settlement import settle_mvu_candidate
 from .persona_library import resolve_player_persona
 from .portraits import rules_for
@@ -63,24 +63,29 @@ async def prepare_tavern_opening(
     book_ref, book = prepared_worldbook if prepared_worldbook is not None else resolve_tavern_worldbook(directory, choice)
     lore = card.lore
     mvu = inspect_initializers(card.book)
+    opening = greetings[choice.greetingIndex]
+    legacy_mvu = False
+    block = None
+    opening_seeded = False
+    # Split the opening's own UpdateVariable block; a trailing UI marker is tolerated.
+    opening, block = split_opening(opening)
+    opening = strip_ui_markers(opening)
+    if block is not None and mvu is None:
+        # The card seeds its variables through the opening block (no [initvar] entry).
+        mvu = MvuInit(values={})
+        opening_seeded = True
     if mvu is not None and lore is not None:
         lore = lore.model_copy(update={'entries': [
             entry.model_copy(update={'enabled': False}) if is_initializer(entry.comment, entry.name) else entry
             for entry in lore.entries
         ]})
-    opening = greetings[choice.greetingIndex]
-    legacy_mvu = False
-    block = None
     if mvu is not None:
-        prose, block = split_opening(opening)
         directions = [card.fields.mes_example, card.fields.system_prompt, card.fields.post_history_instructions]
         if lore is not None:
             directions.extend(entry.content for entry in lore.entries if entry.enabled)
         legacy_mvu = block is not None or any(
             '<UpdateVariable>' in text and ('_.' in text or '<JSONPatch>' in text) for text in directions
         )
-        if block is not None:
-            opening = prose
     script_host_ok = has_script_clock()
     scripts = card.scripts
     enable_requested = (choice.enableCardScripts if 'enableCardScripts' in choice.model_fields_set
@@ -97,11 +102,16 @@ async def prepare_tavern_opening(
     if block is not None and mvu is not None:
         try:
             listeners = approved(scripts, script_state) if enable_scripts else []
-            mvu, script_state = await settle_mvu_candidate(mvu, script_state, block, listeners, 'opening')
+            mvu, script_state = await settle_mvu_candidate(mvu, script_state, block, listeners, 'opening',
+                                                           create=opening_seeded)
         except (ValueError, RecursionError):
-            mvu = mvu.model_copy(update={'issues': {**mvu.issues, 'invalid_opening_update': 1}})
+            if opening_seeded:
+                mvu = None  # The opening-seeded tree failed to settle; stay dormant.
+            else:
+                mvu = mvu.model_copy(update={'issues': {**mvu.issues, 'invalid_opening_update': 1}})
         ensure_current()
-    web_panel = card.web_panel or next((r.panel for r in card.opening_panels if r.marker in opening), None)
+    web_panel = card.web_panel or next(
+        (r.panel for r in card.opening_panels if r.marker in greetings[choice.greetingIndex]), None)
     player, persona_id = player_snapshot
     return TavernSession(
         cardId=choice.cardId, card=card.fields, player=player, personaId=persona_id,

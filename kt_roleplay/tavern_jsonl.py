@@ -19,6 +19,7 @@ from kohakuterrarium.session.history.replay import (
 from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
 from kohakuterrarium.studio.attach._event_stream import StreamOutput
 
+from .paths import library_dir
 from .st_macros import canonical_text
 from .tavern_turns import synthetic_input
 
@@ -100,7 +101,13 @@ def export_file(binding, play) -> dict[str, object]:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', play.card.name).strip(' .') or 'chat'
     if PureWindowsPath(name).is_reserved():
         name = '_' + name
-    return {'filename': name + '.jsonl', 'content': text, 'messageCount': count}
+    filename = name + '.jsonl'
+    # The desktop shell drops blob <a download> clicks, so the export is also
+    # written into the plugin library and the path is reported back to the UI.
+    destination = library_dir() / 'exports' / filename
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text, encoding='utf-8')
+    return {'filename': filename, 'content': text, 'messageCount': count, 'path': str(destination)}
 
 
 async def import_messages(plugin, binding, messages: list[ChatRow]) -> None:

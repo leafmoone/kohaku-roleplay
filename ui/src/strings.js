@@ -1033,7 +1033,7 @@ const EN_FALLBACK = {
   tavernJsonlImportBtn: "Import .jsonl",
   tavernJsonlImportDisabledHint: "Only available before your first turn.",
   tavernJsonlInvalidFile: "Choose a .jsonl chat file up to 16 MiB.",
-  tavernJsonlExportToast: "Exported {filename} ({count} messages).",
+  tavernJsonlExportToast: "Exported {filename} ({count} messages). Saved to: {path}",
   tavernJsonlImportToast: "Imported {count} messages.",
   cardWebPanelCanvasOpened: "Opened in Canvas.",
   cardWebPanelUnavailable: "Canvas web panel is unavailable.",

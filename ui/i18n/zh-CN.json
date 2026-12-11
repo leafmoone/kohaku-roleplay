@@ -985,7 +985,7 @@
   "tavernJsonlImportBtn": "导入 .jsonl",
   "tavernJsonlImportDisabledHint": "仅限首轮对话前导入。",
   "tavernJsonlInvalidFile": "请选择不超过 16 MiB 的 .jsonl 聊天文件。",
-  "tavernJsonlExportToast": "已导出 {filename}（共 {count} 条）。",
+  "tavernJsonlExportToast": "已导出 {filename}（共 {count} 条）。保存位置：{path}",
   "tavernJsonlImportToast": "已导入 {count} 条消息。",
   "cardWebPanelCanvasOpened": "已在画布中打开。",
   "cardWebPanelUnavailable": "当前无法打开画布面板。",

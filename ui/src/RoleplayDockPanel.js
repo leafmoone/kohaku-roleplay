@@ -2056,6 +2056,7 @@ export const RoleplayDockPanel = {
           t("tavernJsonlExportToast", {
             filename: baseName,
             count: Number(res.messageCount) || 0,
+            path: typeof res.path === "string" && res.path.trim() ? res.path : "",
           }),
           "success",
         );

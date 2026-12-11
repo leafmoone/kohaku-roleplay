@@ -74,12 +74,34 @@ def response_block(text: str) -> str | None:
     return text[span[0] : span[1]].strip() if span else None
 
 
+# Self-closing UI markers (e.g. <StatusPlaceHolderImpl/>) that cards leave after an
+# MVU block; they trigger a status widget and must not reach the chat as literal text.
+_UI_MARKER_TAIL = re.compile(
+    r"(?:<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?=\s*/>))[\w-]+\s*/>\s*)+\Z",
+    re.IGNORECASE,
+)
+
+
+def strip_ui_markers(text: str) -> str:
+    """Drop trailing self-closing UI markers from displayed text."""
+    match = _UI_MARKER_TAIL.search(text)
+    return text[:match.start()].rstrip() if match else text
+
+
+# An opening block may be followed by a trailing UI marker (e.g. <StatusPlaceHolderImpl/>);
+# tolerate it so the block still seeds the variables and the marker never reaches the chat.
+_OPENING_BLOCK = re.compile(r"(<UpdateVariable>.*?</UpdateVariable>)((?:\s*<[\w-]+\s*/>)*)\s*\Z", re.DOTALL)
+
+
 def split_opening(text: str) -> tuple[str, str | None]:
     # Legacy greetings may put the marker directly after prose on the same line.
     start = text.find("<UpdateVariable>")
-    if start < 0 or not _BLOCK.fullmatch(text[start:]):
+    if start < 0:
         return text, None
-    return text[:start].rstrip(), text[start:]
+    match = _OPENING_BLOCK.match(text[start:])
+    if not match:
+        return text, None
+    return text[:start].rstrip() + strip_ui_markers(match[2]), match[1]
 
 
 @dataclass(frozen=True)
@@ -273,6 +295,7 @@ def apply_literal_update(
     *,
     observe: MvuObserver | None = None,
     command_filter: CommandFilter | None = None,
+    create: bool = False,
 ) -> dict[str, JsonValue]:
     if len(text) > MAX_UPDATE_CHARS or not (block := _BLOCK.fullmatch(text.strip())):
         raise MvuDataError("Expected one bounded <UpdateVariable> block")
@@ -282,7 +305,7 @@ def apply_literal_update(
             raise MvuDataError(
                 "A command-parsed listener requires literal commands, not JSON Patch"
             )
-        return apply_json_patch(values, patch[1], _LIMIT, observe=observe)
+        return apply_json_patch(values, patch[1], _LIMIT, observe=observe, create=create)
     commands = read_update(body)
     tree = deepcopy(values)
     if command_filter is not None:
