@@ -7,8 +7,6 @@ from functools import cached_property
 from io import BytesIO
 from typing import Literal
 
-from PIL import Image, UnidentifiedImageError
-from PIL.PngImagePlugin import PngImageFile
 from pydantic import (
     AliasChoices,
     AliasPath,
@@ -103,6 +101,9 @@ class ParsedCard(BaseModel):
 
 
 def _png_payload(raw: bytes, *, with_portrait: bool = True) -> tuple[bytes, bytes | None]:
+    from PIL import Image, UnidentifiedImageError
+    from PIL.PngImagePlugin import PngImageFile
+
     try:
         with Image.open(BytesIO(raw), formats=("PNG",)) as probe:
             if probe.width * probe.height > 16_000_000:

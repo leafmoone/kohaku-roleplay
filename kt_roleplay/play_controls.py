@@ -93,7 +93,7 @@ def controls(host):
     )
 
 
-def _write_controls(host, updates, *, owner=True, extra=None, update_variant=True):
+def _save_controls(host, updates, owner, extra, update_variant):
     previous = controls(host)
     state = previous.model_copy(update=updates)
     if host.mode == "tavern":
@@ -151,6 +151,10 @@ def _write_controls(host, updates, *, owner=True, extra=None, update_variant=Tru
                 )
             )
         binding.session_store.state.put_many(rows)
+
+
+def _write_controls(host, updates, *, owner=True, extra=None, update_variant=True):
+    _save_controls(host, updates, owner, extra, update_variant)
     view = host.ui_state()
     host.ui_emit("state", view)
     return view

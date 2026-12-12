@@ -6,11 +6,11 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from kohakuterrarium.core.tools.output import artifact_served_url
 from kohakuterrarium.llm.message import ImagePart
 from kohakuterrarium.terrarium.tools.context import resolve_group_context
-from PIL import Image, UnidentifiedImageError
 
 from .cast import CastMember
 from .novel import Outcome, SceneError, Story
@@ -20,6 +20,9 @@ from .tavern_media import SCENE_SOURCE, save_scene_image
 
 FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 MAX_IMAGE = 8 * 1024 * 1024
+
+
+_UPLOADS = WeakKeyDictionary()
 
 
 def media_pool(binding, members: list[CastMember]) -> list[dict[str, str]]:
@@ -36,10 +39,15 @@ def media_pool(binding, members: list[CastMember]) -> list[dict[str, str]]:
     store = binding.session_store
     directory = store.artifacts_dir / "novel-media"
     names = binding.get_state("novelMediaNames") or {}
-    for path in sorted(directory.glob("*")):
-        if path.is_file() and path.suffix.lstrip(".").lower() in FORMATS:
-            key = f"novel-media/{path.name}"
-            rows.append({"key": key, "name": names.get(key, path.name), "url": artifact_served_url(store, key, path)})
+    entry = _UPLOADS.get(store)
+    if entry is None or entry[0] != names:
+        uploads = []
+        for path in sorted(directory.glob('*')):
+            if path.is_file() and path.suffix.lstrip('.').lower() in FORMATS:
+                key = f'novel-media/{path.name}'
+                uploads.append({'key': key, 'name': names.get(key, path.name), 'url': artifact_served_url(store, key, path)})
+        entry = _UPLOADS[store] = (dict(names), uploads)
+    rows.extend(row.copy() for row in entry[1])
     return rows
 
 
@@ -65,6 +73,8 @@ def materialize_image(binding, members: list[CastMember], story: Story, outcome:
 
 
 def upload_image(store, data_url: str, name: str) -> tuple[str, str, str]:
+    from PIL import Image, UnidentifiedImageError
+
     header, separator, encoded = data_url.partition(",")
     kind = next((kind for kind in FORMATS if header == f"data:image/{kind};base64"), None)
     if not separator or kind is None or len(encoded) > ((MAX_IMAGE + 2) // 3) * 4:
@@ -79,4 +89,5 @@ def upload_image(store, data_url: str, name: str) -> tuple[str, str, str]:
         raise SceneError("The uploaded data is not a valid image of the declared type") from exc
     key = f"novel-media/{uuid4().hex}.{kind}"
     path = store.write_artifact(key, raw)
+    _UPLOADS.pop(store, None)
     return key, artifact_served_url(store, key, path), Path(name.replace("\\", "/")).name or path.name

@@ -1,6 +1,47 @@
 import { ref } from "vue";
 
 let hostSeq = 0;
+let activeExtensionHandle = null;
+
+/**
+ * Record the active KT extension handle for lazy UI component loaders.
+ */
+export function setActiveExtensionHandle(kt) {
+  activeExtensionHandle = kt || null;
+}
+
+/**
+ * Import an extension UI ES module with fresh asset-token retry on expired URLs.
+ */
+export async function importUiModule(kt, relPath, relativeFallback) {
+  let url = "";
+  if (kt && typeof kt.assetUrl === "function") {
+    try {
+      url = kt.assetUrl(relPath);
+    } catch (_noToken) {
+      url = "";
+    }
+  }
+  if (!url) {
+    return relativeFallback();
+  }
+  try {
+    return await import(/* @vite-ignore */ url);
+  } catch (_first) {
+    if (typeof kt.freshAssetUrl !== "function") {
+      throw _first;
+    }
+    const freshUrl = await kt.freshAssetUrl(relPath);
+    return import(/* @vite-ignore */ freshUrl);
+  }
+}
+
+/**
+ * Import an extension UI ES module using the currently active KT extension handle.
+ */
+export function importActiveUiModule(relPath, relativeFallback) {
+  return importUiModule(activeExtensionHandle, relPath, relativeFallback);
+}
 
 export const novelReaderOverlayOpen = ref(false);
 export const novelReaderTargetSessionId = ref("");

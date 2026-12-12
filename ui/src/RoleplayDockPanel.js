@@ -15,6 +15,7 @@ import {
 import {
   PRESENTATION_STYLES,
   buildSessionEventsDigest,
+  callOwnerEndpoint,
   collectGreetings,
   extractExplicitPresetRevision,
   extractSafePersonaDraft,
@@ -1207,14 +1208,11 @@ export const RoleplayDockPanel = {
       try {
         let catalogState = null;
         if (kt?.api?.request) {
-          const resp = await kt.api.request({
-            method: "POST",
-            url: "../../extensions/owner/state",
-            data: {
-              owner: "package:kohaku-roleplay",
-              session_id: "",
-              creature_id: "",
-            },
+          const resp = await callOwnerEndpoint(kt, {
+            endpoint: "state",
+            owner: "package:kohaku-roleplay",
+            sessionId: "",
+            creatureId: "",
           });
           catalogState = resp?.data?.state || null;
         }

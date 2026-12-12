@@ -13,7 +13,7 @@ from .lore import LoreBook
 from .memory_tables import Id, OwnerOp, Revision, apply_ops, row_at, table_at, updated
 from .novel_revision import variant_id
 from .paths import library_dir
-from .play_controls import _write_controls, controls
+from .play_controls import _save_controls, controls
 from .worldbook import read_worldbook
 from .worldbook_library import (
     MAX_WORLDBOOK_BYTES,
@@ -100,7 +100,7 @@ def _finish(host, state, req, key, witness, result, book):
             ]
             if req.target != "session_snapshot":
                 updates["lore_activation"] = {k: v for k, v in state.lore_activation.items() if k != new.id}
-    _write_controls(host, updates, extra=extra)
+    _save_controls(host, updates, True, extra, True)
 
 
 def _scope(host, state):
@@ -108,6 +108,16 @@ def _scope(host, state):
 
 
 async def archive_row(host, args, owner_result):
+    result = await _archive_receipt(host, args)
+    if 'state' in result:
+        return result
+    view = owner_result(host)
+    if result['sessionUpdated'] and not result['alreadyArchived']:
+        host.ui_emit('state', view['state'])
+    return {**result, **view}
+
+
+async def _archive_receipt(host, args):
     req = Archive.model_validate(args)
     if (req.target == "library_append") != (req.worldbookId is not None) or (req.target == "library_new") != (
         req.newWorldbookName is not None
@@ -141,7 +151,7 @@ async def archive_row(host, args, owner_result):
                         "memoryTables": None,
                         "warning": "Receipt belongs to a previous scene version; no new entry was written.",
                     }
-                return {**receipt, **owner_result(host)}
+                return receipt
             valid = state.memory_tables.revision == req.expectedRevision and (
                 not prior or prior["scope"] == scope
             )
@@ -163,7 +173,7 @@ async def archive_row(host, args, owner_result):
                 ref, book, idx = _snapshot(host, state, entry)
                 result.update(worldbookRef=ref, entryIndex=idx)
                 _finish(host, state, req, key, witness, result, book)
-                return {**result, **owner_result(host)}
+                return result
             # Persist the operation ID before crossing databases; library writes deduplicate it in their own transaction.
             if not prior:
                 binding.set_state(key, witness)
@@ -207,7 +217,7 @@ async def archive_row(host, args, owner_result):
                     binding.set_state(key, {**witness, "result": result})
                 else:
                     _finish(host, state, req, key, witness, result, book)
-                return {**result, **owner_result(host)}
+                return result
             except (OSError, DatabaseError, RuntimeError, ValueError) as exc:
                 # A notification may fail after put_many; never mistake that for a failed library write.
                 try:

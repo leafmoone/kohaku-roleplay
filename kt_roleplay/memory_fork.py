@@ -22,7 +22,7 @@ from .mvu_session import (
 )
 from .novel import split_choices, story_chapters
 from .novel_revision import active_revision, variant_id
-from .play_controls import _write_controls, controls
+from .play_controls import _save_controls, controls
 from .tavern_turns import TavernTurn, completed_turns
 
 
@@ -88,7 +88,7 @@ def reservation(mem: MemoryTableStore, turn: int, identity: str) -> MemoryTableS
 
 
 def reserve(host, mem, turn, identity):
-    _write_controls(host, {"memory_tables": reservation(mem, turn, identity)}, owner=False)
+    _save_controls(host, {'memory_tables': reservation(mem, turn, identity)}, False, None, True)
 
 
 async def _extract(host, mem, turn, current: Callable[[], bool], text: str, *,
@@ -130,6 +130,7 @@ async def _extract(host, mem, turn, current: Callable[[], bool], text: str, *,
         error = str(exc)
     except (ValueError, TypeError, RecursionError):
         error = "Expected valid JSON memoryOps for the configured columns"
+    committed = False
     async with host._scripts.lock:
         if current():
             live = controls(host).memory_tables
@@ -144,12 +145,9 @@ async def _extract(host, mem, turn, current: Callable[[], bool], text: str, *,
                 if error:
                     live = live.model_copy(update={"last_attempt": attempt("fork", error)})
                 try:
-                    _write_controls(
-                        host,
-                        {"memory_tables": live},
-                        owner=False,
-                        update_variant=not error or not host.binding.get_state("memoryBeforeScene"),
-                    )
+                    _save_controls(host, {'memory_tables': live}, False, None,
+                                   not error or not host.binding.get_state('memoryBeforeScene'))
+                    committed = True
                 except (DatabaseError, OSError, RuntimeError, ValueError) as exc:
                     if not combined:
                         raise
@@ -157,6 +155,8 @@ async def _extract(host, mem, turn, current: Callable[[], bool], text: str, *,
                     logging.getLogger(__name__).warning(
                         "Memory commit not confirmed (%s)", type(exc).__name__
                     )
+    if committed:
+        host.ui_emit('state', host.ui_state())
     if combined and not isinstance(patch, list):
         raise ForkUnavailable("The combined request did not return a valid mvuPatch array")
     return patch
@@ -211,6 +211,7 @@ async def finish_tavern(host, controller, message, text, *, retry=False, expecte
             if play.mvu is not None:
                 await finish_mvu(host, controller, message, text, retry=False)
             return
+        host.ui_emit('state', host.ui_state())
         window = recent_window(
             (f'Player: {row.player}\n' if row.is_player_turn else '') + f'Assistant: {narrative_text(row.reply)}'
             for row in reversed(turns)
@@ -269,6 +270,8 @@ async def finish_novel(host, ticket, *, retry=False, pre_reserved=False):
             reserve(host, mem, turn, identity)
         host._novel_memory_forks.add(marker)
     try:
+        if not pre_reserved:
+            host.ui_emit('state', host.ui_state())
         window = recent_window(
             f'{chapter.number}. {chapter.title}\n{split_choices(chapter.prose)[0]}'
             for chapter in reversed(story_chapters(host.story())) if (mem.settled_turn or 0) < chapter.number <= turn

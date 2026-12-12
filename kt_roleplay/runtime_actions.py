@@ -602,7 +602,7 @@ async def swipe_greeting(plugin: RoleplayPlugin, args: dict[str, object]) -> Non
     def check_target() -> None:
         plugin.require_runtime(ticket)
         if (agent is None or store is None or count < 2 or agent.is_processing or agent.paused
-                or not agent.is_running or plugin._record() != previous or plugin._opening_id
+                or not agent.is_running or not same_opening(plugin._record(), previous) or plugin._opening_id
                 or greeting_turn(store.get_events(agent.config.name), selected_branch_view(agent), play.openingId) is None):
             raise OwnerArgumentError('Only a branched opening with alternate greetings and no player turns can be swiped')
 
@@ -652,10 +652,16 @@ async def complete_opening(plugin: RoleplayPlugin, play: TavernSession, enable_s
             plugin._opening_id = None
 
 
+def same_opening(current: dict | None, previous: dict | None) -> bool:
+    if current is None or previous is None:
+        return current is previous
+    return all(current.get(k) == previous.get(k) for k in ('cardId', 'openingId', 'openingTurn', 'greetingIndex'))
+
+
 def check_unpublished_opening(plugin: RoleplayPlugin, play: TavernSession, ticket, previous: dict | None) -> None:
     binding, _, _ = plugin.require_runtime(ticket)
     agent = binding.host_agent
-    if (agent is None or plugin._opening_id != play.openingId or plugin._record() != previous or not agent.is_running
+    if (agent is None or plugin._opening_id != play.openingId or not same_opening(plugin._record(), previous) or not agent.is_running
             or agent.paused or agent.is_processing):
         raise OwnerArgumentError('The session changed before its opening could be published')
 
@@ -699,6 +705,9 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
     # Persist the opening first, then refresh attached chats as already idle.
     from kohakuterrarium.studio.attach._event_stream import StreamOutput
 
+    if opening is not None and (agent is None or history is None or store is None):
+        raise OwnerArgumentError('Publishing a tavern opening requires persistent history')
+    prepared = opening.model_dump() if opening is not None else {}
     if opening is not None and agent is not None and store is not None:
         check_unpublished_opening(plugin, opening, ticket, previous)
         if previous is not None:
@@ -715,6 +724,7 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
         elif agent._turn_index == 0 and agent._branch_id == 0:
             agent._turn_index, agent._branch_id, agent._parent_branch_path = 1, 1, []
         opening = opening.model_copy(update={'openingTurn': agent._turn_index})
+        prepared['openingTurn'] = agent._turn_index
     await binding.emit(OutputEvent(type="assistant_round_start"))
     if not plugin._runtime_active or plugin.binding is not binding:
         raise OwnerArgumentError('The session changed before publishing its message')
@@ -726,12 +736,15 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
         plugin._publishing_opening = True
         try:
             await history.emit(OutputEvent(type='text', content=text))
-            # Acknowledging an accepted history write belongs to its store, even if the runtime just stopped.
-            owner = plugin.binding
-            if (not owner or owner.host_agent is not agent or owner.agent_name != binding.agent_name
-                    or owner.session_store is not store or plugin._record() != previous):
+            plugin.require_runtime(ticket)
+            latest = plugin._record()
+            if plugin._opening_id != opening.openingId or not same_opening(latest, previous):
                 raise OwnerArgumentError('The opening was delivered but its original session is no longer available')
-            plugin._save(opening.model_dump())
+            if latest is not None:
+                owned = ('greeting', 'greetingIndex', 'mvu', 'mvu_legacy', 'script_state', 'web_panel',
+                         'lore_activation', 'openingId', 'openingTurn', 'openingSent', 'web_panel_ready')
+                prepared = {**latest, **{key: prepared[key] for key in owned}}
+            plugin._save(prepared)
             message = controller.conversation.append('assistant', text, metadata={'roleplayOpeningId': opening.openingId})
         finally:
             plugin._publishing_opening = False

@@ -1,8 +1,8 @@
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from "vue";
 
-import { NovelReaderView } from "./NovelReaderView.js";
 import {
   closeNovelReaderModal,
+  importActiveUiModule,
   mountedOverlayHosts,
   novelReaderOverlayOpen,
   novelReaderTargetCreatureId,
@@ -13,13 +13,19 @@ import {
 } from "./readerState.js";
 import { useRoleplayText } from "./strings.js";
 
+const LazyNovelReaderView = defineAsyncComponent(() =>
+  importActiveUiModule("src/NovelReaderView.js", () => import("./NovelReaderView.js")).then(
+    (mod) => mod.NovelReaderView,
+  ),
+);
+
 /**
  * Singleton-coordinated Teleport host that renders the full-window Novel Reader
  * into document.body whenever opened from any entry surface (Dock, Play, or Library).
  */
 export const NovelReaderModalHost = {
   name: "RoleplayNovelReaderModalHost",
-  components: { NovelReaderView },
+  components: { NovelReaderView: LazyNovelReaderView },
   props: {
     hostId: { type: String, required: true },
   },

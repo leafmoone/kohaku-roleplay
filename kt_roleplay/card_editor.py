@@ -9,8 +9,6 @@ from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
-from PIL.PngImagePlugin import PngImageFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .card_state import StateField
@@ -49,6 +47,9 @@ def edit_draft(directory: Path, key: str) -> dict[str, object]:
 
 
 def _rewrite_png(raw: bytes, edit: Callable[[bytes], bytes]) -> bytes:
+    from PIL import Image
+    from PIL.PngImagePlugin import PngImageFile
+
     # Inputs are verified library originals. Preserve IDAT, animation, other metadata
     # and embedded assets exactly; only replace the character-card text chunks.
     with Image.open(BytesIO(raw), formats=("PNG",)) as image:

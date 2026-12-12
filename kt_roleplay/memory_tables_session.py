@@ -21,7 +21,7 @@ from .memory_tables import (
 from .mvu_session import _fork_supported
 from .novel import Story
 from .novel_revision import active_revision, variant_id
-from .play_controls import _write_controls, controls
+from .play_controls import _save_controls, controls
 from .tool_base import DirectTool
 
 ACTIONS = frozenset(
@@ -119,7 +119,8 @@ class UpdateMemoryTable(DirectTool):
                 and host.binding.get_state("memoryBeforeScene") is None
             ):
                 extra["memoryBeforeScene"] = state.memory_tables.model_dump()
-            _write_controls(host, {"memory_tables": store}, owner=False, extra=extra, update_variant=False)
+            _save_controls(host, {'memory_tables': store}, False, extra, False)
+        host.ui_emit('state', host.ui_state())
         return ToolResult(
             output=json.dumps(
                 {
@@ -143,7 +144,7 @@ async def call_memory(host, action, args):
     binding = host.binding
     db = binding.session_store
     epoch = host._prompt_epoch
-    ticket = controller = message = None
+    ticket = controller = message = version = None
     async with host._scripts.lock:
         if host.binding is not binding or binding.session_store is not db or host._prompt_epoch is not epoch:
             raise ValueError("The session changed; reopen the memory tables")
@@ -184,8 +185,11 @@ async def call_memory(host, action, args):
                 new = apply_ops(mem, ManualBatch.model_validate(args).ops, "manual")
             else:
                 raise ValueError("Unknown memory action")
-            _write_controls(host, {"memory_tables": new})
-            return owner_result(host)
+            _save_controls(host, {'memory_tables': new}, True, None, True)
+    if action != 'retry_memory_fork':
+        result = owner_result(host)
+        host.ui_emit('state', result['state'])
+        return result
     if ticket is not None:
         await finish_novel(host, ticket, retry=True)
     elif controller is not None and message is not None:

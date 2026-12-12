@@ -5,8 +5,6 @@ import binascii
 from io import BytesIO
 from typing import TypeAlias
 
-from PIL import Image, UnidentifiedImageError
-from PIL.PngImagePlugin import PngImageFile
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from .card_state import FieldKey, StateField, Value
@@ -27,6 +25,9 @@ class PortraitAsset(PortraitRule):
 
 
 def _display_png(encoded: str) -> str:
+    from PIL import Image, UnidentifiedImageError
+    from PIL.PngImagePlugin import PngImageFile
+
     try:
         raw = base64.b64decode(encoded, validate=True)
         if not raw.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):

@@ -1,12 +1,22 @@
 """Inspect JavaScript syntax and import references locally without resolving them."""
 
-from typing import Literal, TypedDict
+from __future__ import annotations
+
+from functools import cache
+from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import urlsplit
 
-from tree_sitter import Language, Node, Parser
-from tree_sitter_javascript import language
+if TYPE_CHECKING:
+    from tree_sitter import Language, Node
 
-_JS = Language(language())
+
+@cache
+def _javascript() -> Language:
+    from tree_sitter import Language
+    from tree_sitter_javascript import language
+
+    return Language(language())
+
 _ReferenceKind = Literal['https', 'relative', 'unsupported']
 
 
@@ -38,8 +48,10 @@ def _kind(specifier: str | None, dynamic: bool) -> _ReferenceKind:
 
 
 def scan_modules(code: str) -> tuple[list[ModuleReference], bool]:
+    from tree_sitter import Parser
+
     source = code.encode('utf-8')
-    root = Parser(_JS).parse(source).root_node
+    root = Parser(_javascript()).parse(source).root_node
     pending = [root]
     references: list[ModuleReference] = []
     seen: set[tuple[str | None, bool]] = set()

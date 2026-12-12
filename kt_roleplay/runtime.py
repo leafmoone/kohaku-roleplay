@@ -136,6 +136,7 @@ class RoleplayPlugin(BasePlugin):
         self._rewrite_completion = None
         self._check_restored_rewrite = False
         self._runtime_active = False
+        self._ui_projections: dict = {}
         self._isolation: dict | None = None
         self._isolation_notes: list[str] = []
         self._mcp_prompt_dirty = False
@@ -313,9 +314,12 @@ class RoleplayPlugin(BasePlugin):
             self.ui_emit('state', self.ui_state())
 
     async def on_agent_stop(self) -> None:
+        was_active = self._runtime_active
         self._runtime_active = False
         self._clear_request_state()
         self._isolation = None
+        if was_active:
+            self._emit_lifecycle_state()
 
     def _install_request_guard(self, context: PluginContext) -> None:
         controller = context.controller
@@ -557,17 +561,26 @@ class RoleplayPlugin(BasePlugin):
         self._committed_image = None
 
     def on_disable(self) -> None:
+        was_active = self._runtime_active
         self._detach_runtime_hooks()
+        if was_active:
+            self._emit_lifecycle_state()
 
     async def on_unload(self) -> None:
         context = self.binding
+        was_active = self._runtime_active
         self._detach_runtime_hooks()
         try:
             if self._cancel_rewrite:
                 self._cancel_rewrite()
         finally:
             self._clear_rewrite_callback()
-            self.binding = None
+            try:
+                if was_active:
+                    self._emit_lifecycle_state()
+            finally:
+                self._ui_projections.clear()
+                self.binding = None
             # KT can stop a restored creature while its graph still owns the open store.
             # A fresh identity invalidates in-flight writes from the previous runtime.
             store = context.session_store if context is not None else None
@@ -576,7 +589,6 @@ class RoleplayPlugin(BasePlugin):
                 self._bound_store = store
                 if self.mode == 'tavern':
                     self._web_panel_scope = uuid4().hex
-        self._emit_lifecycle_state()
 
     def get_tool_visibility(self, context: PluginContext) -> ToolVisibility | None:
         if not self._runtime_active and self.mode in PURE_MODES:

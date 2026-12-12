@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from kohakuterrarium.core.conversation.continuation import selected_branch_view
 from kohakuterrarium.modules.plugin.base import PluginContext
@@ -78,6 +79,16 @@ def tavern_actions(binding: PluginContext, view: dict[int, int], opening_id: str
     return has_completed_reply(last), turns, greeting_turn(events, view, opening_id) if not turns else None
 
 
+T = TypeVar('T')
+
+
+def cached_projection(plugin: RoleplayPlugin, name: str, key: tuple, build: Callable[[], T]) -> T:
+    entry = plugin._ui_projections.get(name)
+    if entry is None or entry[0] != key:
+        entry = plugin._ui_projections[name] = (key, build())
+    return entry[1]
+
+
 def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
     if plugin.novel:
         view = plugin.novel.view(plugin.binding)
@@ -96,7 +107,9 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
                             'user': settings.playerName}
                 chapters = cast(list[dict[str, object]], view['chapters'])
                 prose = [cast(str, chapter['prose']) for chapter in chapters]
-                for chapter, raw, display in zip(chapters, prose, project_display_chapters(prose, rules, bindings), strict=True):
+                key = (plugin.binding, view.get('presetRevision'), rules, bindings, prose)
+                projected = cached_projection(plugin, 'chapters', key, lambda: project_display_chapters(prose, rules, bindings))
+                for chapter, raw, display in zip(chapters, prose, projected, strict=True):
                     if display != raw:
                         chapter['displayProse'] = display
         elif plugin.mode == 'novel':
@@ -131,8 +144,15 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             "media": media_summary(play.media), "mediaIssues": play.media_issues}
     binding = plugin.binding
     count = 1 + len(play.card.alternate_greetings)
-    can_continue, swipe_turns, opening = (tavern_actions(binding, selected_branch_view(binding.host_agent), play.openingId if count > 1 else None)
-                                          if binding and idle_tavern(plugin._runtime_active, binding) else (False, [], None))
+    can_continue, swipe_turns, opening = False, [], None
+    history = ()
+    if binding and binding.host_agent and binding.session_store:
+        branches = selected_branch_view(binding.host_agent)
+        namespace = binding.host_agent.config.name
+        history = (binding.session_store, namespace, binding.session_store.max_event_id(namespace), tuple(branches.items()), play.openingId)
+        if idle_tavern(plugin._runtime_active, binding):
+            can_continue, swipe_turns, opening = cached_projection(plugin, 'actions', (*history, count),
+                lambda: tavern_actions(binding, branches, play.openingId if count > 1 else None))
     view.update(canContinue=can_continue, canSwipe=bool(swipe_turns), greetingCount=count,
                 canSwipeGreeting=opening is not None and plugin._opening_id is None)
     if play.web_panel and play.web_panel_ready:
@@ -168,11 +188,15 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
     view.update(applyDisplayRegex=play.apply_display_regex, displayRegexCount=len(rules), displayPreview=None)
     if play.apply_display_regex and rules:
         controller = plugin.binding.controller if plugin.binding else None
-        reply = next((m for m in reversed(controller.conversation.get_messages())
-                      if m.role == 'assistant' and not m.tool_calls), None) if controller else None
+        reply = controller.conversation.get_last_assistant_message() if controller else None
+        if controller and reply is not None and reply.tool_calls:
+            conversation = controller.conversation
+            reply = cached_projection(plugin, 'last_narrative', (*history, conversation, len(conversation), id(reply)),
+                lambda: next((m for m in reversed(conversation.get_messages()) if m.role == 'assistant' and not m.tool_calls), None))
         if reply is not None and (raw := reply.get_text_content()):
-            text, matches = apply_display_regex(raw, rules, role='assistant', depth=0,
-                                                 bindings={'char': play.card.name, 'user': play.player.name})
+            key = (*history, play.preset_revision, rules, play.card.name, play.player.name, raw)
+            text, matches = cached_projection(plugin, 'preview', key, lambda: apply_display_regex(raw, rules, role='assistant', depth=0,
+                                                 bindings={'char': play.card.name, 'user': play.player.name}))
             view['displayPreview'] = {'text': text, 'changed': text != raw, 'matches': matches}
     view.update(controls_view(plugin, play))
     view["headerSummary"] = header_summary(view, play.header_pins)

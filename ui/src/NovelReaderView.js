@@ -4,6 +4,7 @@ import {
   notify,
   openTab,
   useExtension,
+  useHost,
   useOwner,
   useSession,
 } from "@kohakuterrarium/ui-sdk";
@@ -12,6 +13,7 @@ import {
   DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   PRESENTATION_STYLES,
   buildOffsetParagraphs,
+  callOwnerEndpoint,
   extractExplicitPresetRevision,
   findPrivilegedRootCreature,
   formatNovelExport,
@@ -24,6 +26,7 @@ import {
   projectNovelView,
   readFileAsImageDataUrl,
   resolveEffectiveStoryChoices,
+  resolveOwnerWsUrl,
   resolveSessionPresetRevision,
   sanitizeDownloadFilename,
   shouldApplyPresetStateReply,
@@ -173,6 +176,12 @@ export const NovelReaderView = {
       kt = useExtension();
     } catch {
       kt = null;
+    }
+    let host = null;
+    try {
+      host = useHost();
+    } catch {
+      host = null;
     }
 
     const initialPrefs = readStoredPrefs(kt);
@@ -1226,14 +1235,11 @@ export const NovelReaderView = {
 
     async function fetchBridgedRootState(sessionId, creatureId) {
       if (!kt?.api?.request || !sessionId || !creatureId) return null;
-      const resp = await kt.api.request({
-        method: "POST",
-        url: "../../extensions/owner/state",
-        data: {
-          owner: "plugin:roleplay",
-          session_id: sessionId,
-          creature_id: creatureId,
-        },
+      const resp = await callOwnerEndpoint(kt, {
+        endpoint: "state",
+        owner: "plugin:roleplay",
+        sessionId,
+        creatureId,
       });
       return resp?.data?.state || null;
     }
@@ -1287,16 +1293,20 @@ export const NovelReaderView = {
         !sessionId ||
         !creatureId ||
         isDirectNovelOwner.value ||
-        typeof WebSocket !== "function" ||
-        typeof window === "undefined" ||
-        !window.location?.host
+        typeof WebSocket !== "function"
       ) {
         return;
       }
-      const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = resolveOwnerWsUrl({
+        hostInfo: host && host.value ? host.value : null,
+        kt,
+      });
+      if (!wsUrl) {
+        return;
+      }
       let ws;
       try {
-        ws = new WebSocket(`${scheme}//${window.location.host}/ws/extensions/owner`);
+        ws = new WebSocket(wsUrl);
       } catch {
         return;
       }
@@ -1614,16 +1624,13 @@ export const NovelReaderView = {
         activeCreatureId.value = cid;
         connectOwnerSocket(sid, cid);
       }
-      const resp = await kt.api.request({
-        method: "POST",
-        url: "../../extensions/owner/call",
-        data: {
-          owner: "plugin:roleplay",
-          session_id: sid,
-          creature_id: cid,
-          action,
-          args,
-        },
+      const resp = await callOwnerEndpoint(kt, {
+        endpoint: "call",
+        owner: "plugin:roleplay",
+        sessionId: sid,
+        creatureId: cid,
+        action,
+        args,
       });
       const result = resp?.data?.result ?? null;
       if (
@@ -1968,14 +1975,11 @@ export const NovelReaderView = {
       }
       if (unmounted || seq !== personasFetchSeq || !kt?.api?.request) return;
       try {
-        const resp = await kt.api.request({
-          method: "POST",
-          url: "../../extensions/owner/state",
-          data: {
-            owner: "package:kohaku-roleplay",
-            session_id: "",
-            creature_id: "",
-          },
+        const resp = await callOwnerEndpoint(kt, {
+          endpoint: "state",
+          owner: "package:kohaku-roleplay",
+          sessionId: "",
+          creatureId: "",
         });
         if (!unmounted && seq === personasFetchSeq && resp?.data?.state) {
           catalogPersonas.value = normalizePersonaCatalogSlice(resp.data.state).personas;

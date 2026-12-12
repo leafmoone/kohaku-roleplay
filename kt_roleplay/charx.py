@@ -10,7 +10,6 @@ from urllib.parse import unquote
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 from zlib import error as DeflateError
 
-from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict
 
 from .errors import CardError
@@ -91,6 +90,8 @@ def read_charx_card(archive: ZipFile, index: dict[str, ZipInfo]) -> bytes:
 
 
 def _image(data: bytes, bounds: tuple[int, int]) -> bytes:
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
     try:
         with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as probe:
             if probe.width * probe.height > _MAX_IMAGE_PIXELS:
