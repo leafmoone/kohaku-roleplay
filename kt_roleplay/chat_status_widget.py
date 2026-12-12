@@ -6,9 +6,10 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from decimal import Decimal
+from html import escape
 from html.parser import HTMLParser
-from itertools import chain, islice
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -22,7 +23,7 @@ from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from pydantic import JsonValue
 
 from .card_state import FieldUpdate, Value
-from .mvu import check_value, is_described_value
+from .mvu import check_value
 from .mvu_legacy import parse_mvu_path
 from .mvu_session import call_mvu
 from .rp_engine import display_fragments, display_rules
@@ -126,24 +127,82 @@ def bridge_document(html: str) -> str:
     return '<!doctype html><html><head><meta charset="utf-8">' + _BRIDGE + '</head><body>' + html + '</body></html>'
 
 
-def _leaves(tree: dict[str, JsonValue], prefix: tuple[str, ...]) -> Iterator[tuple[str, JsonValue]]:
-    for key, value in tree.items():
-        path = (*prefix, key)
-        if isinstance(value, dict):
+def status_data(play: TavernSession, turn: int | None) -> dict:
+    mvu = play.mvu
+    attempt = (mvu.last_attempt or {}) if mvu else {}
+    diff = (mvu.last_diff or {}) if mvu else {}
+    failed = attempt.get('ok') is False
+    # A failed or no-op settlement keeps the previous journal entry for editing and rollback.
+    current = (mvu is not None and not failed and diff.get('revision', mvu.revision) == mvu.revision
+               and diff.get('turn', mvu.settled_turn) in (None, turn)
+               and (diff.get('source') != 'opening' or turn == play.openingTurn)
+               and (not attempt.get('at') or diff.get('at', attempt['at']) == attempt['at']))
+    return {'stat_data': mvu.values if mvu else {}, 'char': play.card.name, 'user': play.player.name,
+            'fields': {f.key: play.values.get(f.key, f.initial) for f in effective_tavern_state_fields(play) if f.visibility == 'public'},
+            'turn': turn, 'diff': diff.get('changes', []) if current else [],
+            'settlement_failed': failed, 'settlement_error': str(attempt.get('error') or '') if failed else ''}
+
+
+_StatusRow = tuple[str, str]
+_Group = dict[str, JsonValue] | list[JsonValue]
+
+
+def _value_text(value: JsonValue | Value) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _leaves(tree: _Group, prefix: tuple[str, ...]) -> Iterator[_StatusRow]:
+    for key, value in (tree.items() if isinstance(tree, dict) else enumerate(tree)):
+        path = (*prefix, str(key))
+        if isinstance(value, (dict, list)) and value:
             yield from _leaves(value, path)
         else:
-            yield ' / '.join(path), value[0] if is_described_value(value) else value
+            yield ' / '.join(path), _value_text(value)
 
 
-def _brief(value: JsonValue | Value) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-    return text if len(text) <= 120 else text[:119] + '…'
+def _change_row(row: dict) -> _StatusRow:
+    old, new = row.get('before', '—'), row.get('after', '—')
+    change = f'{_value_text(old)} → {_value_text(new)}'
+    if type(old) in (int, float) and type(new) in (int, float):
+        delta = Decimal(str(new)) - Decimal(str(old))
+        change += f' ({delta:+})'
+    return ' / '.join(row['path']), change
 
 
-def status_data(play: TavernSession, turn: int | None) -> dict:
-    return {'stat_data': play.mvu.values if play.mvu else {}, 'char': play.card.name, 'user': play.player.name,
-            'fields': {f.key: play.values.get(f.key, f.initial) for f in effective_tavern_state_fields(play) if f.visibility == 'public'},
-            'turn': turn, 'diff': (play.mvu.last_diff or {}).get('changes', []) if play.mvu else []}
+_STATUS_HEAD = '''<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 14%, transparent); }
+body { margin: 0; font: 14px/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }
+section, details, aside { border: 1px solid var(--line); border-radius: 10px; margin: 8px 0; }
+summary, h3, aside { padding: 9px 12px; margin: 0; font-size: inherit; font-weight: 600; }
+summary { cursor: pointer; } small { opacity: .7; font-weight: 400; }
+dl { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); margin: 0 12px; }
+dt, dd { border-top: 1px solid var(--line); padding: 7px 0; margin: 0; white-space: pre-wrap; }
+dt { opacity: .8; padding-right: 10px; } dd { font-variant-numeric: tabular-nums; }
+.changes { background: color-mix(in srgb, #369a83 9%, transparent); }
+aside { background: color-mix(in srgb, #e79219 15%, transparent); border-color: #e79219; }
+</style></head><body>'''
+
+
+def _rows_html(rows: Iterable[_StatusRow]) -> str:
+    return '<dl>' + ''.join(f'<dt>{escape(label)}</dt><dd>{escape(value)}</dd>' for label, value in rows) + '</dl>'
+
+
+def _status_html(warning: str, changes: list[_StatusRow], scalars: list[_StatusRow],
+                 groups: dict[str, _Group], touched: set[str]) -> str:
+    parts = [_STATUS_HEAD]
+    if warning:
+        parts.append(f'<aside role="alert">{escape(warning)}</aside>')
+    elif changes:
+        parts.append(f'<section class="changes"><h3>本轮变更 · {len(changes)}</h3>{_rows_html(changes)}</section>')
+    if scalars:
+        parts.append(f'<section><h3>当前状态</h3>{_rows_html(scalars)}</section>')
+    for key, group in groups.items():
+        opened = ' open' if key in touched else ''
+        parts.append(f'<details{opened}><summary>{escape(key)} <small>· {len(group)} 项</small></summary>'
+                     f'{_rows_html(_leaves(group, ()))}</details>')
+    return ''.join(parts) + '</body></html>'
 
 
 def _task_done(task: asyncio.Task) -> None:
@@ -197,11 +256,11 @@ def app_available(binding: PluginContext) -> bool:
 
 
 async def open_tavern_app(plugin: RoleplayPlugin, binding: PluginContext, html: str, title: str,
-                          surface: Literal['chat', 'canvas'], data: dict) -> str | None:
+                          surface: Literal['chat', 'canvas'], data: dict | None) -> str | None:
     documents = AppDocumentStore()
     store = binding.session_store
     doc = documents.put(html, store, data)
-    spec = app_spec(doc, _HOSTS)
+    spec = app_spec(doc, _HOSTS if data is not None else ())
     try:
         handle = await binding.widgets.open('kt.app', spec, title=title, surface=surface, fallback=title, routing='drop')
     except RendererUnavailable:
@@ -212,6 +271,8 @@ async def open_tavern_app(plugin: RoleplayPlugin, binding: PluginContext, html: 
             plugin.stop_status_listener()
         else:
             plugin.stop_panel_listener()
+        if data is None:
+            return handle.id  # Static status snapshots have no script bridge or write actions.
         task = asyncio.create_task(_listen(plugin, binding, handle, spec, surface))
         if surface == 'chat':
             plugin._status_listener = task
@@ -229,25 +290,34 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     title = f'{play.card.name} · 状态'
     data = status_data(play, turn)
     stats, diff, fields = data['stat_data'], data['diff'], data['fields']
-    declared = [f for f in effective_tavern_state_fields(play) if f.visibility == 'public']
-    names = {'char': play.card.name, 'user': play.player.name}
+    available = app_available(binding)
     rules = display_rules(play.display_regex_rules, play.preset)
-    if play.apply_display_regex and rules and app_available(binding):
+    if play.apply_display_regex and rules and available:
+        names = {'char': play.card.name, 'user': play.player.name}
         html = status_document(display_fragments(reply, rules, names))
         if html and await open_tavern_app(plugin, binding, html, title, 'chat', data):
             return
-    if not (stats or fields):
+    warning = f"本轮变量结算失败（状态未更新）：{data['settlement_error']}" if data['settlement_failed'] else ''
+    if not (stats or fields or warning or diff):
         return
-    rows = chain(((f.label, fields[f.key]) for f in declared), _leaves(stats, ()))
-    card_fields = [{'label': label, 'value': _brief(value), 'inline': True} for label, value in islice(rows, 16)]
-    if not card_fields and not diff:
-        return
-    changes = [' / '.join(row['path']) for row in diff[:4]]
-    if len(diff) > 4:
-        changes.append(f'另有 {len(diff) - 4} 项变更')
-    if hidden := sum(1 for _ in rows):
-        changes.append(f'另有 {hidden} 个字段')
+    changes = [_change_row(row) for row in diff]
+    scalars = [(f.label, _value_text(fields[f.key])) for f in effective_tavern_state_fields(play) if f.key in fields]
+    groups: dict[str, _Group] = {}
+    for key, value in stats.items():
+        if isinstance(value, (dict, list)):
+            groups[key] = value
+        else:
+            scalars.append((key, _value_text(value)))
+    if available:
+        touched = {row['path'][0] for row in diff if row['path']}
+        html = _status_html(warning, changes, scalars, groups, touched)
+        if await open_tavern_app(plugin, binding, html, title, 'chat', None):
+            return
+    rows = [*changes, *scalars]
+    for key, group in groups.items():
+        rows.extend(_leaves(group, (key,)))
     await router.emit(OutputEvent(type='card', id=uuid4().hex, surface='chat', interactive=False, payload={
-        'title': title, 'accent': 'info', 'subtitle': f'{len(diff)} 项变更' if diff else '', 'body': ' · '.join(changes),
-        'fields': card_fields,
+        'title': title, 'accent': 'warning' if warning else 'info', 'body': warning,
+        'subtitle': f'{len(diff)} 项变更' if diff else '',
+        'fields': [{'label': label, 'value': value, 'inline': True} for label, value in rows],
     }))

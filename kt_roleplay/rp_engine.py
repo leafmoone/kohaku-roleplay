@@ -446,12 +446,12 @@ def display_fragments(text: str, rules: list[PromptRegexRule], bindings: Mapping
     return [html for _, _, html in fragments]
 
 
-def squash_messages(messages: list[dict]) -> list[dict]:
+def squash_messages(messages: list[dict], roles: tuple[str, ...]) -> list[dict]:
     result: list[dict] = []
     for row in messages:
         previous = result[-1] if result else None
         if (previous is not None and row.keys() == previous.keys() == {'role', 'content'}
-                and row['role'] == previous['role'] and row['role'] in ('user', 'assistant')
+                and row['role'] == previous['role'] and row['role'] in roles
                 and isinstance(row['content'], str) and isinstance(previous['content'], str)):
             result[-1] = {**previous, 'content': f"{previous['content']}\n\n{row['content']}"}
         else:
@@ -459,13 +459,14 @@ def squash_messages(messages: list[dict]) -> list[dict]:
     return result
 
 
+def _plain_user(row: dict) -> bool:
+    return row.keys() == {'role', 'content'} and row['role'] == 'user' and isinstance(row['content'], str)
+
+
 def _coalesce_trailing_user_messages(messages: list[dict], *, protected_prefix_len: int) -> list[dict]:
     """Give Codex one plain-text user suffix without changing the cacheable head."""
     start = len(messages)
-    while start > protected_prefix_len:
-        row = messages[start - 1]
-        if row.keys() != {'role', 'content'} or row['role'] != 'user' or not isinstance(row['content'], str):
-            break
+    while start > protected_prefix_len and _plain_user(messages[start - 1]):
         start -= 1
     if len(messages) - start < 2:
         return messages
@@ -594,14 +595,14 @@ def compile_rp_messages(
     prefix.extend(r for r in head if r["role"] != "system")
     if prose_head:
         prefix.append({"role": "user", "content": prose_head})
+    codex = capabilities.tier == 'codex'
+    if codex:
+        prefix = squash_messages(prefix, ('user',))
     # Each tool result belongs to the assistant announcement immediately before the result batch.
     boundaries = list(range(len(history) + 1))
     for i, m in enumerate(history):
         if i and m.get("role") in ("tool", "function"):
             boundaries[i] = boundaries[i - 1]
-    inserts = defaultdict(list)
-    for d, order, row in sorted(depth, key=lambda x: (-x[0], x[1])):
-        inserts[boundaries[max(0, len(history) - d)]].append(row)
     # Place the suffix before an unfinished tool round, never between a call and a future result.
     suffix = len(history)
     start = suffix - 1
@@ -620,8 +621,16 @@ def compile_rp_messages(
             and start == len(history) - 1
         ):
             suffix = start
-            if suffix != len(history):
-                inserts[suffix].extend(inserts.pop(len(history), []))
+    last = history[-1] if history else {}
+    # Codex needs a stable past transcript. Keep depth notes around the current input instead.
+    current = boundaries[-2] if codex and suffix == len(history) and _plain_user(last) else suffix
+    inserts = defaultdict(list)
+    for d, _, row in sorted(depth, key=lambda x: (-x[0], x[1])):
+        if codex:
+            boundary = current if d else suffix
+        else:
+            boundary = min(suffix, boundaries[max(0, len(history) - d)])
+        inserts[boundary].append(row)
     suffix_rows = (
         [{"role": "user", "content": prose_tail}] if prose_tail else []
     ) + tail
@@ -631,10 +640,9 @@ def compile_rp_messages(
     offset = 0
     for boundary in sorted({*inserts, len(history)}):
         span = history[offset:boundary]
-        compiled.extend(squash_messages(span) if preset and preset.runtimeOptions.squashMessages else span)
+        compiled.extend(squash_messages(span, ('user', 'assistant')) if preset and preset.runtimeOptions.squashMessages else span)
         compiled.extend(inserts[boundary])
         offset = boundary
-    last = history[-1] if history else {}
     requested = bool(preset and preset.runtimeOptions.allowPrefill)
     can_prefill = (
         requested
@@ -668,7 +676,7 @@ def compile_rp_messages(
             applied = True
     if requested and (trailing or (preset and preset.prefill)) and not can_prefill:
         notes.append("Assistant prefill omitted for this provider or tool turn.")
-    if capabilities.tier == 'codex':
+    if codex:
         compiled = _coalesce_trailing_user_messages(compiled, protected_prefix_len=len(prefix))
     return CompiledRequest(
         compiled,

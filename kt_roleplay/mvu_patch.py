@@ -14,10 +14,12 @@ from .mvu import (
     _kind,
     _overlay,
     _schema_path,
+    add_numbers,
     array_index,
     check_path,
     check_value,
     existing_key,
+    scalar_target,
     validate_updated_values,
 )
 
@@ -100,6 +102,13 @@ def change_node(tree, op, path, value, observe, create=False, *, schema: SideSch
     return observe(tree, path, old, value) if observe else tree
 
 
+def is_patch_command(command: object) -> bool:
+    if not isinstance(command, dict) or command.get('op') not in ('test', 'add', 'replace', 'remove', 'delta', 'insert'):
+        return False
+    keys = {'op', 'path'} if command['op'] == 'remove' else {'op', 'path', 'value'}
+    return command.keys() == keys and isinstance(command['path'], str) and command['path'].startswith('/')
+
+
 def apply_json_patch(
     values: dict[str, JsonValue],
     text: str,
@@ -119,18 +128,20 @@ def apply_json_patch(
     for command in commands:
         if not isinstance(command, dict):
             raise MvuDataError("Expected an MVU JSON Patch operation")
-        op, ptr = command.get("op"), command.get("path")
-        keys = {"op", "path"} if op == "remove" else {"op", "path", "value"}
-        if (
-            op not in ("test", "add", "replace", "remove")
-            or command.keys() != keys
-            or not isinstance(ptr, str)
-            or not ptr.startswith("/")
-            or re.search(r"~(?![01])", ptr)
-        ):
-            raise MvuDataError("Invalid MVU JSON Patch operation or JSON Pointer")
-        path = [
-            part.replace("~1", "/").replace("~0", "~") for part in ptr[1:].split("/")
-        ]
-        tree = change_node(tree, op, path, command.get("value"), observe, create=create, schema=schema)
+        op, ptr = command.get('op'), command.get('path', '')
+        try:
+            if not is_patch_command(command) or re.search(r'~(?![01])', ptr):
+                raise MvuDataError('Invalid MVU JSON Patch operation or JSON Pointer')
+            path = [part.replace('~1', '/').replace('~0', '~') for part in ptr[1:].split('/')]
+            value = command.get('value')
+            operation = 'add' if op == 'insert' else op
+            if op == 'delta':
+                path, current = scalar_target(schema, path, node_at(tree, path), value)
+                if type(current) not in (int, float) or type(value) not in (int, float):
+                    raise MvuDataError('MVU delta requires a numeric target and a numeric value')
+                value = add_numbers(current, value)
+                operation = 'replace'
+            tree = change_node(tree, operation, path, value, observe, create=create, schema=schema)
+        except MvuDataError as exc:
+            raise MvuDataError(f'{exc} (op={op}, path={ptr})') from exc
     return validate_updated_values(tree)

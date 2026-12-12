@@ -21,7 +21,13 @@ from .mvu import (
     scalar_target,
     validate_updated_values,
 )
-from .mvu_patch import apply_json_patch, change_node, json_equal, node_at
+from .mvu_patch import (
+    apply_json_patch,
+    change_node,
+    is_patch_command,
+    json_equal,
+    node_at,
+)
 
 _BLOCK = re.compile(r"<UpdateVariable>\s*(.*?)\s*</UpdateVariable>\s*\Z", re.DOTALL)
 _ANALYSIS = re.compile(r"\A\s*<Analysis>.*?</Analysis>\s*", re.DOTALL)
@@ -299,15 +305,7 @@ def _is_bare_json_patch(body: str) -> bool:
     except (ValueError, RecursionError):
         # The legacy array parser reports malformed JSON to the caller.
         return False
-    if not isinstance(rows, list) or not rows:
-        return False
-    for row in rows:
-        if not isinstance(row, dict) or (op := row.get('op')) not in ('test', 'add', 'replace', 'remove'):
-            return False
-        keys = {'op', 'path'} if op == 'remove' else {'op', 'path', 'value'}
-        if row.keys() != keys or not isinstance(row.get('path'), str) or not row['path'].startswith('/'):
-            return False
-    return True
+    return isinstance(rows, list) and bool(rows) and all(is_patch_command(row) for row in rows)
 
 
 def apply_literal_update(
