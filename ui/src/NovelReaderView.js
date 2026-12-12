@@ -12,11 +12,9 @@ import {
 import {
   DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   PRESENTATION_STYLES,
-  buildOffsetParagraphs,
   callOwnerEndpoint,
   extractExplicitPresetRevision,
   findPrivilegedRootCreature,
-  formatNovelExport,
   isRoleplayRuntimeActive,
   normalizePersonaCatalogSlice,
   normalizePresentationStyle,
@@ -28,13 +26,11 @@ import {
   resolveEffectiveStoryChoices,
   resolveOwnerWsUrl,
   resolveSessionPresetRevision,
-  sanitizeDownloadFilename,
   shouldApplyPresetStateReply,
-  splitNovelProseParagraphs,
-  splitParagraphSegments,
-  utf16OffsetToCodePoint,
   validateMediaImageFile,
 } from "./helpers.js";
+import { downloadNovelDocument } from "./novelExport.js";
+import { selectionLockSignature, useNovelSelection } from "./novelSelection.js";
 import { PortraitFrame } from "./PortraitFrame.js";
 import { PresetControls } from "./PresetControls.js";
 import { SelectionStudioPanel } from "./SelectionStudioPanel.js";
@@ -64,87 +60,6 @@ function readStoredPrefs(kt) {
     fontFamily: src.fontFamily === "sans" ? "sans" : "serif",
     fontSize: clampFontSize(src.fontSize),
   };
-}
-
-function resolveArticleSelectionRange(articleEl, range) {
-  if (!articleEl || !range || range.collapsed) return null;
-  const paraEls = [...articleEl.querySelectorAll("[data-para-start]")];
-  if (!paraEls.length) return null;
-
-  let minStart = Infinity;
-  let maxEnd = -1;
-
-  for (const paraEl of paraEls) {
-    const baseStart = Number(paraEl.getAttribute("data-para-start")) || 0;
-    let cursor = baseStart;
-
-    const visit = (node) => {
-      if (node.nodeType === 3) {
-        const len = node.nodeValue ? node.nodeValue.length : 0;
-        const previewMark =
-          typeof node.parentElement?.closest === "function"
-            ? node.parentElement.closest("mark.is-preview[data-orig-start][data-orig-end]")
-            : null;
-        if (len > 0) {
-          let c0 = 1;
-          let c1 = -1;
-          try {
-            c0 = range.comparePoint(node, 0);
-            c1 = range.comparePoint(node, len);
-          } catch {
-            c0 = 1;
-            c1 = -1;
-          }
-          if (c0 <= 0 && c1 >= 0) {
-            const localStart =
-              c0 === 0 ? 0 : Math.max(0, Math.min(len, range.startOffset));
-            const localEnd =
-              c1 === 0 ? len : Math.max(0, Math.min(len, range.endOffset));
-            if (localEnd > localStart) {
-              let spanStart;
-              let spanEnd;
-              if (previewMark) {
-                const origStart = Number(previewMark.getAttribute("data-orig-start")) || cursor;
-                const origEnd = Number(previewMark.getAttribute("data-orig-end")) || origStart;
-                spanStart = Math.round(origStart + ((origEnd - origStart) * localStart) / len);
-                spanEnd = Math.round(origStart + ((origEnd - origStart) * localEnd) / len);
-              } else {
-                spanStart = cursor + localStart;
-                spanEnd = cursor + localEnd;
-              }
-              if (spanEnd > spanStart) {
-                minStart = Math.min(minStart, spanStart);
-                maxEnd = Math.max(maxEnd, spanEnd);
-              }
-            }
-          }
-        }
-        if (!previewMark) {
-          cursor += len;
-        }
-        return;
-      }
-
-      if (node.nodeType === 1) {
-        const isPreviewMark =
-          typeof node.matches === "function" &&
-          node.matches("mark.is-preview[data-orig-start][data-orig-end]");
-        for (let i = 0; i < node.childNodes.length; i += 1) {
-          visit(node.childNodes[i]);
-        }
-        if (isPreviewMark) {
-          const origEnd = Number(node.getAttribute("data-orig-end"));
-          if (Number.isFinite(origEnd)) {
-            cursor = origEnd;
-          }
-        }
-      }
-    };
-
-    visit(paraEl);
-  }
-
-  return maxEnd > minStart ? { start: minStart, end: maxEnd } : null;
 }
 
 /**
@@ -186,6 +101,7 @@ export const NovelReaderView = {
 
     const initialPrefs = readStoredPrefs(kt);
     const tocOpen = ref(true);
+    const tocSearch = ref("");
     const viewMode = ref(initialPrefs.viewMode);
     const paperTheme = ref(initialPrefs.paperTheme);
     const fontFamily = ref(initialPrefs.fontFamily);
@@ -268,7 +184,6 @@ export const NovelReaderView = {
     let bridgedScopeSessionId = "";
     let bridgedScopeCreatureId = "";
     let pollTimer = null;
-    let selectionDebounceTimer = null;
 
     const directAuthoritativeState = shallowRef(owner.state.value || null);
     const currentScopeSessionId = computed(() => session.value?.id || "");
@@ -468,6 +383,20 @@ export const NovelReaderView = {
     const novelView = computed(() => projectNovelView(activeRawState.value));
     const runtimeActive = computed(() => isRoleplayRuntimeActive(activeRawState.value));
     const chapters = computed(() => novelView.value.chapters);
+    watch(
+      () => isDirectNovelOwner.value ? currentScopeSessionId.value : activeSessionId.value,
+      () => {
+        tocSearch.value = "";
+      },
+    );
+    const tocChapters = computed(() => {
+      const query = tocSearch.value.trim().toLowerCase();
+      if (!query) return chapters.value;
+      return chapters.value.filter((chapter) =>
+        `#${chapter.number}`.includes(query) ||
+        chapterHeadingLabel(chapter).toLowerCase().includes(query),
+      );
+    });
     const applyDisplayRegex = computed(() => novelView.value.applyDisplayRegex !== false);
     const displayRegexCount = computed(() => novelView.value.displayRegexCount || 0);
     const hasFormattedChapter = computed(() =>
@@ -598,49 +527,21 @@ export const NovelReaderView = {
       { immediate: true },
     );
 
-    function activeVariantIdForChapter(chapterNumber) {
-      const rev = revision.value;
-      if (!rev || rev.sceneNumber !== chapterNumber || !Array.isArray(rev.variants)) {
-        return null;
-      }
-      const active =
-        rev.variants.find((v) => v.index === rev.activeIndex) || rev.variants[rev.activeIndex];
-      return typeof active?.id === "string" && active.id ? active.id : null;
-    }
-
-    const activeRevisionVariantId = computed(() => {
-      const rev = revision.value;
-      return rev ? activeVariantIdForChapter(rev.sceneNumber) : null;
+    const {
+      activeVariantIdForChapter,
+      isChapterFormatted,
+      formattedChapterParagraphs,
+      setRawEditMode,
+      chapterParagraphs,
+      paragraphSegments,
+      lockSelectionSpan,
+      handleStageSelection,
+      clearSelectionStudio,
+      updateSelectionPreview,
+    } = useNovelSelection({
+      chapters, revision, stageEl, composerLocked, runtimeActive,
+      applyDisplayRegex, rawEditMode, selectionLock, selectionPreviewText,
     });
-
-    watch(
-      () => chapters.value.map((c) => `${c.number}:${c.cleanProse || c.prose}`).join("\u0000"),
-      () => {
-        const lock = selectionLock.value;
-        if (!lock) return;
-        const target = chapters.value.find((c) => c.number === lock.number);
-        const clean = target ? target.cleanProse || target.prose || "" : "";
-        if (!target || clean.slice(lock.start, lock.end) !== lock.selectedText) {
-          clearSelectionStudio();
-        }
-      },
-    );
-
-    watch(
-      () => [
-        revision.value?.sceneNumber ?? null,
-        revision.value?.activeIndex ?? null,
-        activeRevisionVariantId.value,
-      ],
-      () => {
-        const lock = selectionLock.value;
-        if (!lock) return;
-        const currentVarId = activeVariantIdForChapter(lock.number);
-        if ((lock.variantId ?? null) !== currentVarId) {
-          clearSelectionStudio();
-        }
-      },
-    );
 
     watch(
       () => [latestChapter.value?.number ?? null, revision.value?.activeIndex ?? null],
@@ -669,60 +570,6 @@ export const NovelReaderView = {
         clearSelectionStudio();
       }
     });
-
-    watch(
-      () => [rawEditMode.value, applyDisplayRegex.value],
-      () => {
-        const lock = selectionLock.value;
-        if (!lock) return;
-        const lockedChapter = chapters.value.find((c) => c.number === lock.number);
-        if (!lockedChapter || isChapterFormatted(lockedChapter)) {
-          clearSelectionStudio();
-        }
-      },
-    );
-
-    function isChapterFormatted(chapter) {
-      return Boolean(
-        chapter &&
-          applyDisplayRegex.value &&
-          !rawEditMode.value &&
-          typeof chapter.displayProse === "string",
-      );
-    }
-
-    function formattedChapterParagraphs(chapter) {
-      if (!chapter || typeof chapter.displayProse !== "string") return [];
-      const paras = splitNovelProseParagraphs(chapter.displayProse);
-      if (paras.length) return paras;
-      return chapter.displayProse.trim() ? [chapter.displayProse] : [];
-    }
-
-    function setRawEditMode(nextRaw) {
-      rawEditMode.value = Boolean(nextRaw);
-    }
-
-    function chapterParagraphs(chapter) {
-      return buildOffsetParagraphs(chapter.cleanProse || chapter.prose || "");
-    }
-
-    function firstTouchedParaStart(paragraphs, lock, chapterNumber) {
-      if (!lock || lock.number !== chapterNumber) return -1;
-      const found = paragraphs.find((p) => p.end > lock.start && p.start < lock.end);
-      return found ? found.start : -1;
-    }
-
-    function paragraphSegments(chapter, paragraph) {
-      const paragraphs = chapterParagraphs(chapter);
-      const firstStart = firstTouchedParaStart(paragraphs, selectionLock.value, chapter.number);
-      return splitParagraphSegments(
-        paragraph,
-        selectionLock.value,
-        selectionPreviewText.value,
-        chapter.number,
-        firstStart,
-      );
-    }
 
     function isRevisionChapter(chapter) {
       const rev = revision.value;
@@ -756,7 +603,7 @@ export const NovelReaderView = {
         return [
           {
             sceneNumber: rev.sceneNumber,
-            activeVariantId: activeRevisionVariantId.value || "",
+            activeVariantId: activeVariantIdForChapter(rev.sceneNumber) || "",
             activeIndex: rev.activeIndex,
             canSwitch: !composerLocked.value && runtimeActive.value,
             variants: rev.variants.map((v, idx) => {
@@ -777,92 +624,6 @@ export const NovelReaderView = {
       return [];
     });
 
-    function lockSelectionSpan(chapterNumber, start, end) {
-      if (composerLocked.value || !runtimeActive.value) return false;
-      const chapter = chapters.value.find((c) => c.number === chapterNumber);
-      if (!chapter || isChapterFormatted(chapter)) return false;
-      const cleanProse = chapter.cleanProse || chapter.prose || "";
-      const lo = Math.max(0, Math.min(start, end));
-      const hi = Math.min(cleanProse.length, Math.max(start, end));
-      const selectedText = cleanProse.slice(lo, hi);
-      if (hi - lo < 2 || selectedText.trim().length < 2) return false;
-      selectionLock.value = {
-        number: chapterNumber,
-        start: lo,
-        end: hi,
-        cpStart: utf16OffsetToCodePoint(cleanProse, lo),
-        cpEnd: utf16OffsetToCodePoint(cleanProse, hi),
-        selectedText,
-        variantId: activeVariantIdForChapter(chapterNumber),
-      };
-      selectionPreviewText.value = null;
-      return true;
-    }
-
-    function handleStageSelection() {
-      if (composerLocked.value || !runtimeActive.value || !stageEl.value) return;
-      const sel =
-        typeof window !== "undefined" && typeof window.getSelection === "function"
-          ? window.getSelection()
-          : null;
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-      const range = sel.getRangeAt(0);
-      const articles = [...stageEl.value.querySelectorAll("article[data-chapter-number]")];
-      const matches = [];
-      for (const articleEl of articles) {
-        const chNum = Number(articleEl.getAttribute("data-chapter-number"));
-        if (!Number.isInteger(chNum)) continue;
-        const targetChapter = chapters.value.find((c) => c.number === chNum);
-        if (isChapterFormatted(targetChapter)) continue;
-        const span = resolveArticleSelectionRange(articleEl, range);
-        if (span) {
-          matches.push({ chNum, start: span.start, end: span.end, articleEl });
-        }
-      }
-      if (!matches.length) return;
-      let target = matches[0];
-      if (matches.length > 1) {
-        const startInArticle = matches.find((m) => m.articleEl.contains(range.startContainer));
-        if (!startInArticle) return;
-        target = startInArticle;
-      }
-      lockSelectionSpan(target.chNum, target.start, target.end);
-    }
-
-    function onDocumentMouseUp(event) {
-      const target = event?.target;
-      if (
-        target &&
-        typeof target.closest === "function" &&
-        target.closest('[data-testid="kt-rp-selection-studio"]')
-      ) {
-        return;
-      }
-      if (selectionDebounceTimer !== null) {
-        clearTimeout(selectionDebounceTimer);
-      }
-      selectionDebounceTimer = setTimeout(() => {
-        selectionDebounceTimer = null;
-        if (!unmounted) {
-          handleStageSelection();
-        }
-      }, 0);
-    }
-
-    function onDocumentKeyUp(event) {
-      const target = event?.target;
-      if (
-        target &&
-        typeof target.closest === "function" &&
-        target.closest('[data-testid="kt-rp-selection-studio"]')
-      ) {
-        return;
-      }
-      if (event?.key === "Shift" || String(event?.key || "").startsWith("Arrow")) {
-        handleStageSelection();
-      }
-    }
-
     function onDocumentKeyDown(event) {
       if (!props.fullscreen || event?.key !== "Escape") return;
       if (selectionLock.value) {
@@ -882,26 +643,6 @@ export const NovelReaderView = {
 
     function closeFullscreen() {
       emit("close-fullscreen");
-    }
-
-    function clearSelectionStudio() {
-      selectionLock.value = null;
-      selectionPreviewText.value = null;
-    }
-
-    function updateSelectionPreview(nextText) {
-      selectionPreviewText.value = typeof nextText === "string" ? nextText : null;
-    }
-
-    function selectionLockSignature(lock) {
-      if (!lock) return "";
-      return JSON.stringify([
-        lock.number,
-        lock.start,
-        lock.end,
-        lock.selectedText,
-        lock.variantId || "",
-      ]);
     }
 
     function currentReaderScopeKey() {
@@ -1555,8 +1296,7 @@ export const NovelReaderView = {
       }
       inspectedWorldbook.value = null;
       worldbookError.value = "";
-      selectionLock.value = null;
-      selectionPreviewText.value = null;
+      clearSelectionStudio();
       rewriteDrawerOpen.value = false;
       rewriteError.value = "";
       presetPopoverOpen.value = false;
@@ -1797,20 +1537,12 @@ export const NovelReaderView = {
 
     onMounted(() => {
       if (typeof document !== "undefined") {
-        document.addEventListener("mouseup", onDocumentMouseUp);
-        document.addEventListener("keyup", onDocumentKeyUp);
         document.addEventListener("keydown", onDocumentKeyDown);
       }
     });
 
     onBeforeUnmount(() => {
-      if (selectionDebounceTimer !== null) {
-        clearTimeout(selectionDebounceTimer);
-        selectionDebounceTimer = null;
-      }
       if (typeof document !== "undefined") {
-        document.removeEventListener("mouseup", onDocumentMouseUp);
-        document.removeEventListener("keyup", onDocumentKeyUp);
         document.removeEventListener("keydown", onDocumentKeyDown);
       }
     });
@@ -2218,7 +1950,6 @@ export const NovelReaderView = {
 
     function exportNovelDocument(format) {
       if (!novelView.value.active || !chapters.value.length) return;
-      const outFormat = format === "txt" ? "txt" : "md";
       const useFormatted = applyDisplayRegex.value && !rawEditMode.value;
       const exportView = {
         ...novelView.value,
@@ -2228,30 +1959,8 @@ export const NovelReaderView = {
           title: chapterHeadingLabel(ch),
         })),
       };
-      const content = formatNovelExport(exportView, outFormat, useFormatted);
-      const ext = outFormat === "txt" ? ".txt" : ".md";
-      const baseName = sanitizeDownloadFilename(exportView.title, "json").replace(
-        /\.json$/i,
-        ext,
-      );
-      const mimeType =
-        outFormat === "txt"
-          ? "text/plain;charset=utf-8"
-          : "text/markdown;charset=utf-8";
-      const blob = new Blob([content], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      try {
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = baseName;
-        link.style.display = "none";
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }
-      notify(t("novelReaderExportedToast", { filename: baseName }), "success");
+      const filename = downloadNovelDocument(exportView, format, useFormatted);
+      notify(t("novelReaderExportedToast", { filename }), "success");
     }
 
     function exportMarkdown() {
@@ -2283,6 +1992,8 @@ export const NovelReaderView = {
       owner,
       t,
       tocOpen,
+      tocSearch,
+      tocChapters,
       viewMode,
       paperTheme,
       fontFamily,
@@ -2776,10 +2487,27 @@ export const NovelReaderView = {
         >
           <div class="ktrp-reader-toc-section">
             <div class="ktrp-box-head">{{ t('novelReaderChaptersTitle', { count: chapters.length }) }}</div>
+            <input
+              v-if="chapters.length"
+              v-model="tocSearch"
+              type="search"
+              class="ktrp-reader-toc-search"
+              :placeholder="t('novelReaderChapterSearch')"
+              :aria-label="t('novelReaderChapterSearch')"
+              data-testid="kt-rp-reader-toc-search"
+            />
             <div v-if="!chapters.length" class="ktrp-muted">{{ t('novelNoFacts') }}</div>
-            <nav v-else class="ktrp-reader-toc-list" :aria-label="t('novelReaderChaptersTitle', { count: chapters.length })">
+            <div
+              v-else-if="!tocChapters.length"
+              class="ktrp-muted"
+              role="status"
+              data-testid="kt-rp-reader-toc-empty"
+            >
+              {{ t('novelReaderNoChapterMatch') }}
+            </div>
+            <nav v-else class="ktrp-reader-toc-list" :aria-label="t('novelReaderChaptersTitle', { count: tocChapters.length })">
               <button
-                v-for="ch in chapters"
+                v-for="ch in tocChapters"
                 :key="ch.number"
                 type="button"
                 class="ktrp-reader-toc-item"

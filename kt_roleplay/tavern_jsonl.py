@@ -89,10 +89,6 @@ def parse_chat_rows(content: str) -> list[ChatRow]:
     return result
 
 
-def parse_tavern_jsonl(content: str) -> list[tuple[bool, str]]:
-    return [(row.user, row.text) for row in parse_chat_rows(content)]
-
-
 def export_file(binding, play) -> dict[str, object]:
     events = binding.session_store.get_events(binding.agent_name)
     selected = select_live_event_ids(events, branch_view=selected_branch_view(binding.host_agent))
@@ -101,13 +97,20 @@ def export_file(binding, play) -> dict[str, object]:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', play.card.name).strip(' .') or 'chat'
     if PureWindowsPath(name).is_reserved():
         name = '_' + name
-    filename = name + '.jsonl'
-    # The desktop shell drops blob <a download> clicks, so the export is also
-    # written into the plugin library and the path is reported back to the UI.
-    destination = library_dir() / 'exports' / filename
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(text, encoding='utf-8')
-    return {'filename': filename, 'content': text, 'messageCount': count, 'path': str(destination)}
+    # The desktop shell drops blob downloads. Reserve the filename even across concurrent exports.
+    directory = library_dir() / 'exports'
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f'{name}.jsonl'
+    suffix = 2
+    while True:
+        try:
+            with destination.open('x', encoding='utf-8') as stream:
+                stream.write(text)
+            break
+        except FileExistsError:
+            destination = directory / f'{name}-{suffix}.jsonl'
+            suffix += 1
+    return {'filename': destination.name, 'content': text, 'messageCount': count, 'path': str(destination)}
 
 
 async def import_messages(plugin, binding, messages: list[ChatRow]) -> None:

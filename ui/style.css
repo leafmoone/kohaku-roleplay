@@ -1571,6 +1571,19 @@ html.dark .ktrp-mvu-bool-pill.is-on {
   gap: 0.4rem;
 }
 
+.ktrp-reader-toc-search {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--ktrp-reader-border);
+  border-radius: 0.4rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+}
+
 .ktrp-reader-toc-list {
   display: flex;
   flex-direction: column;
@@ -2731,8 +2744,7 @@ html.dark .ktrp-chip--warn {
 .ktrp-preset-controls-body,
 .ktrp-preset-slot-section,
 .ktrp-preset-groups,
-.ktrp-preset-group,
-.ktrp-preset-head-body {
+.ktrp-preset-group {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
@@ -2883,34 +2895,6 @@ html.dark .ktrp-chip--warn {
   padding: 0.04rem 0.32rem;
   font-size: 0.65rem;
   line-height: 1.25;
-}
-
-.ktrp-preset-head-details {
-  border: 1px dashed var(--color-border);
-  border-radius: 0.45rem;
-  padding: 0.35rem 0.5rem;
-  background: color-mix(in srgb, var(--color-surface-alt) 65%, transparent);
-}
-
-.ktrp-preset-head-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-
-.ktrp-preset-head-summary::-webkit-details-marker {
-  display: none;
-}
-
-.ktrp-preset-head-body {
-  margin-top: 0.5rem;
-  padding-top: 0.45rem;
-  border-top: 1px solid var(--color-border);
 }
 
 .ktrp-reader-preset-popover {

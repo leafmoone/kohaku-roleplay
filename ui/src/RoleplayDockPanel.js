@@ -48,6 +48,8 @@ import { MvuPanel } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PortraitFrame } from "./PortraitFrame.js";
+import { QuickRepliesSection } from "./QuickRepliesSection.js";
+import { TavernGuestsSection } from "./TavernGuestsSection.js";
 import { PresetControls } from "./PresetControls.js";
 import { RoleplayHeaderSummary } from "./RoleplayHeaderSummary.js";
 import { SessionWorldbookPanel } from "./SessionWorldbookPanel.js";
@@ -88,6 +90,8 @@ export const RoleplayDockPanel = {
     NovelReaderModalHost,
     PortraitFrame,
     PresetControls,
+    QuickRepliesSection,
+    TavernGuestsSection,
     RoleplayHeaderSummary,
     SessionWorldbookPanel,
     StateFieldsView,
@@ -3116,207 +3120,37 @@ export const RoleplayDockPanel = {
             @apply-persona="applySessionPersona"
           />
 
-          <div class="ktrp-card-box" data-testid="kt-rp-quick-replies-card">
-            <div class="ktrp-row-between">
-              <strong class="ktrp-box-head">{{ t('quickRepliesTitle') }}</strong>
-              <ActionButton
-                size="sm"
-                variant="ghost"
-                :aria-expanded="String(quickReplyFormOpen)"
-                :disabled="busy || quickReplyBusy"
-                data-testid="kt-rp-quick-reply-add-toggle"
-                @click="toggleQuickReplyAddForm"
-              >
-                {{ quickReplyFormOpen ? t('quickReplyAddCloseBtn') : t('quickReplyAddBtn') }}
-              </ActionButton>
-            </div>
-            <div v-if="tavernQuickReplies.length" class="ktrp-inline-actions">
-              <span
-                v-for="qr in tavernQuickReplies"
-                :key="qr.id"
-                class="ktrp-quick-reply-item"
-              >
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  :disabled="busy || quickReplyBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
-                  :title="!runtimeActive ? t('dormantActionBlocked') : qr.text"
-                  data-testid="kt-rp-quick-reply-send-btn"
-                  :data-quick-reply-id="qr.id"
-                  @click="sendQuickReply(qr)"
-                >
-                  {{ qr.label }}
-                </ActionButton>
-                <button
-                  type="button"
-                  class="ktrp-chip-x"
-                  :disabled="busy || quickReplyBusy"
-                  :aria-label="t('quickReplyDeleteBtn')"
-                  :title="t('quickReplyDeleteBtn')"
-                  data-testid="kt-rp-quick-reply-delete-btn"
-                  :data-quick-reply-id="qr.id"
-                  @click="deleteQuickReply(qr.id)"
-                >
-                  ×
-                </button>
-              </span>
-            </div>
-            <p v-else class="ktrp-muted">{{ t('quickRepliesEmpty') }}</p>
-            <div v-if="quickReplyFormOpen" class="ktrp-stack" data-testid="kt-rp-quick-reply-form">
-              <div class="ktrp-row-between">
-                <input
-                  v-model="quickReplyLabelDraft"
-                  type="text"
-                  class="ktrp-input"
-                  maxlength="40"
-                  :disabled="busy || quickReplyBusy"
-                  :placeholder="t('quickReplyLabelPlaceholder')"
-                  data-testid="kt-rp-quick-reply-label-input"
-                />
-                <ActionButton
-                  size="sm"
-                  variant="primary"
-                  :disabled="busy || quickReplyBusy || !quickReplyLabelDraft.trim() || !quickReplyTextDraft.trim()"
-                  data-testid="kt-rp-quick-reply-save-btn"
-                  @click="saveQuickReply"
-                >
-                  {{ t('quickReplySaveBtn') }}
-                </ActionButton>
-              </div>
-              <textarea
-                v-model="quickReplyTextDraft"
-                rows="2"
-                class="ktrp-textarea"
-                maxlength="2000"
-                :disabled="busy || quickReplyBusy"
-                :placeholder="t('quickReplyTextPlaceholder')"
-                data-testid="kt-rp-quick-reply-text-input"
-              />
-            </div>
-            <p
-              v-if="quickReplyError"
-              class="ktrp-error-inline"
-              role="alert"
-              data-testid="kt-rp-quick-reply-error"
-            >
-              {{ quickReplyError }}
-            </p>
-          </div>
+          <QuickRepliesSection
+            v-model:label="quickReplyLabelDraft"
+            v-model:message="quickReplyTextDraft"
+            :replies="tavernQuickReplies"
+            :busy="busy || quickReplyBusy"
+            :runtime-active="runtimeActive"
+            :turn-busy="branchActionBusy || greetingSwipeBusy"
+            :form-open="quickReplyFormOpen"
+            :error="quickReplyError"
+            @toggle="toggleQuickReplyAddForm"
+            @send="sendQuickReply"
+            @delete="deleteQuickReply"
+            @save="saveQuickReply"
+          />
 
-          <div class="ktrp-card-box" data-testid="kt-rp-tavern-guests-card">
-            <div class="ktrp-row-between">
-              <strong class="ktrp-box-head">{{ t('tavernGuestsTitle') }}</strong>
-              <span class="ktrp-chip">{{ 1 + tavernGuests.length }}</span>
-            </div>
-            <div class="ktrp-chip-row">
-              <span class="ktrp-quick-reply-item ktrp-chip ktrp-chip--accent">
-                <span>{{ state.name }}</span>
-                <span class="ktrp-muted">{{ t('tavernPrimarySpeakerBadge') }}</span>
-                <ActionButton
-                  size="sm"
-                  variant="ghost"
-                  :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
-                  :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
-                  data-testid="kt-rp-tavern-speaker-btn"
-                  :data-card-id="state.cardId || ''"
-                  @click="triggerTavernSpeaker(null)"
-                >
-                  {{ t('tavernSpeakBtn') }}
-                </ActionButton>
-              </span>
-              <div
-                v-for="guest in tavernGuests"
-                :key="guest.cardId"
-                class="ktrp-tavern-guest-item"
-              >
-                <span class="ktrp-quick-reply-item ktrp-chip">
-                  <span>{{ guest.name }}</span>
-                  <span
-                    v-if="!guest.introduced"
-                    class="ktrp-muted ktrp-tavern-guest-arriving"
-                    data-testid="kt-rp-tavern-guest-arriving-badge"
-                  >
-                    {{ t('tavernGuestArrivingBadge') }}
-                  </span>
-                  <ActionButton
-                    size="sm"
-                    variant="ghost"
-                    :disabled="busy || tavernGuestBusy || branchActionBusy || greetingSwipeBusy || !runtimeActive"
-                    :title="!runtimeActive ? t('dormantActionBlocked') : t('tavernSpeakBtn')"
-                    data-testid="kt-rp-tavern-speaker-btn"
-                    :data-card-id="guest.cardId"
-                    @click="triggerTavernSpeaker(guest.cardId)"
-                  >
-                    {{ t('tavernSpeakBtn') }}
-                  </ActionButton>
-                  <button
-                    type="button"
-                    class="ktrp-chip-x"
-                    :disabled="busy || tavernGuestBusy"
-                    :aria-label="t('tavernGuestRemoveBtn')"
-                    :title="t('tavernGuestRemoveBtn')"
-                    data-testid="kt-rp-tavern-guest-remove-btn"
-                    :data-card-id="guest.cardId"
-                    @click="removeTavernGuest(guest.cardId)"
-                  >
-                    ×
-                  </button>
-                </span>
-                <p
-                  v-if="guest.entryContext"
-                  class="ktrp-muted ktrp-director-hint ktrp-tavern-guest-context"
-                  data-testid="kt-rp-tavern-guest-context-note"
-                >
-                  {{ guest.entryContext }}
-                </p>
-              </div>
-            </div>
-            <div class="ktrp-tavern-guest-add">
-              <div class="ktrp-row-between">
-                <select
-                  v-model="selectedTavernGuestCardId"
-                  class="ktrp-select"
-                  :disabled="busy || tavernGuestBusy || cardsLoading"
-                  data-testid="kt-rp-tavern-guest-select"
-                >
-                  <option value="">{{ t('tavernGuestSelectPlaceholder') }}</option>
-                  <option
-                    v-for="card in availableTavernGuestCards"
-                    :key="card.id"
-                    :value="card.id"
-                  >
-                    {{ card.name }}
-                  </option>
-                </select>
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  :disabled="busy || tavernGuestBusy || !selectedTavernGuestCardId"
-                  data-testid="kt-rp-tavern-guest-add-btn"
-                  @click="addTavernGuest"
-                >
-                  {{ t('tavernGuestAddBtn') }}
-                </ActionButton>
-              </div>
-              <input
-                v-model="guestEntryContextDraft"
-                type="text"
-                class="ktrp-input"
-                :placeholder="t('tavernGuestContextPlaceholder')"
-                :disabled="busy || tavernGuestBusy"
-                data-testid="kt-rp-tavern-guest-context-input"
-                @keyup.enter="addTavernGuest"
-              />
-            </div>
-            <p
-              v-if="tavernGuestError"
-              class="ktrp-error-inline"
-              role="alert"
-              data-testid="kt-rp-tavern-guest-error"
-            >
-              {{ tavernGuestError }}
-            </p>
-          </div>
+          <TavernGuestsSection
+            v-model:card-id="selectedTavernGuestCardId"
+            v-model:context="guestEntryContextDraft"
+            :primary-id="state.cardId"
+            :primary-name="state.name"
+            :guests="tavernGuests"
+            :cards="availableTavernGuestCards"
+            :busy="busy || tavernGuestBusy"
+            :runtime-active="runtimeActive"
+            :turn-busy="branchActionBusy || greetingSwipeBusy"
+            :cards-loading="cardsLoading"
+            :error="tavernGuestError"
+            @add="addTavernGuest"
+            @remove="removeTavernGuest"
+            @speak="triggerTavernSpeaker"
+          />
 
           <div class="ktrp-card-box" data-testid="kt-rp-tavern-jsonl-bar">
             <div class="ktrp-inline-actions">

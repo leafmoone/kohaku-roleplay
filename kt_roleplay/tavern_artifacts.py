@@ -92,15 +92,3 @@ def inspect_tavern_artifacts(book: dict | None) -> list[Artifact]:
         row['missing'] = [name for name in required if len(texts.get(name, ())) != 1 or not (texts[name][0] or '').strip()]
         row['status'] = 'missing_embedded_resources' if row['missing'] else 'needs_host_adapter'
     return found
-
-
-def artifact_issue(row: Artifact) -> str:
-    if row['status'] == 'invalid_metadata':
-        return f"The embedded {row['kind']} registry is invalid or repeated."
-    if row['status'] == 'unsupported_format':
-        return f"The embedded {row['kind']} format {row['format']} is not recognized."
-    if row['status'] == 'missing_embedded_resources':
-        return f"The embedded {row['kind']} package is missing or repeats: {', '.join(row['missing'])}."
-    if row['kind'] == 'statusmenu':
-        return 'The card declares an embedded StatusMenu package and its expected entries. This host cannot mount it yet; downloading modules again will not make the menu available.'
-    return 'The card declares an embedded GameLogic package and its expected entries. This host cannot run it yet; downloading modules again will not run it.'

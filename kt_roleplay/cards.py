@@ -219,12 +219,16 @@ def _parse_document(version: Literal[1, 2, 3], data: dict, portrait: bytes | Non
     if cover is not None:
         portrait = base64.b64decode(cover.data)
     openings = [fields.first_mes, *fields.alternate_greetings]
-    raw_regex = extensions.get('regex_scripts') if isinstance(extensions, dict) else None
+    raw_regex = extensions.get('regex_scripts', []) if isinstance(extensions, dict) else []
     panels_by_rule = read_opening_panels(raw_regex, openings)
-    display_regex, _ = parse_st_regex_rules([
-        row for i, row in enumerate(raw_regex) if i not in panels_by_rule
-        and isinstance(row, dict) and st_display_rule(row)
-    ] if isinstance(raw_regex, list) else [])
+    # Opening panels and prompt-only rules are not display candidates. Keep malformed rows for diagnostics.
+    candidates = [
+        row for i, row in enumerate(raw_regex)
+        if i not in panels_by_rule and (not isinstance(row, dict) or st_display_rule(row))
+    ] if isinstance(raw_regex, list) else raw_regex
+    display_regex, skipped = parse_st_regex_rules(candidates)
+    if skipped:
+        warnings.append(f'Skipped {skipped} invalid, disabled or unsupported display regex rules.')
     card = ParsedCard(version=version, fields=fields, book=book, warnings=warnings,
                       portrait=portrait, state_fields=definitions, portraits=portraits, source_format=fmt,
                       native_panels=panels, invalid_native_panels=bad_panels,

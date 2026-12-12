@@ -185,42 +185,6 @@ def write_archive_entry(
         return WorldbookReference(id=key, name=name), book, idx
 
 
-def append_worldbook_entry(
-    directory: Path, worldbook_id: str, *, name: str, keys: list[str], content: str, constant: bool = False
-) -> tuple[WorldbookReference, LoreBook, int]:
-    ref, book, idx = write_archive_entry(
-        directory, worldbook_id, "", archive_entry(name, keys, content, constant)
-    )
-    assert book is not None
-    return ref, book, idx
-
-
-def create_worldbook_with_entry(
-    directory: Path,
-    worldbook_name: str,
-    *,
-    entry_name: str,
-    keys: list[str],
-    content: str,
-    constant: bool = False,
-) -> tuple[WorldbookSummary, LoreBook, int]:
-    ref, book, idx = write_archive_entry(
-        directory, None, worldbook_name, archive_entry(entry_name, keys, content, constant)
-    )
-    assert book is not None
-    stats = book.diagnostics()
-    return (
-        WorldbookSummary(
-            id=ref["id"],
-            name=ref["name"],
-            totalEntries=stats["totalEntries"],
-            supportedEntries=stats["supportedEntries"],
-        ),
-        book,
-        idx,
-    )
-
-
 def list_worldbooks(directory: Path) -> tuple[list[WorldbookSummary], dict[str, str]]:
     with _open(directory) as db:
         rows = db.execute("SELECT id,name,entry_count,supported_count FROM worldbooks ORDER BY name COLLATE NOCASE,id")

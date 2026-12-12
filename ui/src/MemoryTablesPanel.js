@@ -122,16 +122,6 @@ export function buildArchivePayload(draft, meta) {
   return { payload };
 }
 
-export function getPendingArchiveForScope(scopeKey) {
-  return PENDING_ARCHIVES_BY_SCOPE.get(String(scopeKey || "")) || null;
-}
-
-export function clearPendingArchiveForScope(scopeKey) {
-  const key = String(scopeKey || "");
-  PENDING_ARCHIVES_BY_SCOPE.delete(key);
-  for (const listener of PENDING_ARCHIVE_LISTENERS) listener(key, null);
-}
-
 export function isDefinitePreWriteRejection(err) {
   if (!err || typeof err !== "object") return false;
   const status = Number.isInteger(err.status) ? err.status : Number.isInteger(err.statusCode) ? err.statusCode : null;

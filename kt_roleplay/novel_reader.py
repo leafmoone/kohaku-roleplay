@@ -95,11 +95,25 @@ def update_member(host, member: CastMember) -> None:
     actor.ui_emit("state", actor.ui_state())
 
 
-def can_continue_chapter(host, story: Story) -> bool:
+def _director_ready(host, story: Story) -> bool:
     binding = host.binding
     root = binding.host_agent if binding else None
     return bool(host._runtime_active and root and root.is_running and not root.paused and not root.is_processing
-                and story.pending is None and story_chapters(story) and active_revision(binding) is None)
+                and story.pending is None and active_revision(binding) is None)
+
+
+def can_continue_chapter(host, story: Story) -> bool:
+    return _director_ready(host, story) and bool(story_chapters(story))
+
+
+async def _submit_reader_input(host, story: Story, text: str) -> bool:
+    binding = host.binding
+    if not _director_ready(host, story):
+        raise SceneError('Wait for a live, idle director with no pending scene or rewrite')
+    started = await binding.host_agent.inject_input(text, source='web')
+    if host.binding is not binding:
+        raise SceneError('The director changed during submission; reopen the reader')
+    return bool(started)
 
 
 async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, object]:
@@ -114,7 +128,7 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         if index >= len(books):
             raise SceneError("The selected worldbook is not bound to this novel")
         return snapshot_detail(books[index].name, books[index].book)
-    root = binding.host_agent
+    started = None
     if action == 'bind_novel_worldbook':
         if 'bookId' in args:
             bound = library_book(BookId.model_validate(args).bookId)
@@ -135,13 +149,11 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
     elif action == 'continue_novel_chapter':
         guidance = ChapterContinue.model_validate(args).guidance.strip()
         story = host.story()
-        if not can_continue_chapter(host, story):
-            raise SceneError('Continue requires a published chapter and an idle, live director with no pending scene or rewrite')
+        if not story_chapters(story):
+            raise SceneError('Continue requires a published chapter')
         prompt = ('[OOC] Continue directly from the latest chapter. Advance the narrative without repeating its prose. '
                   'Do not speak or choose actions for the player.')
-        await root.inject_input(prompt + (f'\nReader guidance: {guidance}' if guidance else ''), source='web')
-        if host.binding is not binding:
-            raise SceneError('The director changed during continuation; reopen the reader')
+        started = await _submit_reader_input(host, story, prompt + (f'\nReader guidance: {guidance}' if guidance else ''))
     elif action in ('set_story_choices', 'set_presentation_style'):
         update = ({'enableStoryChoices': StoryChoicesToggle.model_validate(args).enabled}
                   if action == 'set_story_choices' else {'presentationStyle': PresentationSelection.model_validate(args).style})
@@ -151,9 +163,7 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         text = NovelInput.model_validate(args).text.strip()
         if not text:
             raise SceneError("Enter a non-empty player response")
-        if root.is_processing or not root.is_running or root.paused or host.story().pending is not None or active_revision(binding):
-            raise SceneError("Wait for the director to be idle with no pending scene")
-        await root.inject_input(text, source="web")
+        started = await _submit_reader_input(host, host.story(), text)
     elif action == "save_cast_to_library":
         member = cast_member(host, CastSelection.model_validate(args).actor)
         if member.cardId:
@@ -184,4 +194,4 @@ async def call_reader(host, action: str, args: dict[str, object]) -> dict[str, o
         binding.set_state("novelMediaNames", {**(binding.get_state("novelMediaNames") or {}), key: name})
     view = host.ui_state()
     host.ui_emit("state", view)
-    return {'started': True, **view} if action == 'continue_novel_chapter' else view
+    return view if started is None else {**view, 'started': started}
