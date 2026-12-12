@@ -459,6 +459,20 @@ def squash_messages(messages: list[dict]) -> list[dict]:
     return result
 
 
+def _coalesce_trailing_user_messages(messages: list[dict], *, protected_prefix_len: int) -> list[dict]:
+    """Give Codex one plain-text user suffix without changing the cacheable head."""
+    start = len(messages)
+    while start > protected_prefix_len:
+        row = messages[start - 1]
+        if row.keys() != {'role', 'content'} or row['role'] != 'user' or not isinstance(row['content'], str):
+            break
+        start -= 1
+    if len(messages) - start < 2:
+        return messages
+    content = '\n\n'.join(row['content'] for row in messages[start:])
+    return [*messages[:start], {'role': 'user', 'content': content}]
+
+
 def compile_rp_messages(
     messages,
     *,
@@ -654,6 +668,8 @@ def compile_rp_messages(
             applied = True
     if requested and (trailing or (preset and preset.prefill)) and not can_prefill:
         notes.append("Assistant prefill omitted for this provider or tool turn.")
+    if capabilities.tier == 'codex':
+        compiled = _coalesce_trailing_user_messages(compiled, protected_prefix_len=len(prefix))
     return CompiledRequest(
         compiled,
         json.dumps(prefix, ensure_ascii=False, sort_keys=True),

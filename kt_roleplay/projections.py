@@ -2,11 +2,12 @@
 
 import json
 import re
+from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .cards import CardFields
-from .lore import LoreBook, LoreEntry
+from .lore import LoreBook, LoreContext, LoreEntry, is_always_constant_entry
 from .lore_outlet import outlet_expander, referenced_outlets
 
 
@@ -84,26 +85,39 @@ def tavern_outlets(card: CardFields) -> frozenset[str]:
 
 
 def is_static_constant_entry(entry: LoreEntry) -> bool:
-    from .st_macros import reads_lore_variable
-
-    return (not reads_lore_variable(entry.content) and entry.enabled and entry.constant and not entry.content_template and not entry.delay_messages
-            and not entry.delay_until_recursion and not entry.cooldown_messages and not entry.sticky_messages
-            and not entry.triggers and entry.probability == 100 and not entry.group and entry.position != "at_depth")
+    return is_always_constant_entry(entry) and entry.position != 'at_depth'
 
 
-def static_lore_ids(books: list[LoreBook], outlets: frozenset[str]) -> set[int]:
-    stable = set()
+def static_lore_ids(books: list[LoreBook], outlets: frozenset[str], cost: Callable[[str], int],
+                    allowance: int, lore_context: LoreContext) -> set[int]:
+    stable: set[int] = set()
+    remaining = allowance
+    variable_budget = False
     for book in books:
         if not book.token_budget:
             continue
-        eligible = [entry for entry in book.entries if entry.enabled and (entry.position != "outlet" or entry.outlet_name in outlets)]
-        # Sticky matches are paid first. Otherwise selection spends the shared budget in book and priority order.
-        if any(entry.sticky_messages for entry in eligible):
-            break
-        for entry in sorted(eligible, key=lambda item: -item.priority):
-            if not is_static_constant_entry(entry):
-                return stable
-            stable.add(id(entry))
+        book_remaining = min(book.token_budget, remaining)
+        # Only earlier books can spend shared tokens before this book's deterministic tier.
+        variable_next = variable_budget
+        for entry in sorted(book.entries, key=lambda item: -item.priority):
+            if not is_always_constant_entry(entry):
+                if entry.enabled and not entry.ignore_budget:
+                    variable_next = True
+                continue
+            if not entry.eligible(lore_context) or (entry.position == 'outlet' and entry.outlet_name not in outlets):
+                continue
+            if variable_budget and not entry.ignore_budget:
+                continue
+            if not entry.ignore_budget:
+                size = cost(entry.content)
+                if size > book_remaining:
+                    continue
+                book_remaining -= size
+                remaining -= size
+            # Depth entries consume the same budget but keep their history anchors.
+            if entry.position != 'at_depth':
+                stable.add(id(entry))
+        variable_budget = variable_next
     return stable
 
 
@@ -137,30 +151,33 @@ def tavern_dynamic_context(lore: dict[str, object], state: list[str]) -> str:
     return "Current turn roleplay context (reference only):\n" + "\n".join(parts) if parts else ""
 
 
-def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str]) -> frozenset[int]:
-    stable = static_lore_ids(books, outlets)
+def _has_dynamic_outlet(books: list[LoreBook], outlets: frozenset[str], stable: set[int] | frozenset[int]) -> bool:
+    # Budget-exempt outlets can still activate in a book with a zero token budget.
+    return any(e.enabled and e.position == 'outlet' and e.outlet_name in outlets and id(e) not in stable
+               for book in books for e in book.entries if book.token_budget or e.ignore_budget)
+
+
+def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str], cost: Callable[[str], int],
+                    allowance: int, lore_context: LoreContext) -> frozenset[int]:
+    stable = static_lore_ids(books, outlets, cost, allowance, lore_context)
     # One dynamic outlet moves all outlet expansion (both direction strings) to the tail.
-    if any(e.enabled and e.position == 'outlet' and e.outlet_name in outlets and id(e) not in stable
-           for book in books if book.token_budget for e in book.entries):
+    if _has_dynamic_outlet(books, outlets, stable):
         stable.difference_update(id(e) for book in books for e in book.entries if e.position=='outlet')
     return frozenset(stable)
 
 
 def tavern_lore_context(card: CardFields, player: Player, books: list[LoreBook],
-                        entries: list[LoreEntry], *, head_ids: frozenset[int] | None = None, include_depth: bool = True) -> tuple[dict[str, object], dict[str, object]]:
+                        entries: list[LoreEntry], *, head_ids: frozenset[int], include_depth: bool) -> tuple[dict[str, object], dict[str, object]]:
     outlets = tavern_outlets(card)
-    stable_ids = tavern_head_ids(books, outlets) if head_ids is None else head_ids
-    static = _tavern_lore([entry for entry in entries if id(entry) in stable_ids], card, player)
-    dynamic = _tavern_lore([entry for entry in entries if id(entry) not in stable_ids], card, player)
+    static = _tavern_lore([entry for entry in entries if id(entry) in head_ids], card, player)
+    dynamic = _tavern_lore([entry for entry in entries if id(entry) not in head_ids], card, player)
 
     def render(value: str) -> str:
         return render_tavern_text(value, card, player)
 
     if include_depth and (depths := depth_lore(entries)):
         dynamic["world_info"] = [render(entry.content) for entry in depths]
-    variable_outlet = any(entry.enabled and entry.position == "outlet" and entry.outlet_name in outlets and id(entry) not in stable_ids
-                          for book in books if book.token_budget for entry in book.entries)
-    directions = dynamic if variable_outlet else static
+    directions = dynamic if _has_dynamic_outlet(books, outlets, head_ids) else static
     fill_outlet = outlet_expander(entries, render)
     directions["card_roleplay_direction"] = fill_outlet(render(card.system_prompt))
     directions["scene_direction"] = fill_outlet(render(card.post_history_instructions))

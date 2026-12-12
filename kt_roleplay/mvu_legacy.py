@@ -290,6 +290,26 @@ MAX_UPDATE_CHARS = 16_384
 CommandFilter = Callable[[dict, list[dict], str], tuple[dict, list[int]]]
 
 
+def _is_bare_json_patch(body: str) -> bool:
+    """Distinguish JSON Pointer patches from legacy MVU arrays with numeric add."""
+    if not body.lstrip().startswith('['):
+        return False
+    try:
+        rows = _JSON.decode(body)
+    except (ValueError, RecursionError):
+        # The legacy array parser reports malformed JSON to the caller.
+        return False
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or (op := row.get('op')) not in ('test', 'add', 'replace', 'remove'):
+            return False
+        keys = {'op', 'path'} if op == 'remove' else {'op', 'path', 'value'}
+        if row.keys() != keys or not isinstance(row.get('path'), str) or not row['path'].startswith('/'):
+            return False
+    return True
+
+
 def apply_literal_update(
     values: dict[str, JsonValue],
     text: str,
@@ -302,12 +322,14 @@ def apply_literal_update(
     if len(text) > MAX_UPDATE_CHARS or not (block := _BLOCK.fullmatch(text.strip())):
         raise MvuDataError("Expected one bounded <UpdateVariable> block")
     body = _ANALYSIS.sub("", block[1], count=1).strip()
-    if patch := _PATCH.fullmatch(body):
+    patch = _PATCH.fullmatch(body)
+    if patch or _is_bare_json_patch(body):
         if command_filter is not None:
             raise MvuDataError(
                 "A command-parsed listener requires literal commands, not JSON Patch"
             )
-        return apply_json_patch(values, patch[1], _LIMIT, observe=observe, create=create, schema=schema)
+        patch_text = patch[1] if patch else body
+        return apply_json_patch(values, patch_text, _LIMIT, observe=observe, create=create, schema=schema)
     commands = read_update(body)
     tree = deepcopy(values)
     if command_filter is not None:

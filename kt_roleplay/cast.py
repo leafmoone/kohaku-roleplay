@@ -280,7 +280,8 @@ class NovelBinding:
         direction = ('concrete protagonist actions or dialogue without deciding the protagonist’s choice in prose'
                      if settings.playerMode == 'protagonist' else 'distinct director instructions about focus, conflict or pacing')
         return (f'When the reader can direct what happens next, use outcome.choices in rp_commit_scene: {CHOICE_SHAPE}. '
-                f'Offer 3–4 genuinely distinct directions in the novel’s language; text must contain {direction}. '
+                'Offer 6 genuinely distinct directions in the novel’s language (4 story-driven, 1 bold/daring, '
+                f'and 1 sensual/erotic adult direction for consenting adults); text must contain {direction}. '
                 'Use a short tag, concise label and one-line summary. Keep outcome.prose pure narrative without fences, '
                 'and do not repeat these options in widgets.')
 

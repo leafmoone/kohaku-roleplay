@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .lore_regex import MatchBudget, is_regex_key
 from .lore_timing import LoreTiming
+from .st_macros import reads_lore_variable
 
 SecondaryLogic = Literal["and_any", "not_all", "not_any", "and_all"]
 LorePosition = Literal["before_char", "after_char", "before_notes", "after_notes", "at_depth", "before_em", "after_em", "outlet"]
@@ -123,6 +124,22 @@ class LoreEntry(BaseModel):
                 return primary if not any(secondary) else None
             case "and_any":
                 return primary + 1 if any(secondary) else None
+
+
+def is_always_constant_entry(entry: LoreEntry) -> bool:
+    """Classify entries after checking their character and outlet eligibility."""
+    return (entry.enabled and entry.constant and not entry.content_template and not entry.delay_messages
+            and not entry.delay_until_recursion and not entry.cooldown_messages and not entry.sticky_messages
+            and not entry.triggers and entry.probability == 100 and not entry.group
+            and not reads_lore_variable(entry.content))
+
+
+def _budget_tier(entry: LoreEntry, sticky: bool) -> int:
+    if is_always_constant_entry(entry):
+        return 0
+    if entry.constant:
+        return 1
+    return 2 if sticky else 3
 
 
 class LoreDiagnostics(TypedDict):
@@ -266,7 +283,8 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 winner = _weighted_winner(eligible)
                 winners.add(winner)
                 reserved.update(memberships[winner])
-        for index, entry in sorted(candidates, key=lambda row: effects.get(row[0]) != "active"):
+        # Candidates already follow descending priority. Only change budget order, not group draws.
+        for index, entry in sorted(candidates, key=lambda row: _budget_tier(row[1], effects.get(row[0]) == 'active')):
             if entry.group and index not in winners:
                 blocked.add(index)
                 continue

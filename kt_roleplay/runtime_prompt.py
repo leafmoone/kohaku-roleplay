@@ -107,7 +107,8 @@ def tavern_choices_guidance(play: TavernSession, context: PluginContext) -> str:
         return 'Do not emit a kt_roleplay.choices fence.'
     return ("At the end of each completed narrative reply where the player can act next (not during tool-only steps), "
             f"append one closed ```kt_roleplay.choices JSON fence in the scene's language: {CHOICE_SHAPE}. "
-            "Offer 3–4 genuinely distinct directions with a short tag, concise label and one-line summary. "
+            "Offer 6 genuinely distinct directions with a short tag, concise label and one-line summary: "
+            "4 story-driven choices, 1 bold/daring choice, and 1 sensual/erotic adult choice (consenting adults only). "
             "In text, use a concrete action or speech from {{user}}'s perspective, never a slash command. "
             "Do not choose or act for {{user}} in the prose. Free text remains available. Do not repeat these choices in widgets.")
 
@@ -295,9 +296,12 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         has_templates = False
         for kind, book in sources.items():
             for index, entry in enumerate(book.entries):
-                if not entry.enabled or not entry.content_template or not entry.eligible(ctx):
+                if not entry.enabled or not entry.content_template:
                     continue
+                # The shared allowance must not change with the current generation trigger.
                 has_templates = True
+                if not entry.eligible(ctx):
+                    continue
                 depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
                 if depth not in scan:
                     scan[depth] = "\n".join(history[-depth:]) if depth else ""
@@ -340,7 +344,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
             return _cost(render_tavern_text(text, play.card, play.player))
 
         outlets = tavern_outlets(play.card)
-        head_ids = tavern_head_ids(books, outlets)
+        head_ids = tavern_head_ids(books, outlets, lore_cost, allowance, ctx)
         trace.total = sum(len(book.entries) for book in books)
         trace.budget = min(allowance, sum(book.token_budget for book in books))
         trace.failures = template_failures
@@ -410,7 +414,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                                'an independent settlement follows the completed reply.')
             elif play.mvu_legacy:
                 instruction = ('Append exactly one <UpdateVariable>...</UpdateVariable> block at the very end of '
-                               'the completed reply using literal MVU commands or JSON Patch. Do not call MVU tools.')
+                               "the completed reply using the card's literal MVU commands (or "
+                               '<JSONPatch>[...]</JSONPatch> for RFC 6902 JSON Patch). Do not call MVU tools.')
             else:
                 instruction = ('Batch all justified changes into one rp_update_mvu call. Do not repeat updates '
                                'or emit an <UpdateVariable> block.')
