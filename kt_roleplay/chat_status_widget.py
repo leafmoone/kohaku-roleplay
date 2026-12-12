@@ -177,16 +177,23 @@ body { margin: 0; font: 14px/1.55 system-ui, sans-serif; overflow-wrap: anywhere
 section, details, aside { border: 1px solid var(--line); border-radius: 10px; margin: 8px 0; }
 summary, h3, aside { padding: 9px 12px; margin: 0; font-size: inherit; font-weight: 600; }
 summary { cursor: pointer; } small { opacity: .7; font-weight: 400; }
-dl { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); margin: 0 12px; }
-dt, dd { border-top: 1px solid var(--line); padding: 7px 0; margin: 0; white-space: pre-wrap; }
-dt { opacity: .8; padding-right: 10px; } dd { font-variant-numeric: tabular-nums; }
+dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; padding: 8px 12px 12px; margin: 0; }
+.item { min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: color-mix(in srgb, currentColor 3%, transparent); }
+.item.wide { grid-column: 1 / -1; }
+dt { font-size: 12px; line-height: 1.35; opacity: .74; margin: 0 0 2px; }
+dd { margin: 0; white-space: pre-wrap; font-variant-numeric: tabular-nums; }
+@media (max-width: 420px) { dl { grid-template-columns: minmax(0, 1fr); } }
 .changes { background: color-mix(in srgb, #369a83 9%, transparent); }
 aside { background: color-mix(in srgb, #e79219 15%, transparent); border-color: #e79219; }
 </style></head><body>'''
 
 
 def _rows_html(rows: Iterable[_StatusRow]) -> str:
-    return '<dl>' + ''.join(f'<dt>{escape(label)}</dt><dd>{escape(value)}</dd>' for label, value in rows) + '</dl>'
+    parts = ['<dl>']
+    for label, value in rows:
+        style = 'item wide' if len(value) > 60 or '\n' in value else 'item'
+        parts.append(f'<div class="{style}"><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>')
+    return ''.join(parts) + '</dl>'
 
 
 def _status_html(warning: str, changes: list[_StatusRow], scalars: list[_StatusRow],
