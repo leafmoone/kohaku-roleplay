@@ -161,7 +161,7 @@ def mvu_view(host, play, *, full):
         "invalidInitializers": mvu.issues.get("invalid_initializer", 0),
         "invalidOpeningUpdates": mvu.issues.get("invalid_opening_update", 0),
         "options": public_options(mvu.values),
-        "selected": play.mvu_public,
+        "selected": [key for key in play.mvu_public if '$meta' not in json.loads(key)],
         "values": visible,
         "publicTree": public_tree(mvu.values, play.mvu_public),
         "lastDiff": diff,
@@ -271,7 +271,7 @@ async def call_mvu(host, action, args):
                         if isinstance(parent, dict) or path[-1] == "-"
                         else "replace"
                     )
-                    tree = change_node(tree, operation, path, args.get("value"), None)
+                    tree = change_node(tree, operation, path, args.get("value"), None, schema=mvu.meta_schema)
                     changed = journal(mvu, tree, "manual")
                 except (ValueError, TypeError, RecursionError) as exc:
                     raise OwnerArgumentError(str(exc)) from exc
@@ -356,7 +356,7 @@ async def finish_mvu(host, controller, message, text, *, retry, expected=None, r
         if mvu.settled_turn == turn or (not retry and mvu.attempted_turn == turn):
             return
         try:
-            block = response_block(text)
+            block = response_block(text) if play.mvu_settle_mode == 'inline' and play.mvu_legacy else None
             if block:
                 await host._settle_mvu(
                     block,

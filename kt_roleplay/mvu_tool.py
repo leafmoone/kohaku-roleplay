@@ -6,7 +6,6 @@ from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field
 
 from .mvu import MvuChange
-from .mvu_legacy import MAX_UPDATE_CHARS
 from .tool_base import DirectTool
 
 
@@ -17,7 +16,6 @@ class MvuChanges(BaseModel):
 
 class MvuHost(Protocol):
     async def apply_mvu_changes(self, changes: list[MvuChange]) -> bool: ...
-    async def apply_mvu_legacy(self, update: str) -> bool: ...
 
 
 def _mvu_result(changed: bool, saved: str) -> ToolResult:
@@ -33,7 +31,8 @@ class UpdateMvu(DirectTool):
     tool_id = "rp_update_mvu"
     tool_description = (
         "Update initialized variables in this tavern session. Provide the key path as a list. "
-        "Use set to replace a value with the same type, or add to adjust a number. Never include "
+        "Batch justified changes once. Use set for a value, add for a numeric delta, assign to insert "
+        "a child at the full path (including its key), or remove a path without a value. Never include "
         "private variable values or commentary about this update in the story."
     )
 
@@ -47,24 +46,3 @@ class UpdateMvu(DirectTool):
     async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
         changed = await self.host.apply_mvu_changes(MvuChanges.model_validate(args).changes)
         return _mvu_result(changed, 'Updated session variables.')
-
-
-class MvuLegacyArgs(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    update: str = Field(min_length=1, max_length=MAX_UPDATE_CHARS)
-
-
-class ApplyMvuUpdate(UpdateMvu):
-    tool_id = "rp_apply_mvu_update"
-    tool_description = (
-        "Apply one literal <UpdateVariable> block for a card that expects MagVarUpdate format. "
-        "Use literal _.set, _.add, _.assign, _.insert, _.remove, _.unset or data-only <JSONPatch>. "
-        "Do not duplicate the same updates with rp_update_mvu or print the block in the story."
-    )
-
-    def get_parameters_schema(self) -> dict:
-        return MvuLegacyArgs.model_json_schema()
-
-    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
-        changed = await self.host.apply_mvu_legacy(MvuLegacyArgs.model_validate(args).update)
-        return _mvu_result(changed, 'Applied the literal update to this session.')

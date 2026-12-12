@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from asyncio import current_task, to_thread
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from kohakuterrarium.builtins.plugins.ui_declarative.plugin import attached_renderers
@@ -18,7 +20,7 @@ from .card_scripts import MAX_MESSAGE_SNIPPET
 from .card_state import model_fields
 from .director_state import AuthorNote, director_tail
 from .isolation import without_mcp_section
-from .lore import BaseMatches, LoreBook, LoreContext, active_entries
+from .lore import BaseMatches, LoreBook, LoreContext, LoreEntry, active_entries
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
@@ -47,13 +49,19 @@ from .rp_engine import (
     render_prose_tavern_tail,
     room_cast,
     sync_session_sampling,
+    tavern_presentation_guidance,
 )
 from .script_session import approved
-from .st_macros import MacroContext, canonical_text, history_values
+from .st_macros import (
+    MacroContext,
+    canonical_text,
+    history_values,
+    render_lore_variables,
+)
 from .tavern_media import without_scene_images
 from .tavern_state import TavernSession, effective_tavern_state_fields
 from .tavern_turns import generation_trigger
-from .telemetry import LoreTrace, mvu_summary, snapshot, summary
+from .telemetry import LoreTrace, append_tool_usage, mvu_summary, snapshot, summary
 from .worldbook import TEMPLATE_BOOK_BUDGET
 
 if TYPE_CHECKING:
@@ -104,6 +112,35 @@ def tavern_choices_guidance(play: TavernSession, context: PluginContext) -> str:
             "Do not choose or act for {{user}} in the prose. Free text remains available. Do not repeat these choices in widgets.")
 
 
+@dataclass(frozen=True)
+class TurnPrompt:
+    anchor: tuple
+    raw: list[dict]
+    prefix: list[dict]
+    options: dict
+
+
+def _tool_continuation(rows: list[dict], binding: PluginContext) -> bool:
+    if not rows or rows[0].get('role') != 'assistant':
+        return False
+    # KT's text-mode feedback is a user row on the wire. Only trust its canonical metadata.
+    canonical = binding.controller.conversation.get_messages() if binding.controller else []
+    for offset, row in enumerate(rows, -len(rows)):
+        role = row.get('role')
+        if role in ('tool', 'function'):
+            continue
+        if role == 'assistant' and (row.get('tool_calls') or row.get('function_call')):
+            continue
+        if role not in ('assistant', 'user') or -offset > len(canonical):
+            return False
+        if role == 'assistant':
+            if offset == -1 or rows[offset + 1].get('role') != 'user':
+                return False
+        elif (canonical[offset].metadata or {}).get('kind') != TOOL_FEEDBACK_KIND:
+            return False
+    return rows[-1].get('role') in ('tool', 'function', 'user')
+
+
 async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[dict] | None:
     ticket = plugin.require_runtime()
     plugin._install_request_guard(ticket[0])
@@ -116,12 +153,33 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
     llm = getattr(plugin.binding.host_agent, 'llm', None) if plugin.binding else None
     if not plugin.binding or not plugin.binding.host_agent:
         return None
-    macro_history = history_macros(plugin) if plugin.binding.controller is not None else history_values(
-        (row.get('role', ''), canonical_text(row.get('content'))) for row in messages
-    )
     messages, outbound_mcp = without_mcp_section(messages)
     plugin.check_isolation(plugin.binding.host_agent, outbound_mcp=outbound_mcp)
     plugin._request_options.set(None)
+    caps = plugin._capabilities()
+    anchor = None
+    if plugin.mode == 'tavern':
+        messages = without_scene_images(messages)
+        turn = plugin._script_turn_index()
+        completion = getattr(plugin.binding.host_agent, '_turn_completion', None)
+        cached, plugin._turn_prompt = plugin._turn_prompt, None
+        if turn is not None and completion is not None and not completion.done():
+            anchor = (epoch, id(ticket[0]), id(ticket[1]), id(plugin.binding.controller), id(llm), turn,
+                      completion, caps, plugin._mcp_prompt_dirty, plugin._isolation)
+        if cached and cached.anchor == anchor and messages[:len(cached.raw)] == cached.raw:
+            extra = messages[len(cached.raw):]
+            if _tool_continuation(extra, ticket[0]):
+                if cached.options and plugin._guarded_chat is not None:
+                    plugin._request_options.set((ticket, llm, current_task(), cached.options))
+                appended = deepcopy(extra)
+                plugin._turn_prompt = TurnPrompt(cached.anchor, cached.raw + appended, cached.prefix + appended, cached.options)
+                if plugin._prompt_telemetry is not None:
+                    plugin._prompt_telemetry = append_tool_usage(plugin._prompt_telemetry, extra, message_text)
+                    plugin.ui_emit('state', plugin.ui_state())
+                return [*deepcopy(cached.prefix), *extra]
+    macro_history = history_macros(plugin) if plugin.binding.controller is not None else history_values(
+        (row.get('role', ''), canonical_text(row.get('content'))) for row in messages
+    )
     world_depth = []
     trace = LoreTrace()
     record = plugin._record()
@@ -213,8 +271,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                           'depth_prompt': play.card.depth_prompt}, generation_trigger(ticket[0]))
         card_display_rules = play.display_regex_rules
         display_enabled = play.apply_display_regex
-        messages = without_scene_images(messages)
-        history = [message_text(m) for m in messages if m.get("role") in ("user", "assistant")]
+        history = [text for m in messages if m.get('role') in ('user', 'assistant')
+                   and (text := message_text(m)).strip()]
         sources: dict[Literal["lore", "worldbook"], LoreBook] = {}
         if play.lore is not None:
             sources["lore"] = play.lore
@@ -267,6 +325,17 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         allowance = TEMPLATE_BOOK_BUDGET if has_templates else 2048
         remaining = allowance
 
+        live_variables = MacroContext({}, play.mvu.values if play.mvu else {},
+                                      {f.key: play.values.get(f.key, f.initial) for f in fields})
+        injected_entries: list[LoreEntry] = []
+
+        def render_dynamic(entry: LoreEntry) -> LoreEntry:
+            body, injected = render_lore_variables(entry.content, live_variables)
+            rendered_entry = entry.model_copy(update={'content': body}) if body != entry.content else entry
+            if injected:
+                injected_entries.append(rendered_entry)
+            return rendered_entry
+
         def lore_cost(text: str) -> int:
             return _cost(render_tavern_text(text, play.card, play.player))
 
@@ -295,7 +364,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 rendered_templates=rendered,
                 trace=trace.entries,
                 source=kind,
-                head_ids=head_ids,
+                head_ids=head_ids, render_dynamic=render_dynamic,
                 base_matches=base_matches.get(kind), lore_context=ctx,
             )
             entries.extend(chosen)
@@ -309,13 +378,9 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids, include_depth=False)
         world_depth = [(entry.depth, entry.insertion_order, render_tavern_text(entry.content, play.card, play.player))
                        for entry in entries if entry.position == 'at_depth']
-        for position in ('before_em', 'after_em'):
-            if any(entry.position == position for entry in entries):
-                static_lore[position] = [render_tavern_text(entry.content, play.card, play.player)
-                                         for entry in entries if entry.position == position]
-                dynamic_lore.pop(position, None)
         head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
-        presentation = render_presentation_guidance(play.presentationStyle) + '\n' + tavern_choices_guidance(play, ticket[0])
+        presentation = (tavern_presentation_guidance(play.presentationStyle, play.enableChatStatusWidget)
+                        + '\n' + tavern_choices_guidance(play, ticket[0]))
         state = [room_cast(play.guests, play.card.name, play.player.name)] if play.guests else []
         if fields:
             state.append(
@@ -340,21 +405,23 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                 + json.dumps(gameplay, ensure_ascii=False)
             )
         if play.mvu is not None:
-            instruction = (
-                "Write the narrative; an independent settlement follows the completed reply."
-                if play.mvu_settle_mode == "fork"
-                else "Use rp_update_mvu or rp_apply_mvu_update for justified changes."
-            )
+            if play.mvu_settle_mode == 'fork':
+                instruction = ('Write narrative prose only. Do not emit an <UpdateVariable> block or call MVU tools; '
+                               'an independent settlement follows the completed reply.')
+            elif play.mvu_legacy:
+                instruction = ('Append exactly one <UpdateVariable>...</UpdateVariable> block at the very end of '
+                               'the completed reply using literal MVU commands or JSON Patch. Do not call MVU tools.')
+            else:
+                instruction = ('Batch all justified changes into one rp_update_mvu call. Do not repeat updates '
+                               'or emit an <UpdateVariable> block.')
+            displayed = [json.loads(key) for key in play.mvu_public]
+            payload: dict[str, object] = {'mvu_displayed_paths': [path for path in displayed if '$meta' not in path]}
+            if not any(item is chosen for item in injected_entries for chosen in entries):
+                payload['mvu_variables'] = play.mvu.values
             state.append(
                 instruction + " Variables not selected for display are private; do not copy "
                 "their values into prose.\n"
-                + json.dumps(
-                    {
-                        "mvu_variables": play.mvu.values,
-                        "mvu_displayed_paths": [json.loads(key) for key in play.mvu_public],
-                    },
-                    ensure_ascii=False,
-                )
+                + json.dumps(payload, ensure_ascii=False)
             )
         if play.script_state.approved and plugin._script_turn_index() is not None:
             script_choices = [
@@ -378,7 +445,6 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
     presentation = '\n\n## Presentation\n' + presentation.replace('{{user}}', player_name)
     tail += presentation
     segments['chaptersOrOther'] += presentation
-    caps = plugin._capabilities()
     macro_context = MacroContext({'char': char_name, 'user': player_name, **macro_fields, **macro_history},
                                  play.mvu.values if play and play.mvu else {},
                                  {f.key: play.values.get(f.key, f.initial) for f in fields} if play else {})
@@ -419,6 +485,11 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         'displayRegexCount': len(display_rules(card_display_rules, preset)), 'regexMatches': compiled.regex_matches})
     plugin._prompt_telemetry['degradations'] = list(dict.fromkeys([*plugin._isolation_notes, *compiled.degradations, *notes]))
     plugin._previous_head = compiled.static_key
+    if anchor is not None:
+        # A provider prefill is not part of the transcript once a tool call follows it.
+        prefix = compiled.messages[:-1] if compiled.prefill_applied else compiled.messages
+        raw, prefix = deepcopy((messages, prefix))
+        plugin._turn_prompt = TurnPrompt(anchor, raw, prefix, options)
     if summary(plugin._prompt_telemetry) != previous:
         plugin.ui_emit("state", plugin.ui_state())
     return compiled.messages

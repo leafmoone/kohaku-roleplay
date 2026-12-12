@@ -72,7 +72,7 @@ def _compile(text: str) -> str | None:
     elif trim == '-':
         tail = re.sub(r'^\r?\n', '', tail)
     chunks.append('$ktOutput(' + json.dumps(tail) + ');')
-    compiled = 'async ($ktOutput, getvar, _, $ktPlayer) => {\n' + '\n'.join(chunks) + '\n}'
+    compiled = 'async ($ktOutput, getvar, _, $ktPlayer, setLocalVar, getLocalVar) => {\n' + '\n'.join(chunks) + '\n}'
     refs, invalid = scan_modules(compiled)
     return None if refs or invalid else compiled
 

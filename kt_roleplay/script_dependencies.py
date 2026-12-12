@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from functools import cache
+import re
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import urlsplit
 
@@ -47,7 +48,24 @@ def _kind(specifier: str | None, dynamic: bool) -> _ReferenceKind:
     return 'unsupported'
 
 
-def scan_modules(code: str) -> tuple[list[ModuleReference], bool]:
+_MVU_PACKAGE = re.compile(
+    r'/(?:gh/)?MagicalAstrogy/MagVarUpdate(?:@[\w.-]+|/(?:raw/)?[\w.-]+)?/artifact/bundle\.js',
+    re.IGNORECASE,
+)
+
+
+def _mvu_import(statement: Node, source: bytes) -> bool:
+    if statement.type != 'import_statement':
+        return False
+    parts = [item for item in statement.named_children if item.type != 'comment']
+    if len(parts) != 1:
+        return False
+    specifier = _literal(parts[0], source)
+    return bool(specifier and _kind(specifier, False) == 'https' and _MVU_PACKAGE.fullmatch(urlsplit(specifier).path))
+
+
+@lru_cache(maxsize=32)
+def inspect_modules(code: str) -> tuple[list[ModuleReference], bool, bool]:
     from tree_sitter import Parser
 
     source = code.encode('utf-8')
@@ -72,4 +90,12 @@ def scan_modules(code: str) -> tuple[list[ModuleReference], bool]:
         if (ref, dynamic) not in seen:
             seen.add((ref, dynamic))
             references.append(ModuleReference(specifier=ref, kind=_kind(ref, dynamic), dynamic=dynamic))
-    return references, root.has_error
+    pure_mvu = bool(references) and not root.has_error and all(
+        _mvu_import(node, source) for node in root.named_children if node.type != 'comment'
+    )
+    return references, root.has_error, pure_mvu
+
+
+def scan_modules(code: str) -> tuple[list[ModuleReference], bool]:
+    references, invalid, _ = inspect_modules(code)
+    return references, invalid

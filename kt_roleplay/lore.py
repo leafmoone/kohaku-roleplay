@@ -169,7 +169,8 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                    outlets: frozenset[str] = frozenset(), timing: LoreTiming | None = None,
                    rendered_templates: Mapping[str, str] | None = None, trace: list[dict] | None = None,
                    source: str = 'lore', head_ids: frozenset[int] = frozenset(),
-                   base_matches: BaseMatches | None = None, lore_context: LoreContext | None = None) -> list[LoreEntry]:
+                   base_matches: BaseMatches | None = None, lore_context: LoreContext | None = None,
+                   render_dynamic: Callable[[LoreEntry], LoreEntry] | None) -> list[LoreEntry]:
     ctx = lore_context or LoreContext('', (), {}, 'normal')
     if regex_budget is None:
         regex_budget = MatchBudget()
@@ -277,6 +278,8 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
             ):
                 blocked.add(index)
                 continue
+            if render_dynamic is not None and id(entry) not in head_ids:
+                entry = render_dynamic(entry)
             size = cost(entry.content)
             if entry.ignore_budget or size <= budget:
                 chosen.append(entry)

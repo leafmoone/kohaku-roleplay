@@ -162,8 +162,9 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
         host_ok = plugin._runtime_active and clock_available
         issues = play.script_state.issues if clock_available else {**play.script_state.issues, "$host": SCRIPT_CLOCK_UNAVAILABLE}
         runnable = {s.id for s in approved(play.scripts, play.script_state)} if host_ok else set()
-        views = [s.view() if s.id not in runnable else {
-            **s.view(), 'buttons': visible_script_buttons(s, play.script_state.appended_buttons.get(s.id, [])),
+        uses_mvu = play.mvu is not None or play.mvu_legacy
+        views = [s.view(uses_mvu) if s.id not in runnable else {
+            **s.view(uses_mvu), 'buttons': visible_script_buttons(s, play.script_state.appended_buttons.get(s.id, [])),
         } for s in play.scripts]
         view["cardScripts"] = {"entries": views,
                                 "canEnable": host_ok and play.mvu is not None and any(

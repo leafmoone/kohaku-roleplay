@@ -7,10 +7,10 @@
 ## 酒馆 MVU 初始变量与更新结算
 
 - **静态初值（`[InitVar]`）**：新开酒馆时自动识别卡内世界书名称或备注含 `[InitVar]` 的 JSON / YAML 条目写入本局存档，无需启用该条目的普通触发。可在侧栏「MVU 变量」面板勾选需要公开显示的路径（仅控制界面投影，不影响模型可见性）。
-- **只读世界书模板**：支持世界书中的 `<% … %>`、`<%= … %>` / `<%- … %>`、`@@if` 与沙箱内 `await`，在独立 QuickJS 进程中通过 `getvar('stat_data.路径')`、`_.has` 与 `<user>` 只读求值后参与提示词筛选；不执行模型回复中的脚本，也不提供文件或网络访问。
-- **变量更新**：`rp_update_mvu` 更新已有同类型字段。`rp_apply_mvu_update` 接受字面量 `_.set`（可带预期旧值）、`_.add`、`_.assign`、`_.insert`、`_.remove`、`_.unset`，或 `<JSONPatch>` 内按顺序执行的 `add` / `replace` / `remove` / `test`。对象和数组都可以编辑；JSON Pointer 用 `~1` 表示 `/`、`~0` 表示 `~`。不执行表达式；批次失败不保存中间状态。
+- **只读世界书模板与变量宏**：支持世界书中的 `<% … %>`、`<%= … %>` / `<%- … %>`、`@@if`、单次渲染作用域内的 `setLocalVar` / `getLocalVar` 与沙箱内 `await`，在独立 QuickJS 进程中通过 `getvar('stat_data.路径')`、`_.has` 与 `<user>` 只读求值，并在动态世界书条目中展开 `{{get_message_variable::stat_data...}}` / `{{getvar::...}}`；不执行模型回复中的脚本，也不提供文件或网络访问。
+- **变量更新与 `$meta` 模板**：统一工具 `rp_update_mvu` 支持 `set` / `add` / `assign` / `remove` 四种结构化操作；带 `<UpdateVariable>` 协议的旧版/MVU Beta 卡在 `inline` 模式下直接由正文末尾的 `<UpdateVariable>` 块（支持 `_.set`、`_.add`、`_.assign`、`_.insert`、`_.remove`、`_.unset` 及 `<JSONPatch>`）原子结算并剥离，不再重复暴露工具。`[InitVar]` 中的 `$meta`（`extensible`、`template`、`strictTemplate`、`strictSet`）会提取为旁路 schema 并从可见变量树中剥离，向带 `template` 的可扩展对象新增子项时自动深合并补齐默认字段；批次失败不保存中间状态。
 - **集合与初值**：两参 `assign` / `insert` 浅合并对象或向数组追加一个元素；三参指定对象键或数组插入位置。`remove(path, n)` 以整数作为数组索引，其他字面值匹配首个元素。`set` 对 `[值, 说明]` 的标量写入只改第 0 项，除非 `$meta.strictSet` 为 `true`。合法的空初值 `{}` 同样可用。新局仅执行选中开场的更新，恢复旧局保留最后结算值，不重跑开场、不加载历史专有脚本。
-- **回合结算**：同回合已成功使用变量工具（含无变化）时，不重复结算。否则先处理最终正文中独立、非代码围栏的 `<UpdateVariable>`；仅在没有显式更新且玩家为该局开启 **fork** 时，通过可独立派生的模型再请求一次 JSON Patch。该请求可能产生额外费用。无效块、失败及并发冲突显示于最近尝试，不改变量；失败的当前回合 fork 可以显式重试。
+- **单路径回合结算**：`fork` 模式隐藏 MVU 写工具，主模型只写正文，由独立结算请求更新变量；`legacy_mvu` 卡在 `inline` 模式下同样隐藏 MVU 写工具，直接结算正文末尾的 `<UpdateVariable>` 块；普通 MVU 卡在 `inline` 模式下仅暴露单一 `rp_update_mvu`。无效块、失败及并发冲突显示于最近尝试，不改变量；失败的当前回合 fork 可以显式重试。
 - **管理与可见性**：`role` 的树编辑、回滚及模式切换使用版本号防止覆盖并发修改；最多保留最近 20 份变更前快照。`role` 侧栏与原生 `kt.app` / `show_card` 仅投影公开变量路径。旧存档里的历史字段会自动忽略兼容。
 
 ## 酒馆卡片脚本（本地 QuickJS）
@@ -18,7 +18,7 @@
 可识别 `TavernHelper_scripts` 与 `tavern_helper.scripts` 声明（导入时不执行）：
 
 - **受限事件与 API**：在独立受限 QuickJS 进程中按会话回合去重运行，支持 `eventOn`、`getVariables`、`replaceVariables`、`updateVariablesWith`、`getButtonEvent` / `eventOnButton`、`appendInexistentScriptButtons` 及当前事件消息只读片段 `getChatMessages(-1)`，并依次触发 `Mvu.events` 相关回调。不提供 DOM、网络、文件系统或其他楼层历史。
-- **外部 ESM 引用处理**：包含外部 `import` 语句的脚本会标记为 `dependency_missing` 并跳过，不会发起后台下载，也不会阻断原生 MVU 变量结算。
+- **外部 ESM 引用处理**：仅含纯副作用 `MagVarUpdate` 框架 `import` 且卡片使用 MVU 数据协议的引导脚本会标记为 `builtin_mvu`（提示由内置 MVU 接管、外部脚本未执行）；其他含外部 `import` 或自定义逻辑的脚本仍标记为 `dependency_missing` 并跳过，不会发起后台下载，也不会阻断原生 MVU 变量结算。
 
 ## 会话内聊天流状态栏与画布网页（KT 原生 `kt.app` / `show_card`）
 

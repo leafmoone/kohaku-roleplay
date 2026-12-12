@@ -99,20 +99,24 @@ def execute_update(payload: dict) -> dict:
     update = payload['update']
     if isinstance(update, str):
         state = apply_literal_update(state, update, observe=observer,
-                                     command_filter=filter_commands if listeners[_PARSED] else None)
+                                     command_filter=filter_commands if listeners[_PARSED] else None,
+                                     schema=payload['schema'], create=payload['create'])
     else:
         changes = [MvuChange.model_validate(x) for x in update]
         if listeners[_PARSED]:
             # A typed call has no original message. Render real, reversible literal commands
             # for the filter instead of inventing empty source text or an ambiguous path.
-            lines = [f'_.{c.op}({json.dumps(_path(c.path), ensure_ascii=False)}, {json.dumps(c.value, ensure_ascii=False)});' for c in changes]
+            arguments = [([_path(c.path[:-1]), c.path[-1], c.value] if c.op == 'assign' else
+                          [_path(c.path)] if c.op == 'remove' else [_path(c.path), c.value]) for c in changes]
+            lines = [f'_.{c.op}(' + ', '.join(json.dumps(v, ensure_ascii=False) for v in args) + ');'
+                     for c, args in zip(changes, arguments, strict=True)]
             body = '\n'.join(lines)
             parsed = read_update(body)
-            if [(p.op, p.path, p.args) for p in parsed] != [(c.op, c.path, [c.value]) for c in changes]:
+            if [(p.op, p.path, p.args) for p in parsed] != [(c.op, c.path[:-1] if c.op == 'assign' else c.path, args[1:]) for c, args in zip(changes, arguments, strict=True)]:
                 raise ValueError('This typed path cannot be represented for the command-parsed listener')
             state, keep = filter_commands(state, [p.command for p in parsed], f'<UpdateVariable>\n{body}\n</UpdateVariable>')
             changes = [changes[i] for i in keep]
-        state = apply_changes(state, changes, observe=observer)
+        state = apply_changes(state, changes, observe=observer, schema=payload['schema'])
     state = emit(_ENDED, state, {'before': before, 'display': state})
     published = {}
     for script_id, read in button_results.items():

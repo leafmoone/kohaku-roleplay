@@ -5,10 +5,17 @@ from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from math import isfinite
-from typing import Literal, TypeGuard
+from typing import Literal, Self, TypeGuard
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
 from yaml.events import AliasEvent
 from yaml.nodes import MappingNode
 
@@ -17,9 +24,29 @@ class MvuDataError(ValueError):
     """A data-only MVU operation or initializer is invalid."""
 
 
+SideSchema = dict[str, dict[str, JsonValue]]
+_META_KEYS = {'extensible', 'template', 'strictTemplate', 'strictSet'}
+
+
+def _schema_path(parts: list[str]) -> str:
+    return ''.join('/' + part.replace('~', '~0').replace('/', '~1') for part in parts)
+
+
+def _extract_meta(value: JsonValue, path: list[str], schema: SideSchema) -> JsonValue:
+    if isinstance(value, list):
+        return [_extract_meta(child, [*path, str(i)], schema) for i, child in enumerate(value)]
+    if not isinstance(value, dict):
+        return value
+    meta = value.get('$meta')
+    if isinstance(meta, dict):
+        schema[_schema_path(path)] = {k: v for k, v in meta.items() if k in _META_KEYS}
+    return {k: _extract_meta(v, [*path, k], schema) for k, v in value.items() if k != '$meta'}
+
+
 class MvuInit(BaseModel):
     model_config = ConfigDict(strict=True)
     values: dict[str, JsonValue] = Field(default_factory=dict)
+    meta_schema: SideSchema = Field(default_factory=dict)
     issues: dict[str, int] = Field(default_factory=dict)
     revision: int = Field(default=0, ge=0)
     history: list[dict[str, JsonValue]] = Field(default_factory=list, max_length=20)
@@ -28,6 +55,20 @@ class MvuInit(BaseModel):
     settled_turn: int | None = None
     attempted_turn: int | None = None
     fork_turn: int | None = None
+
+    @model_validator(mode='after')
+    def separate_metadata(self) -> Self:
+        # A stored schema identifies modern saves; old snapshots may still contain inline metadata.
+        if 'meta_schema' not in self.model_fields_set:
+            clean = _extract_meta(self.values, [], self.meta_schema)
+            assert isinstance(clean, dict)
+            self.values = clean
+            self.history = [v for old in self.history if isinstance(v := _extract_meta(old, [], {}), dict)]
+            if self.last_diff:
+                self.last_diff = {**self.last_diff, 'changes': [
+                    {k: _extract_meta(v, [], {}) if k in ('before', 'after') else v for k, v in row.items()}
+                    for row in self.last_diff.get('changes', []) if '$meta' not in row.get('path', [])]}
+        return self
 
 
 class _DataLoader(yaml.SafeLoader):
@@ -64,8 +105,8 @@ def _data(text: str) -> dict[str, JsonValue]:
         raw = _yaml_data(text)
     if not isinstance(raw, dict):
         raise MvuDataError("MVU initializer needs an object")
-    values = MvuInit.model_validate({"values": raw}).values
-    check_value(values)
+    values = TypeAdapter(dict[str, JsonValue]).validate_python(raw, strict=True)
+    _check_tree(values, allow_meta=True)
     return validate_updated_values(values)
 
 
@@ -112,12 +153,20 @@ def inspect_initializers(book: dict[str, object] | None) -> MvuInit | None:
 class MvuChange(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     path: list[str] = Field(min_length=1)
-    op: Literal["set", "add"]
-    value: JsonValue
+    op: Literal['set', 'add', 'assign', 'remove']
+    value: JsonValue = None
+
+    @model_validator(mode='after')
+    def require_operand(self) -> Self:
+        if self.op != 'remove' and 'value' not in self.model_fields_set:
+            raise ValueError('MVU set, add and assign require a value')
+        return self
 
 
 def _leaves(node: dict[str, JsonValue], prefix: tuple[str, ...] = ()):
     for key, value in node.items():
+        if key == '$meta':
+            continue
         path = (*prefix, key)
         if isinstance(value, dict):
             yield from _leaves(value, path)
@@ -152,11 +201,11 @@ def is_described_value(value: JsonValue) -> TypeGuard[list[JsonValue]]:
             and not isinstance(value[0], (dict, list)))
 
 
-def scalar_target(tree: dict[str, JsonValue], path: list[str], current: JsonValue,
+def scalar_target(schema: SideSchema, path: list[str], current: JsonValue,
                   operand: JsonValue) -> tuple[list[str], JsonValue]:
-    meta = tree.get('$meta')
+    meta = schema.get(_schema_path(path[:-1]), {})
     if (is_described_value(current) and not isinstance(operand, (list, dict))
-            and not (isinstance(meta, dict) and meta.get('strictSet') is True)):
+            and meta.get('strictSet', schema.get('', {}).get('strictSet')) is not True):
         return [*path, '0'], current[0]
     return path, current
 
@@ -168,25 +217,31 @@ def _kind(value: JsonValue) -> type:
 MvuObserver = Callable[[dict[str, JsonValue], list[str], JsonValue, JsonValue], dict[str, JsonValue]]
 
 
-def apply_changes(values: dict[str, JsonValue], changes: list[MvuChange], *, observe: MvuObserver | None = None) -> dict[str, JsonValue]:
-    """Typed writes preserve the existing slot's type; collection edits use the literal or owner interface."""
+def apply_changes(values: dict[str, JsonValue], changes: list[MvuChange], *, schema: SideSchema, observe: MvuObserver | None = None) -> dict[str, JsonValue]:
+    """Apply a typed batch to an isolated candidate; never partially commit a failed operation."""
     from .mvu_patch import change_node, node_at
 
     tree = deepcopy(values)
     for change in changes:
         check_path(change.path)
         path = change.path
-        current = node_at(tree, path)
         value = change.value
-        if change.op == 'add':
-            path, current = scalar_target(tree, path, current, value)
+        parent = node_at(tree, path[:-1])
+        if change.op == 'remove':
+            tree = change_node(tree, 'remove', path, None, observe, schema=schema)
+            continue
+        if change.op == 'assign' or (change.op == 'set' and isinstance(parent, dict) and path[-1] not in parent):
+            tree = change_node(tree, 'add', path, value, observe, schema=schema)
+            continue
+        current = node_at(tree, path)
+        path, current = scalar_target(schema, path, current, value)
         if _kind(current) != _kind(value):
             raise MvuDataError('Unknown or incompatible MVU variable')
         if change.op == 'add' and isinstance(current, (int,float)) and isinstance(value, (int,float)) and not isinstance(value,bool):
             value = add_numbers(current, value)
-        elif change.op != 'set' or isinstance(current,dict):
+        elif change.op != 'set':
             raise MvuDataError('Unsupported typed MVU update')
-        tree = change_node(tree,'replace',path,value,observe)
+        tree = change_node(tree, 'replace', path, value, observe, schema=schema)
     return validate_updated_values(tree)
 
 
@@ -211,7 +266,7 @@ def add_numbers(current, delta):
     return value
 
 
-_RESERVED = frozenset({'__proto__', 'constructor', 'prototype', '$internal'})
+_RESERVED = frozenset({'__proto__', 'constructor', 'prototype', '$internal', '$meta'})
 
 
 def check_path(parts: list[str]) -> None:
@@ -220,13 +275,18 @@ def check_path(parts: list[str]) -> None:
 
 
 def check_value(value: JsonValue) -> None:
+    _check_tree(value, allow_meta=False)
+
+
+def _check_tree(value: JsonValue, *, allow_meta: bool) -> None:
     if isinstance(value, dict):
         for key, child in value.items():
-            check_path([key])
-            check_value(child)
+            if not (allow_meta and key == '$meta'):
+                check_path([key])
+            _check_tree(child, allow_meta=allow_meta)
     elif isinstance(value, list):
         for child in value:
-            check_value(child)
+            _check_tree(child, allow_meta=allow_meta)
     elif isinstance(value, float) and not isfinite(value):
         raise MvuDataError('MVU numbers must be finite')
 

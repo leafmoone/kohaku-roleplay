@@ -13,6 +13,7 @@ from .mvu import (
     MvuChange,
     MvuDataError,
     MvuObserver,
+    SideSchema,
     _json_mapping,
     apply_changes,
     check_path,
@@ -233,37 +234,37 @@ def read_update(body: str) -> list[LiteralUpdate]:
     return result
 
 
-def _apply(tree, item, observe):
+def _apply(tree, item, observe, schema):
     op, path, args = item.op, item.path, item.args
     if op == 'replace':
-        return change_node(tree, 'replace', path, args[0], observe)
+        return change_node(tree, 'replace', path, args[0], observe, schema=schema)
     if op in ("unset", "remove") and not args:
-        return change_node(tree, "remove", path, None, observe)
+        return change_node(tree, "remove", path, None, observe, schema=schema)
     if op == "set":
         check_path(path)
         parent = node_at(tree, path[:-1])
         if isinstance(parent, dict) and path[-1] not in parent:
             if len(args) == 2:
                 raise MvuDataError("Expected MVU value is absent")
-            return change_node(tree, "add", path, args[-1], observe)
+            return change_node(tree, "add", path, args[-1], observe, schema=schema)
     current = node_at(tree, path)
     if op == 'set':
-        path, current = scalar_target(tree, path, current, args[-1])
+        path, current = scalar_target(schema, path, current, args[-1])
         if len(args) == 2 and not json_equal(current, args[0]):
             raise MvuDataError("MVU update has a stale expected value")
-        return change_node(tree, "replace", path, args[-1], observe)
+        return change_node(tree, "replace", path, args[-1], observe, schema=schema)
     if op == "add":
         change = MvuChange(op='add', path=path, value=args[0])
-        return apply_changes(tree, [change], observe=observe)
+        return apply_changes(tree, [change], observe=observe, schema=schema)
     if not isinstance(current, (list, dict)):
         raise MvuDataError("Expected an MVU array or object")
     if op in ("assign", "insert") and len(args) == 1:
         if isinstance(current, list):
-            return change_node(tree, "add", [*path, "-"], args[0], observe)
+            return change_node(tree, "add", [*path, "-"], args[0], observe, schema=schema)
         if not isinstance(args[0], dict):
             raise MvuDataError("Object merge requires an object")
         for key, value in args[0].items():
-            tree = change_node(tree, "add", [*path, key], value, observe)
+            tree = change_node(tree, "add", [*path, key], value, observe, schema=schema)
         return tree
     key = args[0]
     if isinstance(current, dict):
@@ -281,8 +282,8 @@ def _apply(tree, item, observe):
     else:
         raise MvuDataError("Array position must be an integer")
     if op in ("unset", "remove"):
-        return change_node(tree, "remove", [*path, key], None, observe)
-    return change_node(tree, "add", [*path, key], args[-1], observe)
+        return change_node(tree, "remove", [*path, key], None, observe, schema=schema)
+    return change_node(tree, "add", [*path, key], args[-1], observe, schema=schema)
 
 
 MAX_UPDATE_CHARS = 16_384
@@ -296,6 +297,7 @@ def apply_literal_update(
     observe: MvuObserver | None = None,
     command_filter: CommandFilter | None = None,
     create: bool = False,
+    schema: SideSchema,
 ) -> dict[str, JsonValue]:
     if len(text) > MAX_UPDATE_CHARS or not (block := _BLOCK.fullmatch(text.strip())):
         raise MvuDataError("Expected one bounded <UpdateVariable> block")
@@ -305,12 +307,12 @@ def apply_literal_update(
             raise MvuDataError(
                 "A command-parsed listener requires literal commands, not JSON Patch"
             )
-        return apply_json_patch(values, patch[1], _LIMIT, observe=observe, create=create)
+        return apply_json_patch(values, patch[1], _LIMIT, observe=observe, create=create, schema=schema)
     commands = read_update(body)
     tree = deepcopy(values)
     if command_filter is not None:
         tree, keep = command_filter(tree, [item.command for item in commands], text)
         commands = [commands[i] for i in keep]
     for item in commands:
-        tree = _apply(tree, item, observe)
+        tree = _apply(tree, item, observe, schema)
     return validate_updated_values(tree)

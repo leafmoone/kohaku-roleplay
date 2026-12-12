@@ -49,7 +49,7 @@ from .memory_tables_session import UpdateMemoryTable
 from .mvu import MvuChange
 from .mvu_patch import json_equal
 from .mvu_settlement import settle_mvu_candidate
-from .mvu_tool import ApplyMvuUpdate, UpdateMvu
+from .mvu_tool import UpdateMvu
 from .novel import (
     ChoicePrompt,
     Outcome,
@@ -145,6 +145,8 @@ class RoleplayPlugin(BasePlugin):
         self._restore_sampling: Callable[[], None] | None = None
         self._prompt_telemetry: dict | None = None
         self._previous_head: str | None = None
+        self._turn_prompt: runtime_prompt.TurnPrompt | None = None
+        self._owner_action = ContextVar('roleplay_owner_action', default=False)
         self._note_ticket: tuple | None = None
         self._prompt_epoch = object()
         self._dice_in_flight: set[str] = set()
@@ -219,6 +221,7 @@ class RoleplayPlugin(BasePlugin):
         self._dice_in_flight.clear()
         self._prompt_telemetry = None
         self._previous_head = None
+        self._turn_prompt = None
         self._note_ticket = None
 
     def _capabilities(self):
@@ -453,6 +456,8 @@ class RoleplayPlugin(BasePlugin):
             return
         if self.mode == 'novel':
             self._watch_queued_rewrite()
+        if event.type in ('user_input', 'roleplay_opening', 'roleplay_resume'):
+            self._turn_prompt = None
         if self.mode == "tavern" and event.type == "user_input" and not (event.context or {}).get("rerun"):
             # The host journals a fresh turn before this hook. Migrate old receipts
             # through its predecessor, not through the new input being processed.
@@ -603,8 +608,8 @@ class RoleplayPlugin(BasePlugin):
                 allowed.update({'rp_roll_dice', 'rp_update_objective', 'rp_update_memory_table'})
             if record and record.get('gameplay_pack'):
                 allowed.update(pack_tools(record, context.host_agent))
-            if record and record.get("mvu") is not None:
-                allowed.update({"rp_update_mvu", "rp_apply_mvu_update"})
+            if play and play.mvu is not None and play.mvu_settle_mode == 'inline' and not play.mvu_legacy:
+                allowed.add('rp_update_mvu')
             if record and any(p.get("type") in ("inventory", "quest") for p in record.get("native_panels", [])):
                 allowed.add("rp_apply_gameplay")
             if (play and play.mvu is not None and self._script_turn_index() is not None
@@ -705,7 +710,7 @@ class RoleplayPlugin(BasePlugin):
 
     def contribute_tools(self) -> list[BaseTool]:
         if self.mode == "tavern":
-            return [SetCardState(self), UpdateMvu(self), ApplyMvuUpdate(self), PlayActions(self), RunCardScript(self), RollDice(self), UpdateObjective(self), UpdateMemoryTable(self)]
+            return [SetCardState(self), UpdateMvu(self), PlayActions(self), RunCardScript(self), RollDice(self), UpdateObjective(self), UpdateMemoryTable(self)]
         if self.novel:
             tools = [*self.novel.tools(self), RollDice(self)]
             if self.mode=='novel':tools.extend([UpdateObjective(self), UpdateMemoryTable(self)])
@@ -751,16 +756,13 @@ class RoleplayPlugin(BasePlugin):
         self.ui_emit("state", self.ui_state())
 
     async def apply_mvu_changes(self, changes: list[MvuChange]) -> bool:
-        return await self._update_mvu(changes)
-
-    async def apply_mvu_legacy(self, update: str) -> bool:
-        return await self._update_mvu(update)
-
-    async def _update_mvu(self, update: str | list[MvuChange]) -> bool:
         ticket = self.require_runtime()
         async with self._scripts.lock:
             self.require_runtime(ticket)
-            return await self._settle_mvu(update, 'tool')
+            record = self._record()
+            if not record or record.get('mvu_legacy') or record.get('mvu_settle_mode', 'inline') != 'inline':
+                raise OwnerArgumentError('MVU tool writes require inline tool settlement')
+            return await self._settle_mvu(changes, 'tool')
 
     async def _settle_mvu(self, update: str | list[MvuChange], source: str, *, still_current: Callable[[], bool] | None = None) -> bool:
         """Settle a batch and report whether the saved MVU values changed."""
@@ -914,6 +916,8 @@ class RoleplayPlugin(BasePlugin):
         if self.binding is None or self.binding.session_store is None:
             raise OwnerArgumentError("Start a persistent KT session before binding a card")
         self.binding.set_state(self.mode, value)
+        if self._owner_action.get():
+            self._turn_prompt = None
 
     def ui_state(self) -> dict[str, object]:
         return runtime_views.ui_state(self)
@@ -929,10 +933,14 @@ class RoleplayPlugin(BasePlugin):
     async def ui_call(self, action: str, args: dict[str, object], context, *,
                       prepared_worldbook: WorldbookSnapshot | None = None, prepared_preset: SessionPreset | None = None,
                       prepared_player: tuple[Player, str | None] | None = None) -> dict[str, object] | None:
-        return await runtime_actions.ui_call(
-            self, action, args, context, prepared_worldbook=prepared_worldbook,
-            prepared_preset=prepared_preset, prepared_player=prepared_player,
-        )
+        token = self._owner_action.set(True)
+        try:
+            return await runtime_actions.ui_call(
+                self, action, args, context, prepared_worldbook=prepared_worldbook,
+                prepared_preset=prepared_preset, prepared_player=prepared_player,
+            )
+        finally:
+            self._owner_action.reset(token)
 
     async def publish_opening(self, text: str, *, opening: TavernSession | None = None) -> None:
         await runtime_actions.publish_opening(self, text, opening=opening)

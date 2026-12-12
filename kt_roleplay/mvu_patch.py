@@ -9,8 +9,11 @@ from pydantic import JsonValue
 from .mvu import (
     MvuDataError,
     MvuObserver,
+    SideSchema,
     _json_mapping,
     _kind,
+    _overlay,
+    _schema_path,
     array_index,
     check_path,
     check_value,
@@ -48,7 +51,7 @@ def _ensure_parent(tree, path: list[str]):
     return tree
 
 
-def change_node(tree, op, path, value, observe, create=False):
+def change_node(tree, op, path, value, observe, create=False, *, schema: SideSchema):
     """Mutate only the caller's isolated candidate; deliver structural changes to listeners.
 
     ``create`` lets a ``replace`` establish a missing key, which is how an
@@ -71,6 +74,14 @@ def change_node(tree, op, path, value, observe, create=False):
         key = index
     elif isinstance(parent, dict):
         key = token
+        meta = schema.get(_schema_path(path[:-1]), {})
+        if op in ('add', 'replace'):
+            if key not in parent and meta.get('extensible') is False:
+                raise MvuDataError('MVU object is not extensible')
+            template = meta.get('template')
+            if isinstance(value, dict) and isinstance(template, dict):
+                value = _overlay(template, value)
+                check_value(value)
         if op != "add" and key not in parent and not (create and op == "replace"):
             raise MvuDataError("Unknown MVU variable path")
     else:
@@ -96,6 +107,7 @@ def apply_json_patch(
     *,
     observe: MvuObserver | None = None,
     create: bool = False,
+    schema: SideSchema,
 ) -> dict[str, JsonValue]:
     try:
         commands = json.loads(text, object_pairs_hook=_json_mapping)
@@ -120,5 +132,5 @@ def apply_json_patch(
         path = [
             part.replace("~1", "/").replace("~0", "~") for part in ptr[1:].split("/")
         ]
-        tree = change_node(tree, op, path, command.get("value"), observe, create=create)
+        tree = change_node(tree, op, path, command.get("value"), observe, create=create, schema=schema)
     return validate_updated_values(tree)

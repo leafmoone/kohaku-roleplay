@@ -387,6 +387,8 @@
   "cardScriptsInactiveEventsLabel": "已跳过部分事件：{events}",
   "cardScriptIssueInvalidScript": "脚本无效或超出大小限制",
   "cardScriptIssueModuleDependency": "需链接模块依赖",
+  "cardScriptIssueBuiltinMvu": "内置 MVU 已接管",
+  "cardScriptIssueBuiltinMvuHint": "变量更新由内置 MVU 引擎接管，外部脚本未执行",
   "cardScriptIssueDependencyMissing": "缺少已确认的模块依赖",
   "cardScriptIssueDependencyUnapprovedTransitive": "存在未确认的传递模块依赖",
   "cardScriptIssueDependencyDynamicImport": "不支持动态模块导入",

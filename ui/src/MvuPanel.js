@@ -4,7 +4,7 @@ import { ActionButton } from "@kohakuterrarium/ui-sdk";
 import { compareIsoTimestamps } from "./MemoryTablesPanel.js";
 import { useRoleplayText } from "./strings.js";
 
-const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype", "$internal"]);
+const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype", "$internal", "$meta"]);
 const MAX_SUFFIX_RE = /^(?:max[\s_-]+(.+)|max([A-Z0-9].*)|(.+?)[\s_-]+(?:max|maximum|cap|limit)|(.+?)(?:Max|Maximum|Cap|Limit)|(?:最大|上限)(.+)|(.+?)(?:最大值|上限|最大))$/;
 const CURR_PREFIX_RE = /^(?:(?:current|curr|cur)[\s_-]+(.+)|(?:current|curr)([A-Z].*)|(.+?)[\s_-]+(?:current|curr|cur)|(.+?)(?:Current|Curr)|(?:当前|目前|现有)(.+)|(.+?)当前值?)$/;
 
@@ -55,6 +55,10 @@ export function parseValueDescriptionTuple(value) {
   return { value: first, description: desc };
 }
 
+function stringifyMvuValue(value) {
+  return JSON.stringify(value, (key, item) => key === "$meta" ? undefined : item);
+}
+
 export function formatCompactScalar(value) {
   if (value === null) return "null";
   if (value === undefined) return "";
@@ -64,7 +68,7 @@ export function formatCompactScalar(value) {
     return trimmed.length > 72 ? `${trimmed.slice(0, 69)}...` : trimmed;
   }
   try {
-    const raw = JSON.stringify(value);
+    const raw = stringifyMvuValue(value);
     return raw.length > 72 ? `${raw.slice(0, 69)}...` : raw;
   } catch (_err) {
     return String(value);
@@ -216,9 +220,13 @@ function collectLeafItems(obj, basePath, subLabels, diffIndex, out) {
       });
       continue;
     }
-    if (isPlainObject(value) && Object.keys(value).some((k) => !RESERVED_KEYS.has(k)) && basePath.length < 6) {
-      collectLeafItems(value, path, [...subLabels, key], diffIndex, out);
-      continue;
+    if (isPlainObject(value)) {
+      const hasVariables = Object.keys(value).some((k) => !RESERVED_KEYS.has(k));
+      if (!hasVariables && Object.hasOwn(value, "$meta")) continue;
+      if (hasVariables && basePath.length < 6) {
+        collectLeafItems(value, path, [...subLabels, key], diffIndex, out);
+        continue;
+      }
     }
     const tuple = parseValueDescriptionTuple(value);
     const kind = tuple ? "tuple" : Array.isArray(value) || isPlainObject(value) ? "json" : typeof value === "boolean" ? "boolean" : "scalar";
@@ -304,7 +312,10 @@ export const MvuPanel = {
     const feedback = ref("");
     let loadSeq = 0;
 
-    const options = computed(() => (Array.isArray(props.mvu?.options) ? props.mvu.options : []));
+    const options = computed(() => {
+      const rows = Array.isArray(props.mvu?.options) ? props.mvu.options : [];
+      return rows.filter(({ id }) => !decodeJsonPointerPath(id).includes("$meta"));
+    });
     const selected = computed(() => new Set(Array.isArray(props.mvu?.selected) ? props.mvu.selected : []));
     const savedSelection = computed(() => acknowledged.value ?? selected.value);
     const checked = computed(() => {
@@ -478,7 +489,7 @@ export const MvuPanel = {
       editingPathKey.value = item.pathKey;
       editDraftDesc.value = item.kind === "tuple" ? item.description : "";
       editDraftMax.value = item.kind === "meter" ? String(item.maxValue) : "";
-      editDraftValue.value = item.kind === "meter" ? String(item.currentValue) : item.kind === "json" ? JSON.stringify(item.value) : item.value === null ? "null" : String(item.value ?? "");
+      editDraftValue.value = item.kind === "meter" ? String(item.currentValue) : item.kind === "json" ? stringifyMvuValue(item.value) : item.value === null ? "null" : String(item.value ?? "");
     }
 
     function cancelEdit() {

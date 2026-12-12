@@ -91,10 +91,10 @@ def _appended_rows(buttons: list[ScriptButton], proposals: object) -> list[Scrip
 
 
 def run_mvu_update(scripts: list[CardScript], values: dict[str, JsonValue], update,
-                   appended: dict[str, list[ScriptButton]]) -> tuple[dict[str, JsonValue], dict[str, list[str]], dict[str, list[ScriptButton]], list[str]]:
+                   appended: dict[str, list[ScriptButton]], schema: dict, create: bool) -> tuple[dict[str, JsonValue], dict[str, list[str]], dict[str, list[ScriptButton]], list[str]]:
     current = {s.id: effective_buttons(s, appended.get(s.id, [])) for s in scripts}
     bundle = [{'id': s.id, 'code': s.content, 'buttons': _button_rows(current[s.id])} for s in scripts]
-    result = _worker_result({'scripts': bundle, 'values': values, 'update': update}, mvu=True)
+    result = _worker_result({'scripts': bundle, 'values': values, 'update': update, 'schema': schema, 'create': create}, mvu=True)
     if not isinstance(result.get('values'), dict):
         raise CardScriptError('Invalid response from MVU worker')
     inactive = result.get('inactive')

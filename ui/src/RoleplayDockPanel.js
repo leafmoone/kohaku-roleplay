@@ -59,6 +59,7 @@ import { useRoleplayText } from "./strings.js";
 const CARD_SCRIPT_ISSUE_KEYS = {
   invalid_script: "cardScriptIssueInvalidScript",
   module_dependency: "cardScriptIssueModuleDependency",
+  builtin_mvu: "cardScriptIssueBuiltinMvu",
   dependency_missing: "cardScriptIssueDependencyMissing",
   dependency_unapproved_transitive: "cardScriptIssueDependencyUnapprovedTransitive",
   dependency_dynamic_import: "cardScriptIssueDependencyDynamicImport",
@@ -3723,6 +3724,8 @@ export const RoleplayDockPanel = {
                     <span
                       v-if="script.issue"
                       class="ktrp-chip"
+                      :class="{ 'ktrp-chip--info': script.issue === 'builtin_mvu' }"
+                      :title="script.issue === 'builtin_mvu' ? t('cardScriptIssueBuiltinMvuHint') : null"
                       :data-testid="'kt-rp-card-script-issue-' + script.id"
                     >
                       {{ cardScriptIssueLabel(script.issue) }}

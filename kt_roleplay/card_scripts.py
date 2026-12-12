@@ -1,11 +1,10 @@
 """Describe the two Tavern Helper declarations; importing a card does not run them."""
 
 import re
-from functools import lru_cache
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .script_dependencies import scan_modules
+from .script_dependencies import inspect_modules
 
 _MAX_CODE_BYTES = 64 * 1024
 _MAX_SCRIPTS = 12
@@ -17,11 +16,6 @@ class ScriptButton(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
     name: str = Field(min_length=1, max_length=80)
     visible: bool
-
-
-@lru_cache(maxsize=32)
-def _requires_module(code: str) -> bool:
-    return ('import' in code or 'export' in code) and bool(scan_modules(code)[0])
 
 
 class CardScript(BaseModel):
@@ -43,12 +37,16 @@ class CardScript(BaseModel):
         if raw.get('module') is True:
             return {**{k: v for k, v in raw.items() if k != 'module'}, 'content': '', 'issue': 'dependency_missing'}
         data = {k: v for k, v in raw.items() if k != 'module'}
-        if isinstance(code := data.get('content'), str) and _requires_module(code):
+        code = data.get('content')
+        if isinstance(code, str) and ('import' in code or 'export' in code) and inspect_modules(code)[0]:
             data['issue'] = 'dependency_missing'
         return data
 
-    def view(self) -> dict[str, object]:
+    def view(self, uses_mvu: bool) -> dict[str, object]:
         view = self.model_dump(exclude={'content', 'buttons_enabled'})
+        # This describes protocol support, never execution of the imported script.
+        if uses_mvu and self.issue == 'dependency_missing' and self.content and inspect_modules(self.content)[2]:
+            view['issue'] = 'builtin_mvu'
         if not self.buttons_enabled:
             view['buttons'] = []
         return view

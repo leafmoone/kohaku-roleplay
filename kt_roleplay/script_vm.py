@@ -197,7 +197,7 @@ def execute(payload: dict) -> dict:
 
 
 _LORE_RENDER = r"""
-async (program, wire, player) => {
+async (program, wire, player, locals) => {
     const parse = JSON.parse, own = Object.hasOwn;
     const values = parse(wire);
     const playerKey = own(values, '<user>') ? '<user>' : player;
@@ -221,8 +221,9 @@ async (program, wire, player) => {
     const result = [];
     await program(text => {
         if (text != null) result.push(String(text));
-    }, getvar, _, playerKey);
-    return result.join('');
+    }, getvar, _, playerKey, (key, value) => { locals[key] = value; },
+       (key, fallback) => own(locals, key) ? locals[key] : fallback);
+    return JSON.stringify([result.join(''), locals]);
 }
 """
 
@@ -232,17 +233,23 @@ def _render_lore(payload: dict):
 
     wire = json.dumps(json.dumps(payload['values'], allow_nan=False))
     player = json.dumps(payload['player'])
+    local_vars = '{}'
     for program in payload['programs']:
         try:
             context = _sandbox_context()
             context.eval('const $ktRender = (' + _LORE_RENDER + '); let $ktRendered;')
             deadline = perf_counter() + 0.05
             context.eval('$ktRender((' + program + '),' + wire + ',' + player
-                         + ').then(text => { $ktRendered = text; }, () => {});')
+                         + ',Object.assign(Object.create(null), JSON.parse(' + json.dumps(local_vars) + ')))' + '.then(text => { $ktRendered = text; }, () => {});')
             while perf_counter() < deadline and context.execute_pending_job():
                 pass
             text = context.eval('$ktRendered')
-            yield text if isinstance(text, str) else None
+            if isinstance(text, str):
+                body, locals_after = json.loads(text)
+                local_vars = json.dumps(locals_after, ensure_ascii=True)
+                yield body
+            else:
+                yield None
         except (quickjs.JSException, UnicodeError):
             yield None
 

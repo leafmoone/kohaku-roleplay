@@ -387,6 +387,8 @@
   "cardScriptsInactiveEventsLabel": "Skipped events: {events}",
   "cardScriptIssueInvalidScript": "Invalid or oversized script",
   "cardScriptIssueModuleDependency": "Requires module linking",
+  "cardScriptIssueBuiltinMvu": "Handled by built-in MVU",
+  "cardScriptIssueBuiltinMvuHint": "Variable updates are handled by the built-in MVU engine; external script is not executed.",
   "cardScriptIssueDependencyMissing": "Missing module dependency",
   "cardScriptIssueDependencyUnapprovedTransitive": "Unapproved transitive module dependency",
   "cardScriptIssueDependencyDynamicImport": "Dynamic imports are not supported",

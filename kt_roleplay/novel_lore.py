@@ -28,7 +28,7 @@ async def novel_lore(
     if not books:
         return []
     history = [
-        text(row) for row in messages if row.get("role") in ("user", "assistant")
+        body for row in messages if row.get('role') in ('user', 'assistant') and (body := text(row)).strip()
     ]
     player = Player(name=settings.playerName)
     narrator = settings.narrator
@@ -74,7 +74,7 @@ async def novel_lore(
             history,
             rendered_cost,
             remaining,
-            regex_budget=regex_budget, lore_context=ctx,
+            regex_budget=regex_budget, lore_context=ctx, render_dynamic=None,
             rendered_templates=rendered,
             trace=trace.entries if trace is not None else None,
             source=row.name,

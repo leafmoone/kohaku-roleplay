@@ -84,7 +84,9 @@ def tavern_outlets(card: CardFields) -> frozenset[str]:
 
 
 def is_static_constant_entry(entry: LoreEntry) -> bool:
-    return (entry.enabled and entry.constant and not entry.content_template and not entry.delay_messages
+    from .st_macros import reads_lore_variable
+
+    return (not reads_lore_variable(entry.content) and entry.enabled and entry.constant and not entry.content_template and not entry.delay_messages
             and not entry.delay_until_recursion and not entry.cooldown_messages and not entry.sticky_messages
             and not entry.triggers and entry.probability == 100 and not entry.group and entry.position != "at_depth")
 

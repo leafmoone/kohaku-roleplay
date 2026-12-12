@@ -7,6 +7,7 @@ from .cards import CARD_EXTENSION_NOTICE, OLD_EXTENSION_NOTICES
 from .charx import CardMedia, read_charx_image
 from .errors import CardError
 from .library import get_card, list_cards, original_card
+from .mvu import inspect_initializers
 from .tavern_artifacts import inspect_tavern_artifacts
 
 
@@ -26,13 +27,14 @@ def card_detail(directory: Path, key: str) -> dict:
     warnings = list(dict.fromkeys(
         CARD_EXTENSION_NOTICE if notice in OLD_EXTENSION_NOTICES else notice for notice in card.warnings
     ))
+    uses_mvu = bool(card.scripts) and inspect_initializers(card.book) is not None
     return {"id": key, "version": card.version, "fields": card.fields.model_dump(), "warnings": warnings,
             "gameplayPack": card.gameplay_pack.model_dump(exclude={'settings'}) if card.gameplay_pack else None,
             'webPanel': {'title': card.web_panel.title} if card.web_panel else None,
             'tavernArtifacts': inspect_tavern_artifacts(card.book),
             "hasPortrait": card.portrait is not None, "hasWorldbook": book is not None, "bookSummary": summary,
             "sourceFormat": card.source_format, "media": media_summary(card.media), "mediaIssues": card.media_issues,
-            "cardScripts": [item.view() for item in card.scripts]}
+            "cardScripts": [item.view(uses_mvu) for item in card.scripts]}
 
 
 def media_summary(assets: list[CardMedia]) -> list[dict[str, str]]:

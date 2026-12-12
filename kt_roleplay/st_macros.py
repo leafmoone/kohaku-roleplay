@@ -138,14 +138,35 @@ def _clock(fmt: str) -> _Resolve:
 MACROS: dict[str, _Resolve] = {
     **{name: _field(name) for name in _FIELDS},
     'getvar': _variable,
+    'get_message_variable': _variable,
     'random': lambda c, args, i: choice(args) if args else '',
     'pick': lambda c, args, i: args[i % len(args)] if args else '',
     'roll': _roll,
     'time': _clock('%H:%M'), 'date': _clock('%B %d, %Y'), 'weekday': _clock('%A'),
     'isotime': _clock('%H:%M:%S'), 'isodate': _clock('%Y-%m-%d'),
 }
-_VOLATILE = {'getvar', 'random', 'roll', 'time', 'date', 'weekday', 'isotime', 'isodate', *_FIELDS[-3:]}
+_VOLATILE = {'get_message_variable', 'getvar', 'random', 'roll', 'time', 'date', 'weekday', 'isotime', 'isodate', *_FIELDS[-3:]}
 _SPECIAL = {'//', 'trim'}
+
+
+_LORE_VARIABLE = re.compile(r'\{\{\s*(?:get_message_variable|getvar)::([^{}]+?)\s*\}\}', re.IGNORECASE)
+
+
+def reads_lore_variable(text: str) -> bool:
+    return _LORE_VARIABLE.search(text) is not None
+
+
+def render_lore_variables(text: str, context: MacroContext) -> tuple[str, bool]:
+    injected = False
+
+    def substitute(match: re.Match[str]) -> str:
+        nonlocal injected
+        key = match[1].strip()
+        injected |= key == 'stat_data'
+        return _variable(context, [key], 0)
+
+    return_text = _LORE_VARIABLE.sub(substitute, text)
+    return return_text, injected
 
 
 def _known(part: _Macro) -> bool:

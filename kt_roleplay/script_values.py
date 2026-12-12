@@ -36,4 +36,4 @@ def validated_script_values(values: dict[str, JsonValue], proposed: JsonValue) -
 
     assert_js_numbers(proposed)
     gather(values, proposed, [])
-    return apply_changes(values, changes) if changes else values
+    return apply_changes(values, changes, schema={}) if changes else values

@@ -64,25 +64,35 @@ def mvu_summary(play):
     }
 
 
+def _cost(s):
+    return estimate_message_tokens(UserMessage(s)) if s else 0
+
+
+def _message_cost(m, text):
+    return _cost(text(m)) + (_cost(json.dumps(m['tool_calls'], ensure_ascii=False)) if m.get('tool_calls') else 0)
+
+
+def append_tool_usage(detail, extra, text):
+    delta = sum(_message_cost(m, text) for m in extra)
+    breakdown = detail['breakdown']
+    return {**detail, 'at': datetime.now(UTC).isoformat(), 'totalTokens': detail['totalTokens'] + delta,
+            'kvCache': {**detail['kvCache'], 'status': 'stable'},
+            'breakdown': {**breakdown, 'history': breakdown['history'] + delta}}
+
+
 def snapshot(mode, head, previous, messages, lore, mvu, segments, text, *, preset_info=None, isolation=None, capabilities=None, compiled=None):
-    def cost(s):
-        return estimate_message_tokens(UserMessage(s)) if s else 0
-
-    def message_cost(m):
-        return cost(text(m)) + (cost(json.dumps(m['tool_calls'], ensure_ascii=False)) if m.get('tool_calls') else 0)
-
-    history = sum(message_cost(m) for m in messages)
+    history = sum(_message_cost(m, text) for m in messages)
     breakdown = {
-        "staticHead": sum(message_cost(m) for m in compiled.prefix) if compiled else cost(head),
+        "staticHead": sum(_message_cost(m, text) for m in compiled.prefix) if compiled else _cost(head),
         "history": history,
         "presetTail": 0,
         "presetDepth": 0,
-        **{key: cost(value) for key, value in segments.items()},
+        **{key: _cost(value) for key, value in segments.items()},
     }
     return {
         "at": datetime.now(UTC).isoformat(),
         "mode": mode,
-        "totalTokens": sum(message_cost(m) for m in compiled.messages) if compiled else sum(breakdown.values()),
+        "totalTokens": sum(_message_cost(m, text) for m in compiled.messages) if compiled else sum(breakdown.values()),
         "breakdown": breakdown,
         "kvCache": {
             "status": "first"

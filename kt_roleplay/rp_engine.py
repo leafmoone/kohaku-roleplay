@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 
 PresentationStyle = Literal['prose', 'interactive', 'game']
 
-# SillyTavern framework scaffolding markers (catgodml) that imported presets carry as literal text.
-_CATGODML_MARKERS = re.compile(r'<<<\|catgodml\|.*?>>>')
+# Strip scaffolding from authored templates, never from interpolated history or player input.
+_CATGODML_MARKERS = re.compile(r'<<<\|catgodml\|(?:(?!>>>|<<<\|)[^\r\n])*>>>')
 
 
 def display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> list[PromptRegexRule]:
@@ -44,6 +44,13 @@ def display_rules(card: list[PromptRegexRule], preset: SessionPreset | None) -> 
 
 def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
     return enabled and style != 'prose'
+
+
+def tavern_presentation_guidance(style: PresentationStyle, widget: bool) -> str:
+    text = render_presentation_guidance(style)
+    if widget and style != 'prose':
+        text += ' The status card appears automatically after your reply. Do not invoke show_card just to redraw status; choices and events are fine.'
+    return text
 
 
 def render_presentation_guidance(style: PresentationStyle) -> str:
@@ -500,9 +507,10 @@ def compile_rp_messages(
         if preset
         else ()
     ):
-        text, volatile, variables = render_template(block.content, context, block.order, variables)
+        template = _CATGODML_MARKERS.sub('', block.content)
+        text, volatile, variables = render_template(template, context, block.order, variables)
         volatile_head |= block.slot == 'head' and volatile
-        text = _CATGODML_MARKERS.sub('', text).strip()
+        text = text.strip()
         if not text:
             continue
         role = "user"
@@ -632,7 +640,8 @@ def compile_rp_messages(
         else:
             compiled[-1] = {**compiled[-1], "role": "user"}
     if preset and preset.prefill and can_prefill:
-        text, _, _ = render_template(preset.prefill, context, len(preset.blocks), variables)
+        template = _CATGODML_MARKERS.sub('', preset.prefill)
+        text, _, _ = render_template(template, context, len(preset.blocks), variables)
         if text.strip():
             explicit_prefill = text
             if trailing:
