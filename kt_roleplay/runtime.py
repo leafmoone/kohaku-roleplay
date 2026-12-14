@@ -92,6 +92,7 @@ from .tavern_state import (
     effective_tavern_state_fields,
     normalize_saved_tavern_record,
 )
+from .tool_base import DirectTool, antigravity_tool
 
 # Keep the owner request models importable from their original module.
 Attach = runtime_views.Attach
@@ -339,6 +340,12 @@ class RoleplayPlugin(BasePlugin):
                     if 'extra_body' in overrides:
                         overrides['extra_body'] = {**kwargs.get('extra_body', {}), **overrides['extra_body']}
                     kwargs.update(overrides)
+                if (kwargs.get('tools') and self._runtime_active and self.binding is context
+                        and context.controller is controller and detect_provider_capabilities(controller.llm).tier == 'antigravity'):
+                    kwargs['tools'] = [
+                        antigravity_tool(tool) if isinstance(controller.registry.get_tool(tool.name), DirectTool) else tool
+                        for tool in kwargs['tools']
+                    ]
                 return original_chat(messages, **kwargs)
             vars(chat)['_rp_original_chat'] = original_chat
             controller._chat_with_recovery = self._guarded_chat = chat
