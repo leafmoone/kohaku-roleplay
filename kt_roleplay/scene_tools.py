@@ -266,7 +266,8 @@ class CommitScene(SceneTool):
     tool_description = ('Commit directly when no proposals are needed, or adjudicate once all reports are in. Pass scene as an integer and outcome as an '
                    'object containing {"prose": "..."}, not the prose string itself. Include changed '
                    'facts, memory_updates, sheet_updates, visible_status or card_updates in outcome when applicable. '
-                   'When story choices are enabled, provide optional outcome.choices as ' + CHOICE_SHAPE + '. '
+                   'When story choices are enabled and the reader can direct the next scene, include outcome.choices as '
+                   f'{CHOICE_SHAPE} with the six options specified in Presentation. '
                    'Keep outcome.prose pure narrative without choice fences or character-private information.')
     arguments = Commit
 

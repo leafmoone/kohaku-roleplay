@@ -25,7 +25,7 @@ from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
 from .memory_tables import memory_tables_tail
-from .novel import CHOICE_SHAPE, split_choices, story_chapters
+from .novel import CHOICE_DIRECTIONS, CHOICE_SHAPE, split_choices, story_chapters
 from .novel_lore import novel_lore
 from .novel_media import media_pool
 from .novel_revision import active_revision
@@ -107,10 +107,9 @@ def tavern_choices_guidance(play: TavernSession, context: PluginContext) -> str:
         return 'Do not emit a kt_roleplay.choices fence.'
     return ("At the end of each completed narrative reply where the player can act next (not during tool-only steps), "
             f"append one closed ```kt_roleplay.choices JSON fence in the scene's language: {CHOICE_SHAPE}. "
-            "Offer 6 genuinely distinct directions with a short tag, concise label and one-line summary: "
-            "4 story-driven choices, 1 bold/daring choice, and 1 sensual/erotic adult choice (consenting adults only). "
+            f"{CHOICE_DIRECTIONS} "
             "In text, use a concrete action or speech from {{user}}'s perspective, never a slash command. "
-            "Do not choose or act for {{user}} in the prose. Free text remains available. Do not repeat these choices in widgets.")
+            "Do not choose or act for {{user}} in the prose. Free text remains available.")
 
 
 @dataclass(frozen=True)

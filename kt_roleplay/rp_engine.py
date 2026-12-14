@@ -49,7 +49,7 @@ def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
 def tavern_presentation_guidance(style: PresentationStyle, widget: bool) -> str:
     text = render_presentation_guidance(style)
     if widget and style != 'prose':
-        text += ' The status card appears automatically after your reply. Do not invoke show_card just to redraw status; choices and events are fine.'
+        text += ' The status card appears automatically after your reply. Do not invoke show_card just to redraw status.'
     return text
 
 
@@ -58,8 +58,9 @@ def render_presentation_guidance(style: PresentationStyle) -> str:
         'prose': ('Write immersive narrative prose only. Do not proactively invoke show_card, ask_user, or show_app, '
                   'and do not emit <ui> blocks or choice fences.'),
         'interactive': ('Lead with story prose. Use ask_user only when concrete player input is needed. Use show_card or <ui> '
-                        'when structured choices or status genuinely improve clarity; never repeat options across widgets.'),
-        'game': ('Enhance RPG gameplay with show_card for checks, choices and events; use <ui> for status, inventory and charts. '
+                        'for in-scene interactions or status, not for automatic story branches.'),
+        'game': ('Enhance RPG gameplay with show_card for checks and events, not for automatic story branches; '
+                 'use <ui> for status, inventory and charts. '
                  'Use show_app when a full interactive board or panel fits. Fall back to prose when a renderer is unavailable; '
                  'never repeat options across widgets.'),
     }[style]

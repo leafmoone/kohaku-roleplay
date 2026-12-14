@@ -17,6 +17,15 @@ PlayerMode = Literal["protagonist", "director"]
 PLAYER = "__player__"
 CHOICE_FENCE = re.compile(r"(?:^|\n)```kt_roleplay\.choices[^\S\n]*\n((?:(?!\n```).)*)\n```[^\S\n]*\s*\Z", re.DOTALL)
 CHOICE_SHAPE = '{"prompt":"…","options":[{"tag":"…","label":"…","summary":"…","text":"…"}]}'
+CHOICE_DIRECTIONS = (
+    'Give exactly 6 distinct options in order: 1–4 advance the plot in different ways, 5 takes a bold risk, '
+    '6 proposes starting or continuing sexual intimacy between consenting adults. '
+    'For that adult option use the exact tag "R18" in every language. Make the intent clear in both the visible '
+    'summary and the text sent on selection, not just a flirt or a kiss. If the participants are not established '
+    'as consenting adults or the player has ruled this out, use another plot option without the R18 tag instead. '
+    'Each option needs a short tag, concise label, one-line summary and standalone text. Only text is sent. '
+    'Do not enact any option in the prose or present these choices through other widgets.'
+)
 
 
 class StoryModel(BaseModel):
