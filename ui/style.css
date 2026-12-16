@@ -503,6 +503,22 @@
   overflow-wrap: anywhere;
 }
 
+.ktrp-branch-preview.is-full-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.ktrp-branch-send-text {
+  margin: 0;
+  padding-left: 0.45rem;
+  border-left: 2px solid var(--ktrp-reader-border, var(--color-border));
+  color: var(--ktrp-reader-text, var(--color-text));
+  font-size: var(--kt-fs-xs, 0.8125rem);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .ktrp-branch-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2990,6 +3006,11 @@ html.dark .ktrp-role-badge.is-user {
 
 html.dark .ktrp-role-badge.is-assistant {
   color: var(--kt-color-taaffeite-light, #e0a7e0);
+}
+
+.ktrp-role-badge.is-omitted {
+  border-style: dashed;
+  opacity: 0.75;
 }
 
 .ktrp-rp-status-bar {

@@ -3223,13 +3223,26 @@ export const NovelReaderView = {
                     <span v-if="opt.tag" class="ktrp-branch-tag">{{ opt.tag }}</span>
                     <strong class="ktrp-branch-label">{{ opt.label }}</strong>
                   </div>
-                  <p v-if="choicePreviewText(opt)" class="ktrp-branch-preview">
+                  <p
+                    v-if="choicePreviewText(opt)"
+                    class="ktrp-branch-preview"
+                    :class="{ 'is-full-text': !opt.summary || opt.summary === opt.text }"
+                  >
                     {{ choicePreviewText(opt) }}
+                  </p>
+                  <p
+                    v-if="opt.summary && opt.text && opt.text !== opt.summary && opt.text !== opt.label"
+                    class="ktrp-branch-send-text"
+                    data-testid="kt-rp-reader-choice-text"
+                    :data-choice-index="idx"
+                  >
+                    {{ opt.text }}
                   </p>
                   <div class="ktrp-branch-actions">
                     <ActionButton
                       size="sm"
                       :disabled="sendingInput || composerLocked || !runtimeActive"
+                      :title="opt.text"
                       data-testid="kt-rp-reader-choice-btn"
                       :data-choice-index="idx"
                       @click="chooseOption(opt)"

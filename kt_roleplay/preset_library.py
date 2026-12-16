@@ -8,6 +8,7 @@ from uuid import uuid4
 from .errors import CardError
 from .library import CardNotFound, _open
 from .presets import (
+    BUILTIN_VERSIONS,
     PresetDocument,
     PresetSummary,
     PromptRegexRule,
@@ -121,5 +122,19 @@ def default_preset_for_card(directory: Path, card_id: str) -> str | None:
 
 def preset_for_session(directory: Path, key: str, revision: int = 1) -> SessionPreset:
     doc, _ = _document(directory, key)
-    return SessionPreset(presetId=key, revision=revision, defaultEnabled={b.id: b.enabled for b in doc.blocks},
+    return SessionPreset(presetId=key, revision=revision, builtinVersion=BUILTIN_VERSIONS.get(key),
+                         defaultEnabled={b.id: b.enabled for b in doc.blocks},
                          **doc.model_dump(exclude={'schemaVersion', 'description'}))
+
+
+def upgrade_builtin(current: SessionPreset, fresh: SessionPreset) -> SessionPreset:
+    """Carry choices, never old prompt text or a system-role grant, into the new snapshot."""
+    if current.presetId != fresh.presetId or fresh.builtinVersion is None or (current.builtinVersion or 1) >= fresh.builtinVersion:
+        raise CardError('No newer version of the bound built-in preset is available')
+    previous = {(b.groupId, b.id): b.enabled for b in current.blocks}
+    single = {g.id for g in fresh.groups if g.selectionMode == 'single'}
+    keep = {b.groupId for b in fresh.blocks if b.groupId in single and previous.get((b.groupId, b.id))}
+    blocks = [b.model_copy(update={'enabled': previous.get((b.groupId, b.id), b.enabled and b.groupId not in keep)})
+              for b in fresh.blocks]
+    options = current.runtimeOptions.model_copy(update={'allowSystemRole': False})
+    return fresh.model_copy(update={'blocks': blocks, 'runtimeOptions': options})

@@ -982,5 +982,8 @@
   "defaultStatusFieldsToggleHint": "自动跟踪时间、地点、在场、心情与好感。",
   "defaultStatusFieldsAutoHint": "已自动跟踪时间、地点、在场、心情与好感",
   "tavernGuestContextPlaceholder": "出场背景（可选，如：路过走廊打招呼）",
-  "tavernGuestArrivingBadge": "待出场"
+  "tavernGuestArrivingBadge": "待出场",
+  "presetUpgradeKeepSelectionsBtn": "更新内置预设（保留选择）",
+  "presetUpdateAvailableHint": "内置预设可升级（v{current} → v{latest}）",
+  "telemetryPresetPlacementsTitle": "上次请求·预设明细"
 }

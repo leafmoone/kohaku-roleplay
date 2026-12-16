@@ -1031,6 +1031,9 @@ const EN_FALLBACK = {
   defaultStatusFieldsAutoHint: "Auto-tracking time, location, present cast, mood, and affinity.",
   tavernGuestContextPlaceholder: "Entrance note (optional, e.g. knocks on the door)",
   tavernGuestArrivingBadge: "Arriving",
+  presetUpgradeKeepSelectionsBtn: "Update built-in preset (keep selections)",
+  presetUpdateAvailableHint: "Built-in update available (v{current} → v{latest})",
+  telemetryPresetPlacementsTitle: "Last request · preset details",
 };
 
 export function isChineseLocale(localeValue) {

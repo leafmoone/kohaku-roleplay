@@ -53,6 +53,7 @@ from .preset_library import (
     default_preset_for_card,
     list_presets,
     preset_for_session,
+    upgrade_builtin,
 )
 from .presets import (
     BindSessionPreset,
@@ -197,6 +198,10 @@ def change_preset(plugin: RoleplayPlugin, action: str, args: dict[str, object]) 
     next_revision = revision + 1
     if isinstance(request, BindSessionPreset):
         updated = preset_for_session(library_dir(), request.presetId, next_revision) if request.presetId else None
+        if request.keepSelections:
+            if current is None or updated is None:
+                raise OwnerArgumentError('Select the currently bound built-in preset to update it')
+            updated = upgrade_builtin(current, updated)
     elif current is None:
         raise OwnerArgumentError('Bind a session preset first')
     elif isinstance(request, UpdatePresetRuntimeOptions):

@@ -145,7 +145,7 @@ export const PresetControls = {
     const t = useRoleplayText();
 
     const expanded = ref(Boolean(props.compact));
-    const activeSlot = ref("tail");
+    const activeSlot = ref("head");
     const showIsolationPlugins = ref(false);
     const libraryPresets = ref([]);
     const libraryLoaded = ref(false);
@@ -281,14 +281,21 @@ export const PresetControls = {
     );
     const canToggleSquash = computed(() => Boolean(normalizedPreset.value));
     const isBuiltInPreset = computed(() => {
-      const pid = normalizedPreset.value?.presetId || "";
+      const current = normalizedPreset.value;
+      const pid = current?.presetId || "";
       if (!pid) return false;
-      if (pid === "__builtin_immersive__" || pid === "__builtin_roleplay_free__") {
+      if (
+        current.builtinVersion !== null ||
+        pid === "__builtin_immersive__" ||
+        pid === "__builtin_roleplay_free__" ||
+        pid === "__builtin_r18__"
+      ) {
         return true;
       }
       const match = libraryPresets.value.find((item) => item && item.id === pid);
       return Boolean(match && match.builtIn);
     });
+    const canUpgradeBuiltIn = computed(() => normalizedPreset.value?.updateAvailable === true);
     const hasSystemBlocks = computed(() =>
       Boolean(
         normalizedPreset.value?.blocks.some((blk) => blk.sourceRole === "system"),
@@ -332,10 +339,15 @@ export const PresetControls = {
     });
 
     watch(
-      () => normalizedPreset.value?.presetId || "",
-      (nextId, prevId) => {
-        if (nextId === prevId) return;
-        if (tailTotalCount.value > 0) {
+      () => [
+        normalizedPreset.value?.presetId || "",
+        normalizedPreset.value?.builtinVersion ?? null,
+      ],
+      ([nextId, nextVersion], prev = []) => {
+        if (nextId === prev[0] && nextVersion === prev[1]) return;
+        if (nextVersion !== null && nextVersion >= 2 && headTotalCount.value > 0) {
+          activeSlot.value = "head";
+        } else if (tailTotalCount.value > 0) {
           activeSlot.value = "tail";
         } else if (depthTotalCount.value > 0) {
           activeSlot.value = "at_depth";
@@ -419,24 +431,17 @@ export const PresetControls = {
       }
     }
 
-    async function onSelectPresetChange(event) {
-      const target = event?.target;
-      const rawValue = target ? String(target.value || "") : "";
-      const nextPresetId = rawValue ? rawValue : null;
-      if (props.disabled || mutating.value) {
-        if (target) target.value = selectedPresetIdValue.value;
-        return;
-      }
-      if ((nextPresetId || "") === selectedPresetIdValue.value) {
-        return;
-      }
+    async function bindPreset(presetId, keepSelections, target) {
+      if (unmounted || props.disabled || mutating.value) return;
       mutating.value = true;
       actionError.value = "";
       try {
-        await props.callAction("bind_session_preset", {
-          presetId: nextPresetId,
+        const payload = {
+          presetId,
           expectedRevision: effectiveRevision.value,
-        });
+        };
+        if (keepSelections) payload.keepSelections = true;
+        await props.callAction("bind_session_preset", payload);
       } catch (err) {
         if (!unmounted) {
           actionError.value = err?.message || String(err);
@@ -451,6 +456,26 @@ export const PresetControls = {
           }
         }
       }
+    }
+
+    async function onSelectPresetChange(event) {
+      const target = event?.target;
+      const rawValue = target ? String(target.value || "") : "";
+      const nextPresetId = rawValue ? rawValue : null;
+      if (props.disabled || mutating.value) {
+        if (target) target.value = selectedPresetIdValue.value;
+        return;
+      }
+      if ((nextPresetId || "") === selectedPresetIdValue.value) {
+        return;
+      }
+      await bindPreset(nextPresetId, false, target);
+    }
+
+    async function upgradeBuiltInPreset() {
+      const current = normalizedPreset.value;
+      if (!current?.presetId || current.updateAvailable !== true) return;
+      await bindPreset(current.presetId, true, null);
     }
 
     async function toggleBlock(block) {
@@ -572,6 +597,7 @@ export const PresetControls = {
       canTogglePrefill,
       canToggleSquash,
       isBuiltInPreset,
+      canUpgradeBuiltIn,
       hasSystemBlocks,
       isPureTavernZeroTool,
       canToggleSystemRole,
@@ -586,6 +612,7 @@ export const PresetControls = {
       toggleExpanded,
       openPresetLibraryTab,
       onSelectPresetChange,
+      upgradeBuiltInPreset,
       toggleBlock,
       resetPresetBlocks,
       toggleRuntimeOption,
@@ -723,17 +750,49 @@ export const PresetControls = {
         </ul>
       </div>
 
-      <div v-if="expanded" class="ktrp-preset-controls-body" data-testid="kt-rp-preset-body">
-        <div
-          v-if="actionError"
-          class="ktrp-banner ktrp-banner--error"
-          role="alert"
-          data-testid="kt-rp-preset-error"
-        >
-          <span>{{ actionError }}</span>
-          <ActionButton size="sm" @click="actionError = ''">{{ t('dismissBtn') }}</ActionButton>
+      <div
+        v-if="canUpgradeBuiltIn"
+        class="ktrp-rp-status-bar"
+        data-testid="kt-rp-preset-update-bar"
+        data-test="preset-update-bar"
+      >
+        <div class="ktrp-row-between">
+          <span
+            v-if="normalizedPreset.builtinVersion && normalizedPreset.latestVersion"
+            class="ktrp-chip ktrp-kv-pill is-warn"
+            data-testid="kt-rp-preset-version-badge"
+          >
+            {{
+              t('presetUpdateAvailableHint', {
+                current: normalizedPreset.builtinVersion,
+                latest: normalizedPreset.latestVersion,
+              })
+            }}
+          </span>
+          <ActionButton
+            size="sm"
+            variant="primary"
+            :disabled="disabled || mutating"
+            data-testid="kt-rp-preset-upgrade-btn"
+            data-test="preset-upgrade-btn"
+            @click="upgradeBuiltInPreset"
+          >
+            {{ t('presetUpgradeKeepSelectionsBtn') }}
+          </ActionButton>
         </div>
+      </div>
 
+      <div
+        v-if="actionError"
+        class="ktrp-banner ktrp-banner--error"
+        role="alert"
+        data-testid="kt-rp-preset-error"
+      >
+        <span>{{ actionError }}</span>
+        <ActionButton size="sm" @click="actionError = ''">{{ t('dismissBtn') }}</ActionButton>
+      </div>
+
+      <div v-if="expanded" class="ktrp-preset-controls-body" data-testid="kt-rp-preset-body">
         <div class="ktrp-preset-toolbar">
           <select
             class="ktrp-select ktrp-preset-select"

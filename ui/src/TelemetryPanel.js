@@ -139,6 +139,12 @@ export const TelemetryPanel = {
       formatSamplingEntries(presetSnapshot.value?.samplingApplied),
     );
 
+    const presetPlacements = computed(() =>
+      Array.isArray(presetSnapshot.value?.placements)
+        ? presetSnapshot.value.placements
+        : [],
+    );
+
     const providerTierDisplay = computed(() => {
       const rawTier =
         providerCapsSnapshot.value?.tier ||
@@ -300,6 +306,7 @@ export const TelemetryPanel = {
       isolationSnapshot,
       providerCapsSnapshot,
       presetSamplingApplied,
+      presetPlacements,
       providerTierDisplay,
       degradationNotes,
       showSystemRoleBadge,
@@ -622,6 +629,74 @@ export const TelemetryPanel = {
                   {{ entry.text }}
                 </span>
               </div>
+              <details
+                v-if="presetPlacements.length"
+                class="ktrp-diag-details"
+                data-testid="kt-rp-telemetry-preset-placements"
+                data-test="telemetry-preset-placements"
+              >
+                <summary
+                  class="ktrp-diag-summary"
+                  data-testid="kt-rp-telemetry-preset-placements-summary"
+                >
+                  <span v-text="t('telemetryPresetPlacementsTitle')" />
+                  <span class="ktrp-chip ktrp-mono-chip" v-text="presetPlacements.length" />
+                </summary>
+                <div class="ktrp-diag-body ktrp-telemetry-lore-list">
+                  <div
+                    v-for="(item, idx) in presetPlacements"
+                    :key="item.id + '-' + idx"
+                    class="ktrp-telemetry-lore-row"
+                    :data-testid="'kt-rp-telemetry-placement-' + item.id"
+                    data-test="telemetry-preset-placement-item"
+                    :data-placement-id="item.id"
+                    :data-placement-slot="item.slot"
+                    :data-source-role="item.sourceRole"
+                    :data-role="item.role"
+                  >
+                    <div class="ktrp-row-between">
+                      <strong
+                        class="ktrp-telemetry-lore-title"
+                        data-testid="kt-rp-telemetry-placement-name"
+                        v-text="item.name"
+                      />
+                      <div class="ktrp-chip-row">
+                        <span
+                          class="ktrp-chip"
+                          data-testid="kt-rp-telemetry-placement-slot"
+                          v-text="layerLabel(item.slot)"
+                        />
+                        <span
+                          v-if="item.sourceRole !== item.role"
+                          class="ktrp-chip ktrp-role-badge"
+                          :class="'is-' + item.sourceRole"
+                          data-testid="kt-rp-telemetry-placement-source-role"
+                          v-text="item.sourceRole"
+                        />
+                        <span v-if="item.sourceRole !== item.role" class="ktrp-muted" aria-hidden="true">→</span>
+                        <span
+                          class="ktrp-chip ktrp-role-badge"
+                          :class="'is-' + item.role"
+                          data-testid="kt-rp-telemetry-placement-role"
+                          v-text="item.role"
+                        />
+                      </div>
+                    </div>
+                    <p
+                      v-if="item.reason"
+                      class="ktrp-muted ktrp-telemetry-matched-keys"
+                      data-testid="kt-rp-telemetry-placement-reason"
+                      v-text="item.reason"
+                    />
+                    <p
+                      v-if="item.preview"
+                      class="ktrp-pre ktrp-telemetry-matched-keys"
+                      data-testid="kt-rp-telemetry-placement-preview"
+                      v-text="item.preview"
+                    />
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 

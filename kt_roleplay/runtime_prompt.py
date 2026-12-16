@@ -472,6 +472,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
     segments['presetTail'] = compiled.tail_text
     segments['presetDepth'] = compiled.depth_text
     preset_info = None if preset is None else {'presetId':preset.presetId, 'name':preset.name, 'revision':preset.revision,
+        'placements': compiled.placements,
         'headTokens':_cost(compiled.head_text) if compiled.head_text else 0, 'depthTokens':_cost(compiled.depth_text) if compiled.depth_text else 0,
         'tailTokens':_cost(compiled.tail_text) if compiled.tail_text else 0, **active_counts(preset.blocks),
         **regex_counts(preset.regexRules), 'prefillApplied':compiled.prefill_applied, 'regexMatches':compiled.regex_matches, 'samplingApplied':applied,

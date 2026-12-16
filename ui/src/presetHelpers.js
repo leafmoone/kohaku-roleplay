@@ -464,6 +464,15 @@ export function normalizeSessionPreset(rawPreset) {
     presetId,
     name: typeof rawPreset.name === "string" && rawPreset.name.trim() ? rawPreset.name.trim() : presetId,
     revision: Number.isInteger(rawPreset.revision) ? rawPreset.revision : 1,
+    builtinVersion:
+      Number.isInteger(rawPreset.builtinVersion) && rawPreset.builtinVersion > 0
+        ? rawPreset.builtinVersion
+        : null,
+    latestVersion:
+      Number.isInteger(rawPreset.latestVersion) && rawPreset.latestVersion > 0
+        ? rawPreset.latestVersion
+        : null,
+    updateAvailable: rawPreset.updateAvailable === true,
     groups,
     blocks,
     sampling: normalizePresetSampling(rawPreset.sampling),
@@ -677,6 +686,19 @@ export function normalizePresetTelemetry(rawTelemetry) {
     typeof rawTelemetry.applyDisplayRegex === "boolean"
       ? rawTelemetry.applyDisplayRegex
       : null;
+  const placements = Array.isArray(rawTelemetry.placements)
+    ? rawTelemetry.placements
+        .filter((item) => item && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string" && item.id)
+        .map((item) => ({
+          id: item.id,
+          name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.id,
+          slot: normalizePresetSlot(item.slot),
+          sourceRole: normalizePresetRole(item.sourceRole),
+          role: ["system", "user", "assistant", "omitted"].includes(item.role) ? item.role : "omitted",
+          reason: typeof item.reason === "string" ? item.reason.trim() : "",
+          preview: typeof item.preview === "string" ? item.preview.trim() : "",
+        }))
+    : [];
   return {
     presetId: typeof rawTelemetry.presetId === "string" ? rawTelemetry.presetId : "",
     name: typeof rawTelemetry.name === "string" ? rawTelemetry.name : "",
@@ -704,6 +726,7 @@ export function normalizePresetTelemetry(rawTelemetry) {
       typeof rawTelemetry.providerTier === "string" ? rawTelemetry.providerTier.trim() : "",
     systemRoleHonored: Boolean(rawTelemetry.systemRoleHonored),
     degradations: normalizeStringList(rawTelemetry.degradations),
+    placements,
   };
 }
 

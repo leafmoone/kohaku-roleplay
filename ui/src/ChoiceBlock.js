@@ -117,15 +117,24 @@ export const ChoiceBlock = {
           <p
             v-if="optionPreview(option)"
             class="ktrp-branch-preview"
+            :class="{ 'is-full-text': !option.summary || option.summary === option.text }"
             :data-testid="'kt-rp-choice-preview-' + idx"
           >
             {{ optionPreview(option) }}
+          </p>
+          <p
+            v-if="option.summary && option.text && option.text !== option.summary && option.text !== option.label"
+            class="ktrp-branch-send-text"
+            :data-testid="'kt-rp-choice-text-' + idx"
+          >
+            {{ option.text }}
           </p>
           <div class="ktrp-branch-actions">
             <ActionButton
               size="sm"
               :variant="chosenText === option.label ? 'primary' : 'default'"
               :disabled="sending"
+              :title="option.text"
               :data-testid="'kt-rp-choice-btn-' + idx"
               @click="choose(option)"
             >

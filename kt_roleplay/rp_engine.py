@@ -280,6 +280,7 @@ class CompiledRequest:
     explicit_prefill: str
     regex_matches: int
     degradations: list[str]
+    placements: list[dict[str, str]]
 
 
 _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
@@ -461,7 +462,13 @@ def squash_messages(messages: list[dict], roles: tuple[str, ...]) -> list[dict]:
 
 
 def _plain_user(row: dict) -> bool:
-    return row.keys() == {'role', 'content'} and row['role'] == 'user' and isinstance(row['content'], str)
+    if row.keys() != {'role', 'content'} or row['role'] != 'user':
+        return False
+    # Studio sends a choice click as one text part. Preserve attachments and part metadata.
+    match row['content']:
+        case [{'type': 'text', 'text': str()} as part] if len(part) == 2:
+            return True
+    return isinstance(row['content'], str)
 
 
 def _coalesce_trailing_user_messages(messages: list[dict], *, protected_prefix_len: int) -> list[dict]:
@@ -471,7 +478,7 @@ def _coalesce_trailing_user_messages(messages: list[dict], *, protected_prefix_l
         start -= 1
     if len(messages) - start < 2:
         return messages
-    content = '\n\n'.join(row['content'] for row in messages[start:])
+    content = '\n\n'.join(canonical_text(row['content']) for row in messages[start:])
     return [*messages[:start], {'role': 'user', 'content': content}]
 
 
@@ -504,6 +511,7 @@ def compile_rp_messages(
     if preset and preset.runtimeOptions.applyPromptRegex:
         history, matches = _filtered(history, preset.regexRules, notes)
     head, depth, tail = [], [], []
+    placements: list[dict[str, str]] = []
     preset_assistants = []
     context = macro_context if macro_context is not None else MacroContext({
         'char': char_name, 'user': player_name,
@@ -527,7 +535,12 @@ def compile_rp_messages(
         text, volatile, variables = render_template(template, context, block.order, variables)
         volatile_head |= block.slot == 'head' and volatile
         text = text.strip()
+        # Never copy rendered macros, history or private card data into diagnostics.
+        placement = {'id': block.id, 'name': block.name, 'slot': block.slot, 'sourceRole': block.sourceRole,
+                     'role': 'omitted', 'reason': '', 'preview': text if trusted.get(block.id) == text else ''}
+        placements.append(placement)
         if not text:
+            placement['reason'] = 'Empty after rendering.'
             continue
         role = "user"
         imported = (
@@ -548,6 +561,8 @@ def compile_rp_messages(
         elif block.sourceRole == "system":
             if not system_prompt_clean:
                 reason = "The MCP prompt section has not been verified clean."
+            elif builtin and trusted.get(block.id) != text:
+                reason = 'Saved rule differs from the current built-in preset. Check for a preset update.'
             elif not builtin and imported_system_restriction:
                 reason = imported_system_restriction
             elif block.slot != "head" and not capabilities.multiSystem:
@@ -556,11 +571,13 @@ def compile_rp_messages(
                 )
             else:
                 reason = "This block is not eligible for a system role."
+            placement['reason'] = reason
             if reason not in notes:
                 notes.append(reason)
+        placement['role'] = role
         row = {"role": role, "content": text}
         if role == "assistant":
-            preset_assistants.append(row)
+            preset_assistants.append((row, placement))
         if block.slot == "head":
             head.append(row)
         elif block.slot == "tail":
@@ -590,9 +607,11 @@ def compile_rp_messages(
             merged_system = True
         else:
             prefix = [*prefix, {"role": "user", "content": system}]
-            notes.append(
-                "Head system blocks placed as user context: no mergeable first system message."
-            )
+            reason = 'Head system blocks placed as user context: no mergeable first system message.'
+            notes.append(reason)
+            for entry in placements:
+                if entry['slot'] == 'head' and entry['role'] == 'system':
+                    entry.update(role='user', reason=reason)
     prefix.extend(r for r in head if r["role"] != "system")
     if prose_head:
         prefix.append({"role": "user", "content": prose_head})
@@ -654,7 +673,7 @@ def compile_rp_messages(
         and not last.get("function_call")
     )
     # Only a preset-authored trailing assistant row is a continuation; never change historical roles.
-    trailing = bool(compiled and any(compiled[-1] is row for row in preset_assistants))
+    trailing = next((entry for row, entry in preset_assistants if compiled and compiled[-1] is row), None)
     explicit_prefill = ""
     applied = False
     if trailing:
@@ -662,6 +681,7 @@ def compile_rp_messages(
             applied = True
         else:
             compiled[-1] = {**compiled[-1], "role": "user"}
+            trailing.update(role='user', reason='Assistant prefill is disabled or unavailable for this request.')
     if preset and preset.prefill and can_prefill:
         template = _CATGODML_MARKERS.sub('', preset.prefill)
         text, _, _ = render_template(template, context, len(preset.blocks), variables)
@@ -694,6 +714,7 @@ def compile_rp_messages(
         explicit_prefill,
         matches,
         notes,
+        placements,
     )
 
 
