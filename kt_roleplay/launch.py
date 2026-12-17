@@ -68,23 +68,23 @@ StudioDep = Annotated[Studio, Depends(studio)]
 
 class NovelStart(Arguments):
     presetId: str | None = Field(default=None, min_length=1)
-    cardIds: list[str] = Field(min_length=1, max_length=32)
+    cardIds: list[str] = Field(min_length=1)
     name: str | None = None
     narratorCardId: str | None = None
     styleCardId: str | None = None
-    worldbookIds: list[str] = Field(default_factory=list, max_length=8)
+    worldbookIds: list[str] = Field(default_factory=list)
     includeCardLore: bool = False
     enableStoryChoices: bool = True
     presentationStyle: PresentationStyle = 'interactive'
     personaId: PersonaId | None = None
     playerMode: PlayerMode = "protagonist"
-    playerName: str = Field(default="Player", max_length=80)
-    playerPersona: str = Field(default="", max_length=4000)
-    premise: str = Field(default="", max_length=8000)
-    sheetHint: str = Field(default="", max_length=1000)
-    prologueTitle: str = Field(default="", max_length=200)
-    prologueText: str = Field(default="", max_length=20000)
-    prologuePrompt: str = Field(default="", max_length=4000)
+    playerName: str = "Player"
+    playerPersona: str = ""
+    premise: str = ""
+    sheetHint: str = ""
+    prologueTitle: str = ""
+    prologueText: str = ""
+    prologuePrompt: str = ""
 
 
 def _library_card(key: str):

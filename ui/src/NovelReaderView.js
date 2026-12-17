@@ -10,7 +10,6 @@ import {
 } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   PRESENTATION_STYLES,
   callOwnerEndpoint,
   extractExplicitPresetRevision,
@@ -484,10 +483,6 @@ export const NovelReaderView = {
         name: novelView.value.player?.name || "Player",
       });
     });
-
-    const maxMediaMiB = computed(
-      () => Math.round((DEFAULT_MAX_NOVEL_MEDIA_BYTES / (1024 * 1024)) * 10) / 10,
-    );
 
     const inspectedEntries = computed(() =>
       normalizeWorldbookEntries(inspectedWorldbook.value?.entries),
@@ -1892,16 +1887,16 @@ export const NovelReaderView = {
       uploadTargetChapter.value = null;
       if (!file || targetNum === null || uploadingCg.value || !runtimeActive.value) return;
 
-      const check = validateMediaImageFile(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
+      const check = validateMediaImageFile(file, null);
       if (!check.ok) {
-        actionError.value = t("sheetInvalidImageError", { mb: maxMediaMiB.value });
+        actionError.value = t("sheetInvalidImageError");
         return;
       }
       const seq = ++actionSeq;
       uploadingCg.value = true;
       actionError.value = "";
       try {
-        const dataUrl = await readFileAsImageDataUrl(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
+        const dataUrl = await readFileAsImageDataUrl(file, null);
         await callNovelOwner("upload_novel_media", {
           target: "chapter",
           number: targetNum,
@@ -2670,7 +2665,6 @@ export const NovelReaderView = {
                     v-model="readerPersonaNameDraft"
                     type="text"
                     class="ktrp-input"
-                    maxlength="80"
                     :disabled="readerPersonaBusy"
                     data-testid="kt-rp-reader-persona-name-input"
                     @input="onReaderPersonaTextInput"
@@ -2683,7 +2677,6 @@ export const NovelReaderView = {
                     v-model="readerPersonaDescDraft"
                     rows="2"
                     class="ktrp-textarea"
-                    maxlength="4000"
                     :disabled="readerPersonaBusy"
                     data-testid="kt-rp-reader-persona-desc-input"
                     @input="onReaderPersonaTextInput"
@@ -3220,7 +3213,12 @@ export const NovelReaderView = {
                   :data-choice-index="idx"
                 >
                   <div class="ktrp-branch-head">
-                    <span v-if="opt.tag" class="ktrp-branch-tag">{{ opt.tag }}</span>
+                    <span
+                      v-if="opt.tag"
+                      class="ktrp-branch-tag"
+                      data-testid="kt-rp-reader-choice-tag"
+                      :data-choice-index="idx"
+                    >{{ opt.tag }}</span>
                     <strong class="ktrp-branch-label">{{ opt.label }}</strong>
                   </div>
                   <p

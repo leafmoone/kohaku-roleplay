@@ -8,8 +8,9 @@ import {
 } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_PRESET_BYTES,
   base64ToUint8Array,
+  fileLimitHint,
+  fileSizeError,
   formatPresetIssueLabel,
   formatSamplingEntries,
   groupPresetBlocksBySlot,
@@ -63,11 +64,8 @@ export const PresetLibraryView = {
     let previewSeq = 0;
 
     const state = computed(() => owner.state.value || {});
-    const maxPresetBytes = computed(
-      () => Number(state.value.maxPresetBytes) || DEFAULT_MAX_PRESET_BYTES,
-    );
-    const maxPresetMiB = computed(
-      () => Math.round((maxPresetBytes.value / (1024 * 1024)) * 10) / 10,
+    const supportedHint = computed(() =>
+      t("presetSupportedHint", { limit: fileLimitHint(t, state.value.maxPresetBytes) }),
     );
     const presets = computed(() =>
       Array.isArray(state.value.presets)
@@ -421,7 +419,7 @@ export const PresetLibraryView = {
 
       const check = validatePresetFile(file, state.value.maxPresetBytes);
       if (!check.ok) {
-        actionError.value = t("presetSizeLimitError", { mb: maxPresetMiB.value });
+        actionError.value = fileSizeError(t, check);
         return;
       }
 
@@ -659,7 +657,7 @@ export const PresetLibraryView = {
       activePrefill,
       slotSections,
       diagnosticIssueEntries,
-      maxPresetMiB,
+      supportedHint,
       defaultPresetId,
       presets,
       filteredPresets,
@@ -786,7 +784,7 @@ export const PresetLibraryView = {
         <div class="ktrp-row-between">
           <div>
             <h3>{{ t('presetLibraryTitle') }}</h3>
-            <p class="ktrp-muted">{{ t('presetSupportedHint', { mb: maxPresetMiB }) }}</p>
+            <p class="ktrp-muted">{{ supportedHint }}</p>
           </div>
           <div class="ktrp-inline-actions">
             <ActionButton

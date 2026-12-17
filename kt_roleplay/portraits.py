@@ -34,8 +34,8 @@ def _display_png(encoded: str) -> str:
             raise CardError("Portrait PNG does not end with a complete IEND chunk")
         with Image.open(BytesIO(raw), formats=("PNG",)) as image:
             assert isinstance(image, PngImageFile)
-            if image.width * image.height > 16_000_000 or image.is_animated:
-                raise CardError("Use a still portrait PNG of at most 16 megapixels")
+            if image.is_animated:
+                raise CardError("Use a still portrait PNG")
             image.verify()
         with Image.open(BytesIO(raw), formats=("PNG",)) as image:
             image.thumbnail((480, 640))
@@ -50,7 +50,7 @@ def _display_png(encoded: str) -> str:
         raise CardError("Portrait data must be a complete Base64-encoded PNG") from exc
 
 
-def read_portraits(value: object, definitions: list[StateField], byte_limit: int) -> list[PortraitAsset]:
+def read_portraits(value: object, definitions: list[StateField]) -> list[PortraitAsset]:
     try:
         assets = TypeAdapter(list[PortraitAsset]).validate_python(value, strict=True)
     except ValidationError as exc:
@@ -60,11 +60,7 @@ def read_portraits(value: object, definitions: list[StateField], byte_limit: int
     keys = set()
     conditions = set()
     clean = []
-    size = 0
     for asset in assets:
-        size += len(asset.data)
-        if size > 4 * ((byte_limit + 2) // 3):
-            raise CardError("Combined portrait data exceeds the card size limit")
         if asset.key in keys or (asset.field, asset.equals) in conditions:
             raise CardError("Portrait keys and conditions (including default) must be unique")
         if asset.field is None:

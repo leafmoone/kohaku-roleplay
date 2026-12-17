@@ -141,6 +141,7 @@ class RoleplayPlugin(BasePlugin):
         self._check_restored_rewrite = False
         self._runtime_active = False
         self._ui_projections: dict = {}
+        self._display_task: Task[None] | None = None
         self._isolation: dict | None = None
         self._isolation_notes: list[str] = []
         self._mcp_prompt_dirty = False
@@ -182,6 +183,7 @@ class RoleplayPlugin(BasePlugin):
     def binding(self, context: PluginContext | None) -> None:
         if self._active_binding is not context:
             self._detach_status_actions()
+            self._stop_display_projection()
         self._active_binding = context
         self._dormant_binding = None
         self._bound_store = context.session_store if context is not None else None
@@ -215,8 +217,16 @@ class RoleplayPlugin(BasePlugin):
             self._status_turn.cancel()
             self._status_turn = None
 
+    def _stop_display_projection(self) -> None:
+        if self._display_task is not None:
+            self._display_task.cancel()
+            self._display_task = None
+        self._ui_projections.pop('preview', None)
+        self._ui_projections.pop('chapters', None)
+
     def _clear_request_state(self):
         self._detach_status_actions()
+        self._stop_display_projection()
         self._prompt_epoch = object()
         for task in self._memory_tasks:
             task.cancel()

@@ -19,13 +19,13 @@ _BRIDGE = r"""
   const buttonRows = clone(buttons);
   let published = false;
   let state = values, firing = false, result;
-  const validButton = n => typeof n === 'string' && n.trim() === n && n.length > 0 && Array.from(n).length <= 80;
+  const validButton = n => typeof n === 'string' && n.trim() === n && n.length > 0;
   const buttonEvent = name => {
     if (!validButton(name)) throw new Error('Invalid card script button name');
     return 'button:' + name;
   };
   const on = (name, fn) => {
-    if (firing || typeof fn !== 'function' || handlers.length >= 128)
+    if (firing || typeof fn !== 'function')
       throw new Error('Unsupported card script event registration');
     if (deferred.has(name)) { inactive.add(name); return; }
     if (!allowed.has(name) && !(typeof name === 'string' && name.startsWith('button:') && validButton(name.slice(7))))
@@ -33,16 +33,18 @@ _BRIDGE = r"""
     handlers.push([name, fn]);
   };
   const appendButtons = rows => {
-    if (!Array.isArray(rows) || rows.length > 32) throw new Error('Expected up to 32 card script buttons');
-    const next = buttonRows.slice();
+    if (!Array.isArray(rows)) throw new Error('Expected an array of card script buttons');
+    const names = new Set(buttonRows.map(button => button.name));
+    const added = [];
     for (const row of rows) {
       if (!row || !validButton(row.name) || typeof row.visible !== 'boolean')
         throw new Error('Expected button name and visibility');
-      if (!next.some(button => button.name === row.name)) next.push({name:row.name, visible:row.visible});
+      if (names.has(row.name)) continue;
+      names.add(row.name);
+      added.push({name:row.name, visible:row.visible});
     }
-    if (next.length > 32) throw new Error('Only 32 buttons per card script can be published');
-    if (next.length === buttonRows.length) return;
-    buttonRows.splice(0, buttonRows.length, ...next);
+    if (!added.length) return;
+    for (const button of added) buttonRows.push(button);
     published = true;
   };
   const scope = opts => {

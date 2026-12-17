@@ -6,6 +6,7 @@ import json
 from asyncio import current_task, to_thread
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from kohakuterrarium.builtins.plugins.ui_declarative.plugin import attached_renderers
@@ -16,16 +17,22 @@ from kohakuterrarium.core.conversation.elide import (
 from kohakuterrarium.llm.message import UserMessage
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 
-from .card_scripts import MAX_MESSAGE_SNIPPET
 from .card_state import StateField, model_fields
 from .director_state import AuthorNote, director_tail
 from .isolation import without_mcp_section
-from .lore import BaseMatches, LoreBook, LoreContext, LoreEntry, active_entries
+from .lore import (
+    BaseMatches,
+    LoreBook,
+    LoreContext,
+    LoreEntry,
+    active_entries,
+    merge_entries,
+)
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
 from .memory_tables import memory_tables_tail
-from .novel import CHOICE_DIRECTIONS, CHOICE_SHAPE, split_choices, story_chapters
+from .novel import CHOICE_DIRECTIONS, CHOICE_SHAPE, story_chapters
 from .novel_lore import novel_lore
 from .novel_media import media_pool
 from .novel_revision import active_revision
@@ -40,6 +47,7 @@ from .projections import (
     tavern_outlets,
 )
 from .rp_engine import (
+    NovelTail,
     compile_rp_messages,
     display_rules,
     effective_story_choices,
@@ -196,6 +204,35 @@ def _tool_continuation(rows: list[dict], binding: PluginContext) -> bool:
     return rows[-1].get('role') in ('tool', 'function', 'user')
 
 
+def _tavern_templates(sources: dict[Literal['lore', 'worldbook'], LoreBook], play: TavernSession,
+                      history: list[str], ctx: LoreContext, regex_budget: MatchBudget
+                      ) -> tuple[dict[str, str], int, dict[str, BaseMatches]]:
+    authored, recursive = [], []
+    scan: dict[int, str] = {}
+    base: dict[str, BaseMatches] = {}
+    for kind, book in sources.items():
+        for index, entry in enumerate(book.entries):
+            if not entry.enabled or not entry.content_template or not entry.eligible(ctx):
+                continue
+            depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
+            if depth not in scan:
+                scan[depth] = '\n'.join(history[-depth:]) if depth else ''
+            matched_keys: list[str] = []
+            try:
+                score = entry.match_score(entry.scan_input(scan[depth], ctx), regex_budget, matched_keys=matched_keys)
+            except TimeoutError:
+                score = None
+            base.setdefault(kind, {})[index] = score, matched_keys
+            if score is not None or str(index) in play.lore_activation.get(kind, {}):
+                authored.append(entry.content)
+            elif book.recursive_scanning and not entry.exclude_recursion:
+                recursive.append(entry.content)
+    if not authored and not recursive:
+        return {}, 0, base
+    rendered, failures = render_templates(authored + recursive, play.mvu.values if play.mvu else {}, play.player.name)
+    return rendered, failures, base
+
+
 async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[dict] | None:
     ticket = plugin.require_runtime()
     plugin._install_request_guard(ticket[0])
@@ -236,6 +273,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         (row.get('role', ''), canonical_text(row.get('content'))) for row in messages
     )
     world_depth = []
+    recent = None
     trace = LoreTrace()
     record = plugin._record()
     play = TavernSession.model_validate(record) if plugin.mode == 'tavern' and record is not None else None
@@ -256,7 +294,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         if history:
             message = history[-1]
             if message.role == "user" and (message.metadata or {}).get("kind") != TOOL_FEEDBACK_KIND:
-                await plugin._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()[:MAX_MESSAGE_SNIPPET]})
+                await plugin._scripts.fire("user", sequence=turn, args={"text": message.get_text_content()})
                 plugin.require_runtime(ticket)
                 record = plugin._record()
                 play = TavernSession.model_validate(record) if record is not None else None
@@ -269,12 +307,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         else:
             story = plugin.story()
             segments["stateAndMvu"] = tail
-            recent = story_chapters(story)[-3:]
-            chapters = ('\n\n## Committed Chapters\n' + '\n\n'.join(
-                f'{c.number}. {c.title}\n{split_choices(c.prose)[0][-1800:]}' for c in recent)
-                + '\nThese chapters supersede earlier drafts.' if recent else '')
-            segments["chaptersOrOther"] = chapters
-            tail += chapters
+            recent = story_chapters(story)[-5:]
+            tail = ''
             messages = without_scene_images(messages)
             settings = plugin.novel.settings(plugin.binding)
             char_name = settings.narrator.name if settings.narrator else settings.title
@@ -343,40 +377,6 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         chat_count = None
         if timers or any(entry.delay_messages for book in books for entry in book.entries):
             chat_count = lore_clock(plugin)
-        # Reserve worker slots for entries that can activate now before speculating about recursive matches.
-        authored, recursive = [], []
-        scan = {}
-        base_matches: dict[str, BaseMatches] = {}
-        regex_budget = MatchBudget()
-        for kind, book in sources.items():
-            for index, entry in enumerate(book.entries):
-                if not entry.enabled or not entry.content_template or not entry.eligible(ctx):
-                    continue
-                depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
-                if depth not in scan:
-                    scan[depth] = "\n".join(history[-depth:]) if depth else ""
-                matched_keys: list[str] = []
-                try:
-                    score = entry.match_score(entry.scan_input(scan[depth], ctx), regex_budget, matched_keys=matched_keys)
-                except TimeoutError:
-                    score = None
-                base_matches.setdefault(kind, {})[index] = score, matched_keys
-                if score is not None or str(index) in play.lore_activation.get(kind, {}):
-                    authored.append(entry.content)
-                elif book.recursive_scanning and not entry.exclude_recursion:
-                    recursive.append(entry.content)
-        rendered, template_failures = {}, 0
-        if authored or recursive:
-            rendered, template_failures = await to_thread(
-                render_templates, authored + recursive, play.mvu.values if play.mvu else {}, play.player.name
-            )
-            latest = plugin._record()
-            if plugin._prompt_epoch is not epoch or latest is None or not same_tavern_inputs(record, latest):
-                raise PluginBlockError("Roleplay session changed while rendering the worldbook; retry this turn")
-            # Render with the captured preset but merge lore timers into the current save.
-            record = latest
-        entries: list[LoreEntry] = []
-
         live_variables = MacroContext({}, play.mvu.values if play.mvu else {},
                                       {f.key: play.values.get(f.key, f.initial) for f in fields})
         injected_entries: list[LoreEntry] = []
@@ -394,41 +394,47 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         outlets = tavern_outlets(play.card)
         head_ids = tavern_head_ids(books, outlets, ctx)
         trace.total = sum(len(book.entries) for book in books)
-        trace.failures = template_failures
         activation = dict(play.lore_activation)
-        for kind, book in sources.items():
-            timing = (
-                LoreTiming(chat_count, activation.get(kind, {}))
-                if kind in timers and chat_count is not None
-                else None
-            )
-            chosen, duplicates = active_entries(
-                book, history, _cost, render=render_lore, previous=entries,
-                chat_messages=chat_count,
-                regex_budget=regex_budget,
-                outlets=outlets,
-                timing=timing,
-                rendered_templates=rendered,
-                trace=trace.entries,
-                source=kind,
-                head_ids=head_ids, render_dynamic=render_dynamic,
-                base_matches=base_matches.get(kind), lore_context=ctx,
-            )
-            entries.extend(chosen)
-            trace.duplicates += duplicates
-            if timing is not None and timing.next:
-                activation[kind] = timing.next
-            elif timing is not None:
-                activation.pop(kind, None)
-        if activation != play.lore_activation:
-            plugin._save({**record, 'lore_activation': activation})
+
+        regex_budget = MatchBudget()
+
+        def select_lore():
+            # Match, render and resolve recursion off the host loop, using only the captured session.
+            rendered, failures, base = _tavern_templates(sources, play, history, ctx, regex_budget)
+            batches = []
+            for kind, book in sources.items():
+                timing = (LoreTiming(chat_count, activation.get(kind, {}))
+                          if kind in timers and chat_count is not None else None)
+                batches.append(active_entries(
+                    book, history, chat_messages=chat_count, regex_budget=regex_budget,
+                    outlets=outlets, timing=timing, rendered_templates=rendered, source=kind,
+                    head_ids=head_ids, render_dynamic=render_dynamic,
+                    base_matches=base.get(kind), lore_context=ctx,
+                ))
+                if timing is not None and timing.next:
+                    activation[kind] = timing.next
+                elif timing is not None:
+                    activation.pop(kind, None)
+            return merge_entries(batches, render_lore, _cost, head_ids), failures
+
+        entries: list[LoreEntry] = []
+        if sources:
+            (entries, trace.entries, trace.duplicates), trace.failures = await to_thread(select_lore)
+            trace.regex_timeouts = regex_budget.timeouts
+            plugin.require_runtime(ticket)
+            latest = plugin._record()
+            if latest is None or not same_tavern_inputs(record, latest):
+                raise PluginBlockError('Roleplay session changed while rendering the worldbook; retry this turn')
+            if activation != play.lore_activation:
+                plugin._save({**latest, 'lore_activation': activation})
         static_lore, dynamic_lore = tavern_lore_context(play.card, play.player, books, entries, head_ids=head_ids, include_depth=False)
         world_depth = [(entry.depth, entry.insertion_order, render_lore(entry.content))
                        for entry in entries if entry.position == 'at_depth']
         head = render_prose_tavern_head(play.card, play.player, play.notes, static_lore)
+        injected_ids = {id(entry) for entry in injected_entries}
         protocols, state = tavern_context(
             play, ticket[0], fields, plugin._script_turn_index(),
-            variables_in_lore=any(item is chosen for item in injected_entries for chosen in entries),
+            variables_in_lore=any(id(entry) in injected_ids for entry in entries),
         )
         tail = render_prose_tavern_tail(dynamic_lore, state)
         segments["dynamicLore"] = render_prose_tavern_tail(dynamic_lore, [])
@@ -450,16 +456,28 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
                                  play.mvu.values if play and play.mvu else {},
                                  {f.key: play.values.get(f.key, f.initial) for f in fields} if play else {})
     protocol = '## Presentation\n' + '\n'.join(protocols.values())
-    compiled = compile_rp_messages(messages, preset=preset, capabilities=caps, prose_head=head, prose_tail=tail,
-                                   runtime_protocol=protocol,
-                                   char_name=char_name, player_name=player_name, world_depth=world_depth, macro_context=macro_context,
-                                   system_prompt_clean=not plugin._mcp_prompt_dirty,
-                                   imported_system_restriction=plugin._role_restriction(preset, play, messages))
+    assemble = partial(
+        compile_rp_messages, messages, preset=preset, capabilities=caps, prose_head=head,
+        prose_tail=NovelTail(segments['stateAndMvu'], recent, tail) if recent is not None else tail,
+        runtime_protocol=protocol, char_name=char_name, player_name=player_name, world_depth=world_depth,
+        macro_context=macro_context, system_prompt_clean=not plugin._mcp_prompt_dirty,
+        imported_system_restriction=plugin._role_restriction(preset, play, messages),
+    )
+    if preset and preset.runtimeOptions.applyPromptRegex and any(r.enabled and r.promptOnly for r in preset.regexRules):
+        before = plugin._record()
+        compiled = await to_thread(assemble)
+        plugin.require_runtime(ticket)
+        if before != plugin._record():
+            raise PluginBlockError('Roleplay session changed during prompt regex processing; retry this turn')
+    else:
+        compiled = assemble()
     sampling_preset = preset
     if preset and preset.runtimeOptions.applySampling and preset.sampling.stopStrings:
         stops = expanded_stop_strings(preset.sampling.stopStrings, macro_context)
         sampling_preset = preset.model_copy(update={'sampling': preset.sampling.model_copy(update={'stopStrings': stops})})
     options, applied, notes = sync_session_sampling(sampling_preset, caps, llm)
+    if trace.regex_timeouts:
+        notes.append(f'Worldbook keyword regex timed out: {trace.regex_timeouts} searches')
     if options and plugin._guarded_chat is not None:
         plugin._request_options.set((ticket, llm, current_task(), options))
     elif options:
@@ -467,7 +485,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         notes.append('No request-scoped sampling adapter available.')
     if world_depth:
         segments['dynamicLore'] += '\n'.join(text for _,_,text in world_depth)
-    segments['chaptersOrOther'] += compiled.explicit_prefill
+    segments['chaptersOrOther'] = compiled.chapter_text + segments['chaptersOrOther'] + compiled.explicit_prefill
     segments['presetTail'] = compiled.tail_text
     segments['presetDepth'] = compiled.depth_text
     preset_info = None if preset is None else {'presetId':preset.presetId, 'name':preset.name, 'revision':preset.revision,

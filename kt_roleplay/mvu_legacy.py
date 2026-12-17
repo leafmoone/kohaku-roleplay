@@ -36,7 +36,6 @@ _PATH_SEGMENT = re.compile(r"([^.[\]]+)((?:\[(?:0|[1-9][0-9]*)\])*)")
 _COMMAND = re.compile(r"_\.(set|add|assign|insert|remove|unset)\s*\(")
 _SINGLE = re.compile(r"'(?:[^'\\\r\n]|\\['\\nrt])*'")
 _JSON = json.JSONDecoder(object_pairs_hook=_json_mapping)
-_LIMIT = 32
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 
 
@@ -162,8 +161,8 @@ def _json_updates(body: str) -> list[LiteralUpdate]:
         rows = _JSON.decode(body)
     except (ValueError, RecursionError) as exc:
         raise MvuDataError('Invalid MVU JSON operation array') from exc
-    if not isinstance(rows, list) or len(rows) > _LIMIT:
-        raise MvuDataError('Expected a bounded MVU JSON operation array')
+    if not isinstance(rows, list):
+        raise MvuDataError('Expected an MVU JSON operation array')
     result = []
     for row in rows:
         if not isinstance(row, dict) or (op := row.get('op')) not in ('set', 'replace', 'add', 'insert', 'remove'):
@@ -192,8 +191,8 @@ def read_update(body: str) -> list[LiteralUpdate]:
         if pos == len(body):
             break
         match = _COMMAND.match(body, pos)
-        if not match or len(result) >= _LIMIT:
-            raise MvuDataError("Expected a bounded list of literal MVU commands")
+        if not match:
+            raise MvuDataError("Expected a list of literal MVU commands")
         start, pos, op = pos, match.end(), match[1]
         args, tokens = [], []
         while True:
@@ -292,7 +291,6 @@ def _apply(tree, item, observe, schema):
     return change_node(tree, "add", [*path, key], args[-1], observe, schema=schema)
 
 
-MAX_UPDATE_CHARS = 16_384
 CommandFilter = Callable[[dict, list[dict], str], tuple[dict, list[int]]]
 
 
@@ -317,8 +315,8 @@ def apply_literal_update(
     create: bool = False,
     schema: SideSchema,
 ) -> dict[str, JsonValue]:
-    if len(text) > MAX_UPDATE_CHARS or not (block := _BLOCK.fullmatch(text.strip())):
-        raise MvuDataError("Expected one bounded <UpdateVariable> block")
+    if not (block := _BLOCK.fullmatch(text.strip())):
+        raise MvuDataError("Expected one <UpdateVariable> block")
     body = _ANALYSIS.sub("", block[1], count=1).strip()
     patch = _PATCH.fullmatch(body)
     if patch or _is_bare_json_patch(body):
@@ -327,7 +325,7 @@ def apply_literal_update(
                 "A command-parsed listener requires literal commands, not JSON Patch"
             )
         patch_text = patch[1] if patch else body
-        return apply_json_patch(values, patch_text, _LIMIT, observe=observe, create=create, schema=schema)
+        return apply_json_patch(values, patch_text, observe=observe, create=create, schema=schema)
     commands = read_update(body)
     tree = deepcopy(values)
     if command_filter is not None:

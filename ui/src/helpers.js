@@ -1,7 +1,9 @@
 import {
+  normalizeByteLimit,
   normalizeChoicesPayload,
   normalizeOptionalId,
   normalizeStringList,
+  validateFileSize,
 } from "./sharedHelpers.js";
 
 // Preserve the original helper entry point without creating circular imports.
@@ -15,32 +17,28 @@ export {
   normalizeTavernQuickReplies,
   resolveEffectiveStoryChoices,
   sanitizeDownloadFilename,
+  validateFileSize as validateWorldbookFile,
 } from "./sharedHelpers.js";
 export * from "./novelHelpers.js";
 export { formatNovelExport } from "./novelExport.js";
 export * from "./presetHelpers.js";
 export * from "./hostUrlHelpers.js";
 
-export const DEFAULT_MAX_CARD_BYTES = 12 * 1024 * 1024;
-export const DEFAULT_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
-export const DEFAULT_MAX_WORLDBOOK_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_MAX_NOVEL_MEDIA_BYTES = 8 * 1024 * 1024;
+export function fileLimitHint(t, maxBytes) {
+  const limit = normalizeByteLimit(maxBytes);
+  return limit === null ? "" : t("fileLimitHint", { mb: limit / (1024 * 1024) });
+}
 
-export function validateWorldbookFile(file, maxBytes) {
-  if (!file || typeof file.size !== "number" || file.size <= 0) {
-    return { ok: false, code: "size" };
-  }
-  const limit = Number(maxBytes);
-  if (Number.isFinite(limit) && limit > 0 && file.size > limit) {
-    return { ok: false, code: "size" };
-  }
-  return { ok: true };
+export function fileSizeError(t, check) {
+  return check.code === "empty"
+    ? t("emptyFileError")
+    : t("sizeLimitError", { mb: check.limit / (1024 * 1024) });
 }
 
 export function stripWorldbookExtension(filename) {
   const raw = String(filename || "").trim();
   const stripped = raw.toLowerCase().endsWith(".json") ? raw.slice(0, -5).trim() : raw;
-  return (stripped || "Worldbook").slice(0, 120);
+  return stripped || "Worldbook";
 }
 
 export function normalizeWorldbookDiagnostics(raw) {
@@ -104,25 +102,8 @@ export function validateCardFile(file, maxBytes, maxArchiveBytes) {
     name.endsWith(".charx") || name.endsWith(".zip") || mime === "application/zip";
   const isPngHint = name.endsWith(".png") || mime === "image/png";
   const inferredKind = isArchiveHint ? "charx" : isPngHint ? "png" : "json";
-  if (!file || typeof file.size !== "number" || file.size <= 0) {
-    return { ok: false, code: "size", kind: inferredKind };
-  }
-  const archiveCeiling = Number(maxArchiveBytes);
-  const cardCeiling = Number(maxBytes);
-  const ceiling =
-    Number.isFinite(archiveCeiling) && archiveCeiling > 0
-      ? archiveCeiling
-      : Number.isFinite(cardCeiling) && cardCeiling > 0
-        ? cardCeiling
-        : 0;
-  if (ceiling > 0 && file.size > ceiling) {
-    return {
-      ok: false,
-      code: "size",
-      kind: Number.isFinite(archiveCeiling) && archiveCeiling > 0 ? "charx" : inferredKind,
-    };
-  }
-  return { ok: true, kind: inferredKind };
+  const check = validateFileSize(file, isArchiveHint ? maxArchiveBytes : maxBytes);
+  return { ...check, kind: inferredKind };
 }
 
 /**
@@ -426,10 +407,9 @@ export function areStateDefinitionsEqual(origDefs, nextDefs) {
 /**
  * Validate a selected PNG file for local portrait asset embedding.
  */
-export function validatePortraitPngFile(file, maxBytes = DEFAULT_MAX_CARD_BYTES) {
-  if (!file || typeof file.size !== "number" || file.size <= 0 || file.size > maxBytes) {
-    return { ok: false, code: "size" };
-  }
+export function validatePortraitPngFile(file, maxBytes) {
+  const check = validateFileSize(file, maxBytes);
+  if (!check.ok) return check;
   const name = String(file.name || "").toLowerCase();
   const mime = String(file.type || "").toLowerCase();
   if (!name.endsWith(".png") && mime !== "image/png") {
@@ -487,9 +467,10 @@ export function clonePortraitsToForm(rawPortraits, publicFields = []) {
  * Validate portrait editor rows against backend PortraitAsset rules and build payload.
  * Returns { ok: true, portraits } or { ok: false, code, index, key }.
  */
-export function buildPortraitsPayload(rows, publicFields = [], maxBytes = DEFAULT_MAX_CARD_BYTES) {
+export function buildPortraitsPayload(rows, publicFields, maxBytes) {
   if (!Array.isArray(rows)) return { ok: true, portraits: [] };
-  const fieldMap = new Map(publicFields.map((f) => [f.key, f]));
+  const fieldMap = new Map((publicFields ?? []).map((f) => [f.key, f]));
+  const limit = normalizeByteLimit(maxBytes);
   const seenKeys = new Set();
   const seenConditions = new Set();
   const portraits = [];
@@ -511,7 +492,7 @@ export function buildPortraitsPayload(rows, publicFields = [], maxBytes = DEFAUL
       return { ok: false, code: "missingImage", index: idx, key };
     }
     totalBase64Len += data.length;
-    if (totalBase64Len > 4 * Math.ceil(maxBytes / 3)) {
+    if (limit !== null && totalBase64Len > 4 * Math.ceil(limit / 3)) {
       return { ok: false, code: "totalSize", index: idx, key };
     }
 
@@ -596,12 +577,8 @@ export function normalizeMediaIssues(rawIssues) {
  * Detect supported image kind (png | jpeg | webp) and validate file size for novel media uploads.
  */
 export function validateMediaImageFile(file, maxBytes) {
-  const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
-    ? Number(maxBytes)
-    : DEFAULT_MAX_NOVEL_MEDIA_BYTES;
-  if (!file || typeof file.size !== "number" || file.size <= 0 || file.size > limit) {
-    return { ok: false, code: "size", kind: "" };
-  }
+  const check = validateFileSize(file, maxBytes);
+  if (!check.ok) return { ...check, kind: "" };
   const name = String(file.name || "").toLowerCase();
   const mime = String(file.type || "").toLowerCase();
   let kind = "";
@@ -624,6 +601,7 @@ export function validateMediaImageFile(file, maxBytes) {
 export async function readFileAsImageDataUrl(file, maxBytes) {
   const check = validateMediaImageFile(file, maxBytes);
   if (!check.ok) {
+    if (check.code === "empty") throw new Error("Empty image file");
     throw new Error(check.code === "type" ? "Unsupported image type" : "Image file exceeds size limit");
   }
   const base64 = await readFileAsBase64(file);

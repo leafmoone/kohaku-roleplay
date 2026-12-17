@@ -100,9 +100,9 @@ class TavernSession(Arguments):
     worldbookBinding: int = 0
     notes: str
     memory_tables: MemoryTableStore = Field(default_factory=MemoryTableStore)
-    objectives: list[ObjectiveItem] = Field(default_factory=list, max_length=30)
+    objectives: list[ObjectiveItem] = Field(default_factory=list)
     author_note: AuthorNote = Field(default_factory=AuthorNote)
-    dice_history: list[SavedRoll] = Field(default_factory=list, max_length=30)
+    dice_history: list[SavedRoll] = Field(default_factory=list)
     media: list[CardMedia] = Field(default_factory=list)
     media_issues: dict[str, int] = Field(default_factory=dict)
     scene_media_rules: list[PortraitRule] = Field(default_factory=list)

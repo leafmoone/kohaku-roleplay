@@ -17,7 +17,7 @@ from .mvu import (
     public_tree,
     public_values,
 )
-from .mvu_history import attempt, journal
+from .mvu_history import attempt, journal, rollback
 from .mvu_legacy import response_block
 from .mvu_patch import change_node, node_at
 from .novel import SceneError
@@ -43,7 +43,9 @@ def _session(host):
 
 def _save(host, play, mvu):
     host._save(play.model_copy(update={'mvu': mvu}).model_dump())
-    host.ui_emit("state", host.ui_state())
+    state = host.ui_state()
+    host.ui_emit("state", state)
+    return state
 
 
 class ForkUnavailable(ValueError):
@@ -181,13 +183,6 @@ def _check_args(args, fields):
         raise OwnerArgumentError("Unexpected or missing MVU action arguments")
 
 
-def _owner_result(host):
-    return {
-        "state": host.ui_state(),
-        "mvuTree": mvu_view(host, _session(host), full=True),
-    }
-
-
 async def call_mvu(host, action, args):
     if action == "get_mvu_tree":
         _check_args(args, ())
@@ -218,7 +213,7 @@ async def call_mvu(host, action, args):
             if mode not in ("inline", "fork"):
                 raise OwnerArgumentError("Unknown MVU settlement mode")
             if mode != play.mvu_settle_mode:
-                _save(
+                return _save(
                     host,
                     play.model_copy(update={"mvu_settle_mode": mode}),
                     mvu.model_copy(update={"revision": mvu.revision + 1}),
@@ -242,7 +237,7 @@ async def call_mvu(host, action, args):
                 _check_args(args, ("expectedRevision",))
                 if not mvu.history:
                     raise OwnerArgumentError("There are no MVU changes to roll back")
-                changed = journal(mvu, mvu.history[-1], "rollback")
+                changed = rollback(mvu)
             else:
                 op = args.get("op")
                 _check_args(
@@ -275,8 +270,8 @@ async def call_mvu(host, action, args):
                     changed = journal(mvu, tree, "manual")
                 except (ValueError, TypeError, RecursionError) as exc:
                     raise OwnerArgumentError(str(exc)) from exc
-            _save(host, play, changed)
-            return _owner_result(host)
+            state = _save(host, play, changed)
+            return {"state": state, "mvuTree": mvu_view(host, play.model_copy(update={'mvu': changed}), full=True)}
     await finish_mvu(
         host,
         controller,
@@ -293,7 +288,7 @@ async def call_mvu(host, action, args):
         raise OwnerArgumentError(
             "The tavern changed during the retry; reopen the MVU panel"
         )
-    return _owner_result(host)
+    return {"state": host.ui_state(), "mvuTree": mvu_view(host, _session(host), full=True)}
 
 
 def _retryable(host, play):

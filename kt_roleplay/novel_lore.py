@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 from .cards import CardFields
 from .cast import NovelSettings, WorldbookSnapshot
-from .lore import LoreContext, LoreEntry, active_entries
+from .lore import LoreContext, active_entries, merge_entries
 from .lore_regex import MatchBudget
 from .lore_templates import render_templates
 from .lore_timing import LoreTiming
@@ -63,19 +63,19 @@ async def novel_lore(
     def render(value: str) -> str:
         return render_tavern_text(value, voice, player)
 
-    selected: list[LoreEntry] = []
-    for row in books:
-        chosen, duplicates = active_entries(
-            row.book, history, cost, render=render, previous=selected,
-            regex_budget=regex_budget, lore_context=ctx, render_dynamic=None,
-            rendered_templates=rendered,
-            trace=trace.entries if trace is not None else None,
-            source=row.name,
+    def select():
+        batches = [active_entries(
+            row.book, history, regex_budget=regex_budget, lore_context=ctx, render_dynamic=None,
+            rendered_templates=rendered, source=row.name,
             timing=timing_by_book.get(row.id) if timing_by_book else None,
-        )
-        selected.extend(chosen)
-        if trace is not None:
-            trace.duplicates += duplicates
+        ) for row in books]
+        return merge_entries(batches, render, cost, frozenset())
+
+    selected, details, duplicates = await to_thread(select)
+    if trace is not None:
+        trace.entries = details
+        trace.duplicates = duplicates
+        trace.regex_timeouts = regex_budget.timeouts
     depths = depth_lore(selected)
     ordered = [entry for entry in selected if entry.position != 'at_depth']
     if depth_entries is None:

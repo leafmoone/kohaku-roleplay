@@ -16,7 +16,6 @@ from .paths import library_dir
 from .play_controls import _save_controls, controls
 from .worldbook import read_worldbook
 from .worldbook_library import (
-    MAX_WORLDBOOK_BYTES,
     WorldbookNotFound,
     archive_entry,
     write_archive_entry,
@@ -24,16 +23,16 @@ from .worldbook_library import (
 
 
 class Archive(Revision):
-    requestId: str = Field(min_length=1, max_length=128)
+    requestId: str = Field(min_length=1)
     tableId: Id
     rowId: Id
     target: Literal["session_snapshot", "library_append", "library_new"] = "session_snapshot"
-    entryName: str = Field(min_length=1, max_length=160)
-    keys: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(max_length=64)
-    content: str = Field(min_length=1, max_length=16000)
+    entryName: str = Field(min_length=1)
+    keys: list[Annotated[str, Field(min_length=1)]]
+    content: str = Field(min_length=1)
     constant: bool = False
     worldbookId: Id | None = None
-    newWorldbookName: str | None = Field(default=None, min_length=1, max_length=120)
+    newWorldbookName: str | None = Field(default=None, min_length=1)
     markArchived: bool = True
     removeRow: bool = False
     bindToSession: bool = False
@@ -55,12 +54,8 @@ def _snapshot(host, state, entry):
         old = next((b.book for b in host.novel.worldbooks(host.binding) if b.id == ref["id"]), None)
     book = old or LoreBook(entries=[])
     idx = len(book.entries)
-    if book.diagnostics()["totalEntries"] >= 4096:
-        raise ValueError("The session worldbook is full")
     addition = read_worldbook({"entries": [entry]}).entries[0]
     book = book.model_copy(update={"entries": [*book.entries, addition]})
-    if len(book.model_dump_json(exclude_defaults=True).encode()) > MAX_WORLDBOOK_BYTES:
-        raise ValueError("The session worldbook exceeds 2 MiB")
     return ref, book, idx
 
 

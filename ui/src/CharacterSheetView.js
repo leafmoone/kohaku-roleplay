@@ -2,7 +2,6 @@ import { computed, ref, watch } from "vue";
 import { ActionButton } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_NOVEL_MEDIA_BYTES,
   normalizeActorMemory,
   normalizeSheet,
   normalizeStateFields,
@@ -124,10 +123,6 @@ export const CharacterSheetView = {
         memory.value.beliefs.length > 0,
     );
 
-    const maxMediaMiB = computed(
-      () => Math.round((DEFAULT_MAX_NOVEL_MEDIA_BYTES / (1024 * 1024)) * 10) / 10,
-    );
-
     watch(actorId, () => {
       localError.value = "";
     });
@@ -144,15 +139,15 @@ export const CharacterSheetView = {
       if (!file || props.busy || !props.runtimeActive || uploading.value || typeof props.onUploadPortrait !== "function") {
         return;
       }
-      const check = validateMediaImageFile(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
+      const check = validateMediaImageFile(file, null);
       if (!check.ok) {
-        localError.value = t("sheetInvalidImageError", { mb: maxMediaMiB.value });
+        localError.value = t("sheetInvalidImageError");
         return;
       }
       uploading.value = true;
       localError.value = "";
       try {
-        const dataUrl = await readFileAsImageDataUrl(file, DEFAULT_MAX_NOVEL_MEDIA_BYTES);
+        const dataUrl = await readFileAsImageDataUrl(file, null);
         await props.onUploadPortrait({
           actor: actorId.value,
           dataUrl,

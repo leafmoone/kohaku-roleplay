@@ -12,7 +12,7 @@ from .portraits import MatchValue
 class PanelSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: FieldKey
-    label: str = Field(min_length=1, max_length=120)
+    label: str = Field(min_length=1)
 
 
 class MeterPanel(PanelSpec):
@@ -27,7 +27,7 @@ class InventoryPanel(PanelSpec):
 
 class Objective(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    label: str = Field(min_length=1, max_length=180)
+    label: str = Field(min_length=1)
     field: FieldKey
     equals: MatchValue
 
@@ -36,23 +36,22 @@ class QuestPanel(PanelSpec):
     type: Literal["quest"]
     status: FieldKey
     completed: str
-    objectives: list[Objective] = Field(default_factory=list, max_length=24)
+    objectives: list[Objective] = Field(default_factory=list)
 
 
 class PanelChoice(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    label: str = Field(min_length=1, max_length=120)
-    text: str = Field(min_length=1, max_length=600)
+    label: str = Field(min_length=1)
+    text: str = Field(min_length=1)
 
 
 class ChoicePanel(PanelSpec):
     type: Literal["choices"]
-    options: list[PanelChoice] = Field(min_length=1, max_length=12)
+    options: list[PanelChoice] = Field(min_length=1)
 
 
 NativePanel = Annotated[MeterPanel | InventoryPanel | QuestPanel | ChoicePanel, Field(discriminator="type")]
 _PANEL = TypeAdapter(NativePanel)
-_MAX_PANELS = 16
 
 
 def _public_index(fields: list[StateField]) -> dict[str, StateField]:
@@ -65,8 +64,8 @@ def read_panels(raw: object, fields: list[StateField]) -> tuple[list[NativePanel
     public = _public_index(fields)
     panels = []
     used = set()
-    rejected = max(0, len(raw) - _MAX_PANELS)
-    for item in raw[:_MAX_PANELS]:
+    rejected = 0
+    for item in raw:
         try:
             panel = _PANEL.validate_python(item)
             if panel.id in used:

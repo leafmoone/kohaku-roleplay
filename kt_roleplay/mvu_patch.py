@@ -112,7 +112,6 @@ def is_patch_command(command: object) -> bool:
 def apply_json_patch(
     values: dict[str, JsonValue],
     text: str,
-    limit: int,
     *,
     observe: MvuObserver | None = None,
     create: bool = False,
@@ -122,8 +121,8 @@ def apply_json_patch(
         commands = json.loads(text, object_pairs_hook=_json_mapping)
     except (ValueError, RecursionError) as exc:
         raise MvuDataError("Invalid MVU JSON Patch array") from exc
-    if not isinstance(commands, list) or not 1 <= len(commands) <= limit:
-        raise MvuDataError("Expected a nonempty bounded MVU JSON Patch array")
+    if not isinstance(commands, list) or not commands:
+        raise MvuDataError("Expected a nonempty MVU JSON Patch array")
     tree = deepcopy(values)
     for command in commands:
         if not isinstance(command, dict):

@@ -24,8 +24,7 @@ from .cast import (
     unique_actor_name,
     write_recipe,
 )
-from .library import get_card, import_card
-from .library_view import cards_view
+from .library import get_card, import_card, matching_cards
 from .novel import Key, SceneError, Story, StoryModel, sheet_from_fields
 from .paths import library_dir
 from .scene_tools import SceneTool
@@ -64,14 +63,8 @@ def save_new_card(directory: Path, card: CardFields) -> str:
 
 
 def search_cards(directory: Path, query: str, in_cast: set[str]) -> list[dict[str, object]]:
-    found = []
-    for row in cards_view(directory)["cards"]:
-        fields = get_card(directory, row["id"]).fields
-        if query and query not in (fields.name + "\n" + fields.description).casefold():
-            continue
-        found.append({"cardId": row["id"], "name": row["name"], "summary": " ".join(fields.description.split())[:240],
-                      "hasPortrait": row["hasPortrait"], "inCast": row["id"] in in_cast})
-    return found
+    return [{"cardId": row["id"], "name": row["name"], "hasPortrait": row["hasPortrait"],
+             "inCast": row["id"] in in_cast} for row in matching_cards(directory, query)]
 
 
 async def add_cast_node(engine, root, binding, member: CastMember, story: Story):
@@ -158,12 +151,12 @@ class CastTool(SceneTool):
 
 class ListLibraryCards(CastTool):
     tool_id = "rp_list_library_cards"
-    tool_description = "Find reusable character cards by name or description. This does not change the cast."
+    tool_description = "Search local names and descriptions. Returns card IDs, names, portrait and cast status only; does not change the cast."
     arguments = Lookup
 
     async def run_scene(self, args: dict, context: ToolContext) -> ToolResult:
         self.host.require_open_scene()
-        query = Lookup.model_validate(args).query.strip().casefold()
+        query = Lookup.model_validate(args).query
         used = {m.cardId for m in self.host.novel.members(self.host.binding) if not m.retired}
         return ToolResult(output=json.dumps({"cards": await to_thread(search_cards, library_dir(), query, used)}, ensure_ascii=False))
 

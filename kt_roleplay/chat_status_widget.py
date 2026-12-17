@@ -294,16 +294,35 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
     router = getattr(binding.host_agent, 'output_router', None)
     if not play.enableChatStatusWidget or play.presentationStyle == 'prose' or router is None:
         return
-    title = f'{play.card.name} · 状态'
-    data = status_data(play, turn)
-    stats, diff, fields = data['stat_data'], data['diff'], data['fields']
+    html = None
     available = app_available(binding)
     rules = display_rules(play.display_regex_rules, play.preset)
     if play.apply_display_regex and rules and available:
         names = {'char': play.card.name, 'user': play.player.name}
-        html = status_document(display_fragments(reply, rules, names))
-        if html and await open_tavern_app(plugin, binding, html, title, 'chat', data):
+        epoch = plugin._prompt_epoch
+        controller = binding.controller
+        message = controller._completed_assistant_message if controller else None
+        html = await asyncio.to_thread(lambda: status_document(display_fragments(reply, rules, names)))
+        if (not plugin._runtime_active or plugin._prompt_epoch is not epoch or plugin.binding is not binding
+                or binding.controller is not controller or controller is None or controller._interrupted
+                or controller._completed_assistant_message is not message):
             return
+        record = plugin._record()
+        if record is None:
+            return
+        latest = TavernSession.model_validate(record)
+        if (latest.cardId != play.cardId or latest.openingId != play.openingId
+                or not latest.enableChatStatusWidget or latest.presentationStyle == 'prose'):
+            return
+        if (not latest.apply_display_regex or names != {'char': latest.card.name, 'user': latest.player.name}
+                or rules != display_rules(latest.display_regex_rules, latest.preset)):
+            html = None
+        play = latest
+    title = f'{play.card.name} · 状态'
+    data = status_data(play, turn)
+    if html and await open_tavern_app(plugin, binding, html, title, 'chat', data):
+        return
+    stats, diff, fields = data['stat_data'], data['diff'], data['fields']
     warning = f"本轮变量结算失败（状态未更新）：{data['settlement_error']}" if data['settlement_failed'] else ''
     if not (stats or fields or warning or diff):
         return

@@ -35,7 +35,6 @@ OLD_EXTENSION_NOTICES = frozenset({
     'Card extensions are retained in the original; script compatibility is opt-in.',
     'Card extensions are retained in the original; external scripts are not executed.',
 })
-MAX_CARD_BYTES = 12 * 1024 * 1024
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 CardFormat = Literal["png", "json", "charx"]
 
@@ -106,8 +105,6 @@ def _png_payload(raw: bytes, *, with_portrait: bool = True) -> tuple[bytes, byte
 
     try:
         with Image.open(BytesIO(raw), formats=("PNG",)) as probe:
-            if probe.width * probe.height > 16_000_000:
-                raise CardError("Card portrait exceeds 16 megapixels")
             probe.verify()
             if not raw.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
                 raise CardError("PNG does not end with a complete IEND chunk")
@@ -183,8 +180,8 @@ def parse_card(raw: bytes) -> ParsedCard:
             if invalid:
                 issues["invalid_scene_rule"] = invalid
         return card.model_copy(update={"media": media, "media_issues": issues, "scene_media_rules": rules, "web_panel": web_panel})
-    if not 0 < len(raw) <= MAX_CARD_BYTES:
-        raise CardError("Choose a non-empty JSON or PNG card no larger than 12 MiB")
+    if not raw:
+        raise CardError("Choose a non-empty JSON or PNG card")
     payload, portrait = _png_payload(raw) if fmt == "png" else (raw, None)
     version, _, data = card_document(payload)
     return _parse_document(version, data, portrait, fmt)
@@ -213,7 +210,7 @@ def _parse_document(version: Literal[1, 2, 3], data: dict, portrait: bytes | Non
         pack = GameplayPack.model_validate(namespace['gameplayPack']) if 'gameplayPack' in namespace else None
     except ValidationError as exc:
         raise CardError('Invalid gameplayPack: provide an installed package name, exact x.y.z version and optional settings object') from exc
-    portraits = read_portraits(namespace.get("portraits", []), definitions, MAX_CARD_BYTES)
+    portraits = read_portraits(namespace.get("portraits", []), definitions)
     panels, bad_panels = read_panels(namespace.get("panels", []), definitions)
     cover = next((p for p in portraits if p.field is None), None)
     if cover is not None:

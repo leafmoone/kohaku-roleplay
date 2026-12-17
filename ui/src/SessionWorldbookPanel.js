@@ -235,7 +235,7 @@ export const SessionWorldbookPanel = {
       if (event.target) event.target.value = "";
       if (!file || props.busy) return;
       localWorldbookError.value = "";
-      if (file.size <= 0 || file.size > 12 * 1024 * 1024) {
+      if (!Number.isFinite(file.size) || file.size <= 0) {
         localWorldbookError.value = t("worldbookInvalidJson");
         return;
       }

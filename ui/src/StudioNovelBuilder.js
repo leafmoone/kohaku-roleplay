@@ -8,9 +8,6 @@ import {
 } from "./helpers.js";
 import { useRoleplayText } from "./strings.js";
 
-const NOVEL_CAST_LIMIT = 32;
-const NOVEL_WORLDBOOK_LIMIT = 8;
-
 function hasAnyCardTag(card, targetTags) {
   const tagsList = Array.isArray(card?.tags) ? card.tags : [];
   const lower = new Set(tagsList.map((tag) => String(tag || "").trim().toLowerCase()));
@@ -59,11 +56,6 @@ export const StudioNovelBuilder = {
     const novelPrologueTitle = ref("");
     const novelPrologueText = ref("");
     const novelProloguePrompt = ref("");
-
-    const novelCastAtLimit = computed(() => props.castIds.length >= NOVEL_CAST_LIMIT);
-    const novelWorldbooksAtLimit = computed(
-      () => novelWorldbookIds.value.length >= NOVEL_WORLDBOOK_LIMIT,
-    );
 
     const narratorCardOptions = computed(() => {
       const tagged = [];
@@ -214,18 +206,17 @@ export const StudioNovelBuilder = {
       const idx = next.indexOf(cardId);
       if (idx >= 0) {
         next.splice(idx, 1);
-        emit("update:castIds", next);
-      } else if (next.length < NOVEL_CAST_LIMIT) {
+      } else {
         next.push(cardId);
-        emit("update:castIds", next);
       }
+      emit("update:castIds", next);
     }
 
     function toggleNovelWorldbook(bookId) {
       const idx = novelWorldbookIds.value.indexOf(bookId);
       if (idx >= 0) {
         novelWorldbookIds.value.splice(idx, 1);
-      } else if (novelWorldbookIds.value.length < NOVEL_WORLDBOOK_LIMIT) {
+      } else {
         novelWorldbookIds.value.push(bookId);
       }
     }
@@ -295,10 +286,6 @@ export const StudioNovelBuilder = {
 
     return {
       t,
-      novelCastLimit: NOVEL_CAST_LIMIT,
-      novelWorldbookLimit: NOVEL_WORLDBOOK_LIMIT,
-      novelCastAtLimit,
-      novelWorldbooksAtLimit,
       novelTitle,
       novelPlayerMode,
       novelPersonaMode,
@@ -335,15 +322,12 @@ export const StudioNovelBuilder = {
       <div class="ktrp-row-between">
         <div>
           <h4>{{ t('studioLaunchNovelTitle') }}</h4>
-          <p class="ktrp-muted">{{ t('studioLaunchNovelHint', { max: novelCastLimit }) }}</p>
+          <p class="ktrp-muted">{{ t('studioLaunchNovelHint') }}</p>
         </div>
-        <span class="ktrp-chip" :class="{ 'ktrp-chip--accent': novelCastAtLimit }" data-testid="kt-rp-novel-cast-count">
-          {{ t('studioNovelSelectedCount', { count: castIds.length, max: novelCastLimit }) }}
+        <span class="ktrp-chip" data-testid="kt-rp-novel-cast-count">
+          {{ t('studioNovelSelectedCount', { count: castIds.length }) }}
         </span>
       </div>
-      <p v-if="novelCastAtLimit" class="ktrp-muted" data-testid="kt-rp-novel-cast-limit-hint">
-        {{ t('studioNovelLimitReached', { max: novelCastLimit }) }}
-      </p>
 
       <div class="ktrp-form-grid">
         <div class="ktrp-field-block">
@@ -405,7 +389,6 @@ export const StudioNovelBuilder = {
             v-model="novelPlayerName"
             type="text"
             class="ktrp-input"
-            maxlength="80"
             :placeholder="t('novelDefaultPlayerName')"
             data-testid="kt-rp-novel-player-name"
             @input="onNovelPlayerTextInput"
@@ -418,7 +401,6 @@ export const StudioNovelBuilder = {
             v-model="novelPlayerPersona"
             rows="2"
             class="ktrp-textarea"
-            maxlength="4000"
             :placeholder="t('novelPlayerPersonaPlaceholder')"
             data-testid="kt-rp-novel-player-persona"
             @input="onNovelPlayerTextInput"
@@ -459,13 +441,11 @@ export const StudioNovelBuilder = {
             v-for="card in cards"
             :key="card.id"
             class="ktrp-cast-check"
-            :class="{ 'is-disabled': novelCastAtLimit && !castIds.includes(card.id) }"
             :data-testid="'kt-rp-novel-pick-' + card.id"
           >
             <input
               type="checkbox"
               :checked="castIds.includes(card.id)"
-              :disabled="novelCastAtLimit && !castIds.includes(card.id)"
               @change="toggleNovelCast(card.id)"
             />
             <span>{{ card.name }}</span>
@@ -581,7 +561,9 @@ export const StudioNovelBuilder = {
       </div>
 
       <div class="ktrp-field-block">
-        <span class="ktrp-label">{{ t('novelWorldbooksLabel', { max: novelWorldbookLimit }) }}</span>
+        <span class="ktrp-label" data-testid="kt-rp-novel-worldbooks-label">
+          {{ t('novelWorldbooksLabel', { count: novelWorldbookIds.length }) }}
+        </span>
         <div
           v-if="worldbooks.length"
           class="ktrp-cast-picker"
@@ -591,12 +573,10 @@ export const StudioNovelBuilder = {
             v-for="wb in worldbooks"
             :key="wb.id"
             class="ktrp-cast-check"
-            :class="{ 'is-disabled': novelWorldbooksAtLimit && !novelWorldbookIds.includes(wb.id) }"
           >
             <input
               type="checkbox"
               :checked="novelWorldbookIds.includes(wb.id)"
-              :disabled="novelWorldbooksAtLimit && !novelWorldbookIds.includes(wb.id)"
               :data-testid="'kt-rp-novel-worldbook-' + wb.id"
               @change="toggleNovelWorldbook(wb.id)"
             />
@@ -631,7 +611,6 @@ export const StudioNovelBuilder = {
           v-model="novelPremise"
           rows="2"
           class="ktrp-textarea"
-          maxlength="8000"
           :placeholder="t('novelPremisePlaceholder')"
           data-testid="kt-rp-novel-premise"
         />
@@ -644,7 +623,6 @@ export const StudioNovelBuilder = {
           v-model="novelSheetHint"
           type="text"
           class="ktrp-input"
-          maxlength="1000"
           :placeholder="t('novelSheetHintPlaceholder')"
           data-testid="kt-rp-novel-sheet-hint"
         />
@@ -672,7 +650,6 @@ export const StudioNovelBuilder = {
             v-model="novelPrologueTitle"
             type="text"
             class="ktrp-input"
-            maxlength="200"
             :placeholder="t('novelPrologueTitleDefault')"
             data-testid="kt-rp-novel-prologue-title"
           />
@@ -684,7 +661,6 @@ export const StudioNovelBuilder = {
             v-model="novelPrologueText"
             rows="4"
             class="ktrp-textarea"
-            maxlength="20000"
             :placeholder="t('novelPrologueTextPlaceholder')"
             data-testid="kt-rp-novel-prologue-text"
           />
@@ -699,7 +675,6 @@ export const StudioNovelBuilder = {
             v-model="novelProloguePrompt"
             rows="3"
             class="ktrp-textarea"
-            maxlength="4000"
             :placeholder="t('novelProloguePromptPlaceholder')"
             data-testid="kt-rp-novel-prologue-prompt"
           />

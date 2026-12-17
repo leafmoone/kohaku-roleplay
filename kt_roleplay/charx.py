@@ -4,8 +4,10 @@ import binascii
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from io import BytesIO
+from io import DEFAULT_BUFFER_SIZE, BytesIO
 from pathlib import PurePosixPath
+from shutil import copyfileobj
+from typing import IO
 from urllib.parse import unquote
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 from zlib import error as DeflateError
@@ -14,11 +16,6 @@ from pydantic import BaseModel, ConfigDict
 
 from .errors import CardError
 
-MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
-_MAX_MEMBERS = 512
-_MAX_UNPACKED_BYTES = 96 * 1024 * 1024
-_MAX_MEMBER_BYTES = 8 * 1024 * 1024
-_MAX_IMAGE_PIXELS = 16_000_000
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")
 _COMPRESSIONS = (ZIP_STORED, ZIP_DEFLATED)
@@ -46,18 +43,15 @@ def _local_path(name: str) -> bool:
 
 @contextmanager
 def open_charx(raw: bytes) -> Iterator[tuple[ZipFile, dict[str, ZipInfo]]]:
-    if not 0 < len(raw) <= MAX_ARCHIVE_BYTES:
-        raise CardError("Choose a non-empty CHARX archive of at most 32 MiB")
+    if not raw:
+        raise CardError("Choose a non-empty CHARX archive")
     try:
         archive = ZipFile(BytesIO(raw))
     except _ARCHIVE_ERRORS as exc:
         raise CardError("Cannot read the CHARX archive") from exc
     with archive:
-        members = archive.infolist()
-        if len(members) > _MAX_MEMBERS or sum(item.file_size for item in members) > _MAX_UNPACKED_BYTES:
-            raise CardError("CHARX archive exceeds the unpacked size or entry limit")
         index = {}
-        for item in members:
+        for item in archive.infolist():
             name = item.filename.removesuffix("/") if item.is_dir() else item.filename
             mode = (item.external_attr >> 16) & 0o170000
             if (not _local_path(name) or item.filename != item.orig_filename or name in index
@@ -65,46 +59,58 @@ def open_charx(raw: bytes) -> Iterator[tuple[ZipFile, dict[str, ZipInfo]]]:
                 raise CardError("CHARX archive contains an unsafe, duplicate, or encrypted entry")
             index[name] = item
         manifest = index.get("card.json")
-        if manifest is None or manifest.is_dir() or not 0 < manifest.file_size <= _MAX_MEMBER_BYTES:
+        if manifest is None or manifest.is_dir() or not manifest.file_size:
             raise CardError("CHARX archive needs a readable card.json at its root")
         yield archive, index
 
 
-def _member(archive: ZipFile, item: ZipInfo) -> bytes:
+@contextmanager
+def _open_member(archive: ZipFile, item: ZipInfo) -> Iterator[IO[bytes]]:
     if item.compress_type not in _COMPRESSIONS:
         raise CardError("CHARX reads only stored and deflated ZIP entries")
-    if item.is_dir() or not 0 < item.file_size <= _MAX_MEMBER_BYTES:
-        raise CardError("CHARX file exceeds the per-entry size limit or is empty")
+    if item.is_dir() or not item.file_size:
+        raise CardError("CHARX entry must be a non-empty file")
     try:
         with archive.open(item) as stream:
-            data = stream.read(_MAX_MEMBER_BYTES + 1)
+            yield stream
+            # Some image decoders stop before EOF. Finish the ZIP length and CRC checks.
+            while stream.read(DEFAULT_BUFFER_SIZE):
+                pass
+            if stream.tell() != item.file_size:
+                raise CardError('CHARX entry length does not match its directory')
     except _ARCHIVE_ERRORS as exc:
         raise CardError(f'Cannot read CHARX entry {item.filename!r}') from exc
-    if len(data) != item.file_size:
-        raise CardError("CHARX entry length does not match its directory")
-    return data
+
+
+def _member(archive: ZipFile, item: ZipInfo) -> bytes:
+    with _open_member(archive, item) as stream, BytesIO() as output:
+        copyfileobj(stream, output)
+        return output.getvalue()
 
 
 def read_charx_card(archive: ZipFile, index: dict[str, ZipInfo]) -> bytes:
     return _member(archive, index["card.json"])
 
 
-def _image(data: bytes, bounds: tuple[int, int]) -> bytes:
+def _image(archive: ZipFile, item: ZipInfo, bounds: tuple[int, int] | None) -> bytes:
     from PIL import Image, ImageOps, UnidentifiedImageError
 
     try:
-        with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as probe:
-            if probe.width * probe.height > _MAX_IMAGE_PIXELS:
-                raise CardError("CHARX image exceeds the pixel limit")
-            probe.verify()
-        with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as image:
-            display = ImageOps.exif_transpose(image)
-            display.thumbnail(bounds)
-            display = display.convert("RGBA")
-            display.info.clear()
-            out = BytesIO()
-            display.save(out, format="PNG")
-            return out.getvalue()
+        with _open_member(archive, item) as stream:
+            with Image.open(stream, formats=_IMAGE_FORMATS) as probe:
+                probe.verify()
+            stream.seek(0)
+            with Image.open(stream, formats=_IMAGE_FORMATS) as image:
+                if bounds is None:
+                    image.load()
+                    return b''
+                display = ImageOps.exif_transpose(image)
+                display.thumbnail(bounds)
+                display = display.convert('RGBA')
+                display.info.clear()
+                out = BytesIO()
+                display.save(out, format='PNG')
+                return out.getvalue()
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
         raise CardError("Invalid CHARX image") from exc
 
@@ -114,11 +120,9 @@ def inspect_charx_media(archive: ZipFile, index: dict[str, ZipInfo], declared: o
         return [], None, {"invalid_asset": 1} if declared is not None else {}
     media = []
     warnings = Counter()
-    if len(declared) > _MAX_MEMBERS:
-        warnings["unsupported_asset"] = len(declared) - _MAX_MEMBERS
     checked_paths: dict[str, bool] = {}
     cover = None
-    for i, row in enumerate(declared[:_MAX_MEMBERS]):
+    for i, row in enumerate(declared):
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("name", "type", "uri")):
             warnings["invalid_asset"] += 1
             continue
@@ -142,7 +146,7 @@ def inspect_charx_media(archive: ZipFile, index: dict[str, ZipInfo], declared: o
         needs_cover = kind == "icon" and cover is None
         if checked_paths.get(path) is not False and (path not in checked_paths or needs_cover):
             try:
-                checked = _image(_member(archive, item), (480, 640))
+                checked = _image(archive, item, (480, 640) if needs_cover else None)
                 checked_paths[path] = True
                 if needs_cover:
                     cover = checked
@@ -160,4 +164,4 @@ def read_charx_image(raw: bytes, member: str) -> bytes:
         item = index.get(member)
         if item is None:
             raise CardError("CHARX image is missing")
-        return _image(_member(archive, item), (1600, 1200))
+        return _image(archive, item, (1600, 1200))

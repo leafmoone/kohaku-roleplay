@@ -21,13 +21,11 @@ from kohakuterrarium.parsing import is_action_event, parse_full
 from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
 from pydantic import Field, ValidationError
 
-from .card_scripts import MAX_MESSAGE_SNIPPET
 from .cards import CardError
 from .chat_status_widget import emit_chat_status
 from .director_state import AuthorNote
 from .errors import SettlementRejected
 from .gameplay_pack import GameplayPackUnavailable, tavern_creature
-from .header_summary import MAX_HEADER_PINS
 from .library import CardNotFound, get_card
 from .library_view import card_detail, cards_view, media_view, portrait_view
 from .memory_fork import finish_tavern
@@ -103,7 +101,7 @@ class Notes(Arguments):
 
 
 class MvuSelection(Arguments):
-    ids: list[str] = Field(max_length=128)
+    ids: list[str]
 
 
 class DisplayRegexToggle(Arguments):
@@ -436,9 +434,9 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
             return plugin.ui_state()
         if action == "set_header_pins" and plugin.mode == "tavern" and (record := plugin._record()) is not None:
             pins = args.get("ids")
-            if (set(args) != {"ids"} or not isinstance(pins, list) or len(pins) > MAX_HEADER_PINS
+            if (set(args) != {"ids"} or not isinstance(pins, list)
                     or any(not isinstance(key, str) for key in pins) or len(set(pins)) != len(pins)):
-                raise OwnerArgumentError("Choose up to eight different public summary items")
+                raise OwnerArgumentError("Choose distinct public summary items")
             view = plugin.ui_state()
             summary = view["headerSummary"]
             if not isinstance(summary, dict) or not set(pins).issubset(item["id"] for item in summary["options"]):
@@ -828,7 +826,7 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
                                    parent_branch_path=agent._parent_branch_path)
                 break
     if (active := plugin._script_turn()) is not None:
-        await plugin._scripts.fire('assistant', sequence=active[1], args={'text':response[:MAX_MESSAGE_SNIPPET]})
+        await plugin._scripts.fire('assistant', sequence=active[1], args={'text':response})
     record = plugin._record()
     if not plugin._runtime_active or not record or plugin.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
         return None

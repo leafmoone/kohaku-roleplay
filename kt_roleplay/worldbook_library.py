@@ -11,9 +11,6 @@ from .library import CardNotFound, _open, get_card
 from .lore import LoreBook
 from .worldbook import read_worldbook
 
-MAX_WORLDBOOK_BYTES = 2 * 1024 * 1024
-_MAX_ENTRIES = 4_096
-
 
 class WorldbookReference(TypedDict):
     id: str
@@ -30,8 +27,8 @@ class WorldbookNotFound(KeyError):
 
 
 def _document(original: bytes) -> dict:
-    if not 0 < len(original) <= MAX_WORLDBOOK_BYTES:
-        raise CardError("Choose a non-empty JSON worldbook no larger than 2 MiB")
+    if not original:
+        raise CardError("Choose a non-empty JSON worldbook")
     try:
         value = json.loads(original.decode("utf-8-sig"))
         # Reject lone JSON surrogates and non-standard numbers before building display or prompt text.
@@ -40,8 +37,6 @@ def _document(original: bytes) -> dict:
         raise CardError("Worldbook data must be a UTF-8 JSON document") from exc
     if not isinstance(value, dict):
         raise CardError("Worldbook root must be an object")
-    if isinstance(entries := value.get("entries"), (dict, list)) and len(entries) > _MAX_ENTRIES:
-        raise CardError(f"A library worldbook can contain at most {_MAX_ENTRIES} entries")
     return value
 
 
@@ -49,8 +44,8 @@ def _name(name: str) -> str:
     name = name.strip()
     if name.lower().endswith(".json"):
         name = name[:-5].rstrip()
-    if not name or len(name) > 120 or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in name):
-        raise CardError("Worldbook name must contain 1–120 visible characters")
+    if not name or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in name):
+        raise CardError("Worldbook name must contain visible characters")
     return name
 
 

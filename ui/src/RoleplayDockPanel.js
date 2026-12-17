@@ -178,7 +178,7 @@ export const RoleplayDockPanel = {
     const headerPinsBusy = ref(false);
     const headerPinsError = ref("");
     const headerPinsSaved = ref(false);
-    const headerPinsLimitReached = ref(false);
+    const headerPinIds = computed(() => new Set(headerPinsDraft.value));
     const panelMoreExpanded = ref(false);
     const libraryNavUnavailable = ref(typeof openTab !== "function");
     let headerPinsSeq = 0;
@@ -1094,12 +1094,12 @@ export const RoleplayDockPanel = {
       const pinned = Array.isArray(raw.pinned)
         ? raw.pinned.filter((id) => typeof id === "string" && optionSet.has(id))
         : [];
-      const maxPins = Number.isInteger(raw.maxPins) && raw.maxPins > 0 ? raw.maxPins : 8;
-      return {
-        options,
-        pinned,
-        maxPins,
-      };
+      const maxPins = Number.isInteger(raw.maxPins) && raw.maxPins > 0 ? raw.maxPins : null;
+      return { options, optionSet, pinned, maxPins };
+    });
+    const headerPinsRemaining = computed(() => {
+      const max = sessionHeaderSummary.value?.maxPins;
+      return max == null ? Infinity : max - headerPinsDraft.value.length;
     });
 
     // Reset session-scoped transient states whenever session/creature/card scope changes
@@ -1125,7 +1125,6 @@ export const RoleplayDockPanel = {
       headerPinsBusy.value = false;
       headerPinsError.value = "";
       headerPinsSaved.value = false;
-      headerPinsLimitReached.value = false;
       branchActionBusy.value = false;
       greetingSwipeBusy.value = false;
       storyChoicesBusy.value = false;
@@ -1184,18 +1183,11 @@ export const RoleplayDockPanel = {
         if (!summary) {
           headerPinsDraft.value = [];
           headerPinsDirty.value = false;
-          headerPinsLimitReached.value = false;
           return;
         }
-        const optionIds = new Set(summary.options.map((o) => o.id));
-        if (!headerPinsDirty.value) {
-          headerPinsDraft.value = [...summary.pinned];
-        } else {
-          headerPinsDraft.value = headerPinsDraft.value.filter((id) => optionIds.has(id));
-        }
-        if (headerPinsDraft.value.length < summary.maxPins) {
-          headerPinsLimitReached.value = false;
-        }
+        headerPinsDraft.value = headerPinsDirty.value
+          ? headerPinsDraft.value.filter((id) => summary.optionSet.has(id))
+          : [...summary.pinned];
       },
       { immediate: true, deep: true },
     );
@@ -1617,7 +1609,7 @@ export const RoleplayDockPanel = {
       if (event.target) event.target.value = "";
       if (!file || busy.value || novelWorldbookBusy.value || !novelView.value.active) return;
       novelWorldbookError.value = "";
-      if (file.size <= 0 || file.size > 12 * 1024 * 1024) {
+      if (!Number.isFinite(file.size) || file.size <= 0) {
         novelWorldbookError.value = t("worldbookInvalidJson");
         return;
       }
@@ -1725,49 +1717,30 @@ export const RoleplayDockPanel = {
     function toggleHeaderPinOption(id, event) {
       const summary = sessionHeaderSummary.value;
       if (!summary || busy.value || headerPinsBusy.value || !id) return;
-      if (!summary.options.some((o) => o.id === id)) return;
-      const list = [...headerPinsDraft.value];
-      const idx = list.indexOf(id);
-      if (idx >= 0) {
-        list.splice(idx, 1);
-        headerPinsDraft.value = list;
-        headerPinsDirty.value = true;
-        headerPinsError.value = "";
-        headerPinsSaved.value = false;
-        headerPinsLimitReached.value = false;
-      } else if (list.length < summary.maxPins) {
-        list.push(id);
-        headerPinsDraft.value = list;
-        headerPinsDirty.value = true;
-        headerPinsError.value = "";
-        headerPinsSaved.value = false;
-        headerPinsLimitReached.value = false;
+      if (!summary.optionSet.has(id)) return;
+      if (headerPinIds.value.has(id)) {
+        headerPinsDraft.value = headerPinsDraft.value.filter((pin) => pin !== id);
+      } else if (headerPinsRemaining.value > 0) {
+        headerPinsDraft.value.push(id);
       } else {
-        if (event?.target) {
-          event.target.checked = false;
-        }
-        headerPinsSaved.value = false;
-        headerPinsLimitReached.value = true;
+        if (event?.target) event.target.checked = false;
+        return;
       }
+      headerPinsDirty.value = true;
+      headerPinsError.value = "";
+      headerPinsSaved.value = false;
     }
 
     async function saveHeaderSummaryPins() {
       const summary = sessionHeaderSummary.value;
-      if (!summary || busy.value || headerPinsBusy.value) return;
+      if (!summary || busy.value || headerPinsBusy.value || headerPinsRemaining.value < 0) return;
       const scopeSnap = tavernScopeKey.value;
       const seq = ++headerPinsSeq;
       const pushSnap = livePushSeq;
-      const optionIds = new Set(summary.options.map((o) => o.id));
-      const ids = headerPinsDraft.value.filter((id) => optionIds.has(id));
-      if (ids.length > summary.maxPins) {
-        headerPinsLimitReached.value = true;
-        headerPinsError.value = t("headerSummaryLimitReached", { max: summary.maxPins });
-        return;
-      }
+      const ids = headerPinsDraft.value.filter((id) => summary.optionSet.has(id));
       headerPinsBusy.value = true;
       headerPinsError.value = "";
       headerPinsSaved.value = false;
-      headerPinsLimitReached.value = false;
       actionError.value = "";
       try {
         const nextView = await owner.call("set_header_pins", { ids });
@@ -2085,7 +2058,7 @@ export const RoleplayDockPanel = {
       if (event.target) event.target.value = "";
       if (!file || busy.value || tavernJsonlBusy.value || !canImportTavernJsonl.value) return;
       tavernJsonlError.value = "";
-      if (file.size <= 0 || file.size > 16 * 1024 * 1024) {
+      if (!Number.isFinite(file.size) || file.size <= 0) {
         tavernJsonlError.value = t("tavernJsonlInvalidFile");
         return;
       }
@@ -2399,11 +2372,11 @@ export const RoleplayDockPanel = {
       invokeCardScriptButton,
       sessionHeaderSummary,
       headerPinsDraft,
-      headerPinsDirty,
+      headerPinIds,
       headerPinsBusy,
       headerPinsError,
       headerPinsSaved,
-      headerPinsLimitReached,
+      headerPinsRemaining,
       panelMoreExpanded,
       libraryNavUnavailable,
       headerPinTestId,
@@ -3624,18 +3597,19 @@ export const RoleplayDockPanel = {
                 data-testid="kt-rp-header-pins-count"
               >
                 {{
-                  t('headerSummaryCount', {
-                    count: headerPinsDraft.length,
-                    max: sessionHeaderSummary.maxPins,
-                  })
+                  sessionHeaderSummary.maxPins === null
+                    ? t('headerSummaryPinnedCount', { count: headerPinsDraft.length })
+                    : t('headerSummaryCount', { count: headerPinsDraft.length, max: sessionHeaderSummary.maxPins })
                 }}
               </span>
             </div>
             <p class="ktrp-muted">
-              {{ t('headerSummaryHint', { max: sessionHeaderSummary.maxPins }) }}
+              {{ sessionHeaderSummary.maxPins === null
+                ? t('headerSummaryPinHint')
+                : t('headerSummaryHint', { max: sessionHeaderSummary.maxPins }) }}
             </p>
             <p
-              v-if="headerPinsLimitReached || headerPinsDraft.length >= sessionHeaderSummary.maxPins"
+              v-if="headerPinsRemaining <= 0"
               class="ktrp-muted"
               role="status"
               data-testid="kt-rp-header-pins-limit-hint"
@@ -3670,8 +3644,8 @@ export const RoleplayDockPanel = {
                 >
                   <input
                     type="checkbox"
-                    :checked="headerPinsDraft.includes(opt.id)"
-                    :disabled="busy || headerPinsBusy"
+                    :checked="headerPinIds.has(opt.id)"
+                    :disabled="busy || headerPinsBusy || (headerPinsRemaining <= 0 && !headerPinIds.has(opt.id))"
                     :data-testid="headerPinTestId(opt.id)"
                     :data-pin-id="opt.id"
                     @change="toggleHeaderPinOption(opt.id, $event)"
@@ -3683,7 +3657,7 @@ export const RoleplayDockPanel = {
                 <ActionButton
                   size="sm"
                   variant="primary"
-                  :disabled="busy || headerPinsBusy"
+                  :disabled="busy || headerPinsBusy || headerPinsRemaining < 0"
                   data-testid="kt-rp-header-pins-save-btn"
                   @click="saveHeaderSummaryPins"
                 >

@@ -170,7 +170,7 @@ def _history(root):
 
 
 def recent_dice(host):
-    return [r.public() for r in reversed(_history(host)[-8:])]
+    return [r.public() for r in reversed(_history(host))]
 
 
 def _store_roll(root, receipt):
@@ -181,7 +181,7 @@ def _store_roll(root, receipt):
         rows.append(receipt)
     else:
         rows[idx] = receipt
-    wire = [r.model_dump() for r in rows[-30:]]
+    wire = [r.model_dump() for r in rows]
     if root.mode == "tavern":
         writes = [
             (

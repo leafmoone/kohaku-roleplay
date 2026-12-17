@@ -100,8 +100,8 @@ class ChoiceOption(StoryModel):
 
     @field_validator("tag")
     @classmethod
-    def short_tag(cls, value: str) -> str:
-        return value.strip()[:24].rstrip()
+    def clean_tag(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("summary")
     @classmethod
@@ -172,7 +172,7 @@ class Story(StoryModel):
     cast: list[Key]
     lore_activation: dict[str,dict[str,int]] = Field(default_factory=dict)
     memory_tables: MemoryTableStore = Field(default_factory=MemoryTableStore)
-    objectives: list[ObjectiveItem] = Field(default_factory=list, max_length=30)
+    objectives: list[ObjectiveItem] = Field(default_factory=list)
     author_note: AuthorNote = Field(default_factory=AuthorNote)
     completed: int = 0
     latest_prose: str = ""
@@ -272,11 +272,9 @@ def patch_sheet(sheet: CharacterSheet, patch: SheetPatch) -> CharacterSheet:
 
 def patch_memory(memory: ActorMemory, patch: MemoryPatch, legacy_fact: str) -> ActorMemory:
     facts = [*memory.facts_witnessed, *patch.add_facts, *([legacy_fact] if legacy_fact else [])]
-    older = [" ".join(text.split())[:200] for text in facts[:-12]]
-    summary = "\n".join(filter(None, [memory.summary, *older]))[-2000:]
     beliefs = list(dict.fromkeys([*(belief for belief in memory.beliefs if belief not in patch.clear_beliefs), *patch.add_beliefs]))
-    return ActorMemory(impressions={**memory.impressions, **patch.impressions}, facts_witnessed=facts[-12:],
-                       beliefs=beliefs, summary=summary)
+    return ActorMemory(impressions={**memory.impressions, **patch.impressions}, facts_witnessed=facts,
+                       beliefs=beliefs, summary=memory.summary)
 
 
 def actor_memory(story: Story, actor: str) -> ActorMemory:

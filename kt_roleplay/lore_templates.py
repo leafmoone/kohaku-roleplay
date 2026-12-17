@@ -91,7 +91,7 @@ def render_templates(texts: list[str], values: dict, player: str) -> tuple[dict[
         env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ}
         try:
             result = subprocess.run([sys.executable, '-I', '-B', str(worker), 'lore'], cwd=worker.parent, env=env, check=False,
-                                    input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+                                    input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
             wire = result.stdout
         except subprocess.TimeoutExpired as exc:
             wire = exc.stdout or b''

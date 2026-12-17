@@ -76,8 +76,21 @@ def import_card(directory: Path, original: bytes) -> CardSummary:
 
 
 def list_cards(directory: Path) -> list[CardSummary]:
+    return matching_cards(directory, '')
+
+
+def matching_cards(directory: Path, query: str) -> list[CardSummary]:
+    """Match locally without loading portraits, scripts or parsed worldbooks for each candidate."""
+    needle = query.strip().casefold()
     with _open(directory) as db:
-        return [CardSummary(id=k, name=n, version=v, hasPortrait=bool(p)) for k,n,v,p in db.execute("SELECT id,name,version,portrait IS NOT NULL FROM cards ORDER BY name COLLATE NOCASE,id")]
+        rows = db.execute("""
+            SELECT id, name, version, portrait IS NOT NULL,
+                   CASE WHEN ? THEN json_extract(card, '$.fields.description') END
+            FROM cards ORDER BY name COLLATE NOCASE, id
+        """, (bool(needle),))
+        return [CardSummary(id=k, name=n, version=v, hasPortrait=bool(p))
+                for k, n, v, p, description in rows
+                if not needle or needle in (n + '\n' + (description or '')).casefold()]
 
 
 def get_card(directory: Path, key: str, *, with_scripts: bool = False) -> ParsedCard:

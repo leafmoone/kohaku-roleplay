@@ -15,29 +15,29 @@ Status = Literal["active", "completed", "failed"]
 
 
 class ObjectiveItem(Input):
-    id: str = Field(min_length=1, max_length=100)
-    title: str = Field(min_length=1, max_length=160)
+    id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
     status: Status = "active"
-    note: str = Field(default="", max_length=400)
+    note: str = ""
 
 
 class SetNote(Input):
-    text: str = Field(max_length=2000)
+    text: str
     once: bool
 
 
 class AuthorNote(SetNote):
-    text: str = Field(default="", max_length=2000)
+    text: str = ""
     once: bool = False
     revision: int = Field(default=0, ge=0)
 
 
 class ObjectiveChange(Input):
     action: Literal["add", "update", "remove"]
-    id: str | None = Field(default=None, min_length=1, max_length=100)
-    title: str | None = Field(default=None, min_length=1, max_length=160)
+    id: str | None = Field(default=None, min_length=1)
+    title: str | None = Field(default=None, min_length=1)
     status: Status | None = None
-    note: str | None = Field(default=None, max_length=400)
+    note: str | None = None
 
 
 def change_objectives(
@@ -45,10 +45,8 @@ def change_objectives(
 ) -> list[ObjectiveItem]:
     fields = change.model_dump(exclude={"action", "id"}, exclude_none=True)
     if change.action == "add":
-        if change.id or not change.title or len(items) >= 30:
-            raise ValueError(
-                "Add requires a title, no existing ID, and room for another objective (maximum 30)"
-            )
+        if change.id or not change.title:
+            raise ValueError("Add requires a title and no existing ID")
         return [
             *items,
             ObjectiveItem.model_validate({"id": "obj_" + uuid4().hex[:12], **fields}),

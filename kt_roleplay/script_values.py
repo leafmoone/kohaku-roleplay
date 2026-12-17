@@ -30,8 +30,6 @@ def validated_script_values(values: dict[str, JsonValue], proposed: JsonValue) -
             for key, value in before.items():
                 gather(value, after[key], [*path, key])
         elif not json_equal(before, after):
-            if len(changes) == 32:
-                raise CardScriptError("Too many card script changes in one batch")
             changes.append(MvuChange(path=path, op="set", value=after))
 
     assert_js_numbers(proposed)

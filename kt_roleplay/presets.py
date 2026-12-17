@@ -20,7 +20,6 @@ from pydantic import (
 from .errors import CardError
 from .st_macros import clean_macros, has_unknown_macros
 
-MAX_PRESET_BYTES = 4 * 1024 * 1024
 BUILTIN_IMMERSIVE_ID = '__builtin_immersive__'
 BUILTIN_MINIMAL_ID = '__builtin_roleplay_free__'
 BUILTIN_R18_ID = '__builtin_r18__'
@@ -109,7 +108,7 @@ def compile_rule(pattern: str):
 class PromptRegexRule(Model):
     id: Key
     name: Key
-    pattern: str = Field(min_length=1, max_length=2000)
+    pattern: str = Field(min_length=1)
     replacement: str = ''
     placement: list[Literal['user', 'assistant']] = Field(default_factory=lambda: ['assistant'], min_length=1, max_length=2)
     minDepth: int | None = Field(default=None, ge=0)
@@ -162,7 +161,7 @@ class PresetDiagnostics(Model):
 
 class PresetContent(Model):
     sampling: PresetSampling = Field(default_factory=PresetSampling)
-    regexRules: list[PresetRegexRule] = Field(default_factory=list, max_length=128)
+    regexRules: list[PresetRegexRule] = Field(default_factory=list)
     prefill: str = ''
     name: Key
     groups: list[PresetGroup]
@@ -410,7 +409,7 @@ def parse_st_regex_rules(raw: object) -> tuple[list[PromptRegexRule], int]:
     rules = []
     used = set()
     for i, row in enumerate(raw):
-        if not isinstance(row, dict) or row.get('disabled') is True or len(rules) >= 128:
+        if not isinstance(row, dict) or row.get('disabled') is True:
             continue
         places = row.get('placement', [2])
         if not isinstance(places, list):
@@ -497,8 +496,8 @@ def _from_st(source: dict, name: str) -> PresetDocument:
 
 
 def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) -> PresetDocument:
-    if not 0 < len(original) <= MAX_PRESET_BYTES:
-        raise CardError('Choose a non-empty JSON preset no larger than 4 MiB')
+    if not original:
+        raise CardError('Choose a non-empty JSON preset')
     try:
         source = json.loads(original.decode('utf-8-sig'))
         if isinstance(source, dict) and 'prompts' in source and 'schemaVersion' not in source:
@@ -514,8 +513,8 @@ def parse_preset_bytes(original: bytes, name: str, *, clean_only: bool = False) 
     name = re.sub(r'\.json$', '', name.strip(), flags=re.IGNORECASE).strip()
     if not name and isinstance(embedded := source.get('name'), str):
         name = embedded.strip()
-    if not name or len(name) > 200 or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in name):
-        raise CardError('Expected a visible preset file name (1–200 characters)')
+    if not name or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in name):
+        raise CardError('Expected a non-empty preset name without control characters or invalid Unicode')
     if 'schemaVersion' in source:
         if type(source['schemaVersion']) is not int or source['schemaVersion'] != 1:
             raise CardError('Unsupported native preset schema version')
@@ -587,12 +586,7 @@ def export_preset_st_json(doc: PresetDocument) -> bytes:
         payload['extensions'] = {'regex_scripts': [{'id': r.id, 'scriptName': r.name, 'findRegex': r.pattern, 'replaceString': r.replacement,
             'placement': [1 if role == 'user' else 2 for role in r.placement], 'promptOnly': r.promptOnly, 'markdownOnly': r.markdownOnly,
             'disabled': not r.enabled, 'minDepth': r.minDepth, 'maxDepth': r.maxDepth} for r in doc.regexRules]}
-    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
-    if len(raw) > MAX_PRESET_BYTES:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        if len(raw) > MAX_PRESET_BYTES:
-            raise CardError('Even compact SillyTavern export exceeds the 4 MiB preset limit')
-    return raw
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
 
 
 def active_counts(blocks: list[PresetBlock]) -> dict[str, int]:

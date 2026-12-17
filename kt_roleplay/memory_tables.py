@@ -8,9 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from .mvu_history import attempt
 
-Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
-Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-Cell = Annotated[str, Field(max_length=600)]
+Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Mode = Literal["inline", "fork"]
 
 
@@ -30,17 +29,17 @@ class MemoryColumn(Strict):
 
 class MemoryRow(Strict):
     id: Id
-    cells: dict[Id, Cell] = Field(default_factory=dict, max_length=12)
+    cells: dict[Id, str] = Field(default_factory=dict)
     archived: bool = False
 
 
 class MemoryTable(Strict):
     id: Id
     name: Label
-    description: str = Field(default="", max_length=240)
+    description: str = ""
     enabled: bool = True
-    columns: list[MemoryColumn] = Field(min_length=1, max_length=12)
-    rows: list[MemoryRow] = Field(default_factory=list, max_length=120)
+    columns: list[MemoryColumn] = Field(min_length=1)
+    rows: list[MemoryRow] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def coherent(self):
@@ -59,7 +58,7 @@ class MemoryTableStore(Strict):
     revision: int = Field(default=0, ge=0)
     auto_mode: Mode = "inline"
     auto_memory_interval: int = Field(default=0, ge=0, le=100)
-    tables: list[MemoryTable] = Field(default_factory=list, max_length=16)
+    tables: list[MemoryTable] = Field(default_factory=list)
     last_attempt: dict | None = None
     last_diff: dict | None = None
     settled_turn: int | None = None
@@ -85,7 +84,7 @@ class MemoryOp(Strict):
     op: Literal["add_row", "update_row", "delete_row"]
     tableId: Id
     rowId: Id | None = None
-    cells: dict[str, Cell] | None = Field(default=None, max_length=12)
+    cells: dict[str, str] | None = None
 
 
 class OwnerOp(MemoryOp):
@@ -93,7 +92,7 @@ class OwnerOp(MemoryOp):
 
 
 class ToolBatch(Strict):
-    ops: list[MemoryOp] = Field(min_length=1, max_length=32)
+    ops: list[MemoryOp] = Field(min_length=1)
 
 
 class Revision(Strict):
@@ -101,7 +100,7 @@ class Revision(Strict):
 
 
 class ManualBatch(Revision):
-    ops: list[OwnerOp] = Field(min_length=1, max_length=32)
+    ops: list[OwnerOp] = Field(min_length=1)
 
 
 class InitTemplates(Revision):
@@ -128,9 +127,9 @@ class SchemaChange(Revision):
     op: Literal["create_table", "update_table", "delete_table"]
     tableId: Id | None = None
     name: Label | None = None
-    description: str | None = Field(default=None, max_length=240)
+    description: str | None = None
     enabled: bool | None = None
-    columns: list[ColumnInput] | None = Field(default=None, min_length=1, max_length=12)
+    columns: list[ColumnInput] | None = Field(default=None, min_length=1)
 
 
 def default_memory_templates(locale: str) -> list[MemoryTable]:
@@ -194,8 +193,6 @@ def with_schema(store, change: SchemaChange):
     if change.columns is not None:
         fields["columns"] = [MemoryColumn(id=c.id or _id("col"), label=c.label) for c in change.columns]
     if existing is None:
-        if len(store.tables) >= 16:
-            raise ValueError("At most 16 memory tables are allowed")
         table = MemoryTable.model_validate({"id": change.tableId or _id("tbl"), **fields})
         _unique([t.id for t in store.tables] + [table.id], "table ID")
         return [*store.tables, table], table.id
@@ -243,8 +240,6 @@ def apply_ops(store: MemoryTableStore, ops: list, source: str, turn: int | None 
         rows = list(table.rows)
         old = None
         if op.op == "add_row":
-            if len(rows) >= 120:
-                raise ValueError("At most 120 rows per table")
             row = MemoryRow(id=op.rowId or _id("row"), cells=cells, archived=bool(archive))
             if any(r.id == row.id for r in rows):
                 raise ValueError("Duplicate row ID")
@@ -319,8 +314,6 @@ def owner_overlay(
             {**r, "cells": {k: v for k, v in r["cells"].items() if k in ids}} for r in table["rows"].values()
         ]
         tables.append(MemoryTable.model_validate({**table, "rows": rows}))
-    if len(tables) > 16:
-        raise ValueError("The saved variant cannot hold another memory table")
     return target.model_copy(
         update={
             "tables": tables,
@@ -334,8 +327,8 @@ def owner_overlay(
     )
 
 
-def memory_tables_tail(store: MemoryTableStore, max_chars: int = 4800) -> str:
-    if max_chars <= 0 or not any(t.enabled for t in store.tables):
+def memory_tables_tail(store: MemoryTableStore) -> str:
+    if not any(t.enabled for t in store.tables):
         return ""
 
     def clean(s):
@@ -360,14 +353,4 @@ def memory_tables_tail(store: MemoryTableStore, max_chars: int = 4800) -> str:
                         "\n" + clean(r.id) + "\t" + "\t".join(clean(r.cells.get(c.id, "")) for c in t.columns)
                     )
 
-    parts = []
-    used = 0
-    mark = "\n[truncated]"
-    for line in lines():
-        if used + len(line) > max_chars:
-            while parts and used + len(mark) > max_chars:
-                used -= len(parts.pop())
-            return "".join(parts) + mark[-max_chars:]
-        parts.append(line)
-        used += len(line)
-    return "".join(parts)
+    return "".join(lines())

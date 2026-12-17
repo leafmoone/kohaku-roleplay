@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
 from math import isfinite
-from typing import Literal, Self, TypeGuard
+from typing import Literal, NotRequired, Self, TypeGuard
 
 import yaml
 from pydantic import (
@@ -16,6 +16,7 @@ from pydantic import (
     TypeAdapter,
     model_validator,
 )
+from typing_extensions import TypedDict
 from yaml.events import AliasEvent
 from yaml.nodes import MappingNode
 
@@ -43,13 +44,19 @@ def _extract_meta(value: JsonValue, path: list[str], schema: SideSchema) -> Json
     return {k: _extract_meta(v, [*path, k], schema) for k, v in value.items() if k != '$meta'}
 
 
+class UndoValue(TypedDict):
+    path: list[str]
+    before: NotRequired[JsonValue]
+    index: NotRequired[int]
+
+
 class MvuInit(BaseModel):
     model_config = ConfigDict(strict=True)
     values: dict[str, JsonValue] = Field(default_factory=dict)
     meta_schema: SideSchema = Field(default_factory=dict)
     issues: dict[str, int] = Field(default_factory=dict)
     revision: int = Field(default=0, ge=0)
-    history: list[dict[str, JsonValue]] = Field(default_factory=list, max_length=20)
+    history: list[dict[str, JsonValue] | list[UndoValue]] = Field(default_factory=list)
     last_diff: dict | None = None
     last_attempt: dict | None = None
     settled_turn: int | None = None
@@ -63,7 +70,11 @@ class MvuInit(BaseModel):
             clean = _extract_meta(self.values, [], self.meta_schema)
             assert isinstance(clean, dict)
             self.values = clean
-            self.history = [v for old in self.history if isinstance(v := _extract_meta(old, [], {}), dict)]
+            for index, old in enumerate(self.history):
+                if isinstance(old, dict):
+                    snapshot = _extract_meta(old, [], {})
+                    assert isinstance(snapshot, dict)
+                    self.history[index] = snapshot
             if self.last_diff:
                 self.last_diff = {**self.last_diff, 'changes': [
                     {k: _extract_meta(v, [], {}) if k in ('before', 'after') else v for k, v in row.items()}

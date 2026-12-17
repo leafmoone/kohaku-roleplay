@@ -19,7 +19,6 @@ from .portraits import chosen_key
 from .tavern_media import SCENE_SOURCE, save_scene_image
 
 FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
-MAX_IMAGE = 8 * 1024 * 1024
 
 
 _UPLOADS = WeakKeyDictionary()
@@ -77,12 +76,12 @@ def upload_image(store, data_url: str, name: str) -> tuple[str, str, str]:
 
     header, separator, encoded = data_url.partition(",")
     kind = next((kind for kind in FORMATS if header == f"data:image/{kind};base64"), None)
-    if not separator or kind is None or len(encoded) > ((MAX_IMAGE + 2) // 3) * 4:
-        raise SceneError("Upload a PNG, JPEG or WEBP data URL of at most 8 MB")
+    if not separator or kind is None:
+        raise SceneError("Upload a PNG, JPEG or WEBP data URL")
     try:
         raw = base64.b64decode(encoded, validate=True)
-        if not 0 < len(raw) <= MAX_IMAGE:
-            raise SceneError("Upload a non-empty image of at most 8 MB")
+        if not raw:
+            raise SceneError("Upload a non-empty image")
         with Image.open(BytesIO(raw), formats=(FORMATS[kind],)) as image:
             image.verify()
     except (binascii.Error, UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:

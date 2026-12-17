@@ -272,7 +272,6 @@ export const UserPersonaManager = {
               v-model="personaDraftName"
               type="text"
               class="ktrp-input"
-              maxlength="80"
               :placeholder="t('userPersonaNamePlaceholder')"
               data-testid="kt-rp-persona-name-input"
             />
@@ -284,7 +283,6 @@ export const UserPersonaManager = {
               v-model="personaDraftDescription"
               rows="2"
               class="ktrp-textarea"
-              maxlength="4000"
               :placeholder="t('userPersonaDescPlaceholder')"
               data-testid="kt-rp-persona-desc-input"
             />

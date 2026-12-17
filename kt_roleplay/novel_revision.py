@@ -120,7 +120,7 @@ def revision_view(host, story: Story, processing: bool) -> dict[str, object]:
     variants = []
     for i, variant in enumerate(ledger.variants):
         chapter = next((c for c in reversed(story_chapters(variant.story)) if c.number == ledger.sceneNumber), None)
-        summary = ' '.join(split_choices(chapter.prose)[0].split())[:180] if chapter else ''
+        summary = ' '.join(split_choices(chapter.prose)[0].split()) if chapter else ''
         variants.append({'index': i, 'id': variant.id, 'mode': variant.mode, 'label': (chapter.title if chapter else '') or variant.mode,
                          'active': i == ledger.activeIndex, 'summary': summary, 'createdAt': variant.createdAt})
     revision = {"sceneNumber": ledger.sceneNumber, "canDirectorRewrite": ready, "canFullRerun": ready,
@@ -147,7 +147,7 @@ def committed_revision(binding, before: Story, final: Story) -> dict[str, object
         ledger = RevisionLedger(sceneNumber=final.completed, baseline=baseline, lastPlayerInput=binding.get_state(PLAYER_INPUT) or "")
         stored_inputs = {}
     variant = SceneVariant(id=uuid4().hex, mode=run.mode if run else "initial", instruction=run.instruction if run else "", story=final, createdAt=datetime.now(UTC).isoformat())
-    variants = [*ledger.variants, variant][-6:]
+    variants = [*ledger.variants, variant]
     # Keep the selected variant's proposals paired with the input that produced them.
     inputs = {item.id: stored_inputs[item.id] for item in variants if item.id in stored_inputs}
     inputs[variant.id] = VariantInput(dispatchedScene=before.pending, lastPlayerInput=ledger.lastPlayerInput).model_dump()

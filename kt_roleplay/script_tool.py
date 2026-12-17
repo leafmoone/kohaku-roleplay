@@ -11,7 +11,7 @@ from typing import Protocol
 from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from .card_scripts import MAX_SCRIPT_BUTTONS, CardScript, ScriptButton
+from .card_scripts import CardScript, ScriptButton
 from .mvu import validate_updated_values
 from .script_values import CardScriptError, assert_js_numbers, validated_script_values
 from .tool_base import DirectTool
@@ -33,9 +33,6 @@ def _run_worker(script: CardScript, values: dict[str, JsonValue], event: str, ar
     assert_js_numbers(args)
     data = {"values": values, "event": event, "args": args, "buttons": _button_rows(buttons),
             "code": script.content}
-    # User/reply text is already bounded in characters by the host, before JSON escaping.
-    if event == "tool" and len(json.dumps(args, ensure_ascii=True, allow_nan=False).encode("ascii")) > 4096:
-        raise CardScriptError("Card script arguments are too large")
     return _worker_result(data)
 
 
@@ -74,7 +71,7 @@ def _inactive(names: object) -> list[str]:
 
 
 def _appended_rows(buttons: list[ScriptButton], proposals: object) -> list[ScriptButton]:
-    if not isinstance(proposals, list) or len(proposals) > MAX_SCRIPT_BUTTONS:
+    if not isinstance(proposals, list):
         raise CardScriptError('Invalid button list from card script worker')
     next_buttons = [ScriptButton.model_validate(row) for row in proposals]
     if next_buttons[:len(buttons)] != buttons or len({row.name for row in next_buttons}) != len(next_buttons):
@@ -124,7 +121,7 @@ async def run_card_script(script: CardScript, values: dict[str, JsonValue], even
 
 class ScriptToolArgs(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    scriptId: str = Field(min_length=1, max_length=120)
+    scriptId: str = Field(min_length=1)
     args: JsonValue = None
 
 

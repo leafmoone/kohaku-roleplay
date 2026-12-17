@@ -11,11 +11,11 @@ import {
 } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_ARCHIVE_BYTES,
-  DEFAULT_MAX_CARD_BYTES,
   PRESENTATION_STYLES,
   base64ToUint8Array,
   collectGreetings,
+  fileLimitHint,
+  fileSizeError,
   formatPresentationStyleLabel,
   formatWorldbookIssueLabel,
   normalizeDefaultNarrator,
@@ -113,13 +113,11 @@ export const CardLibraryView = {
     const launchedSession = ref(null);
 
     const state = computed(() => owner.state.value || {});
-    const maxCardBytes = computed(() => Number(state.value.maxCardBytes) || DEFAULT_MAX_CARD_BYTES);
-    const maxArchiveBytes = computed(
-      () => Number(state.value.maxArchiveBytes) || DEFAULT_MAX_ARCHIVE_BYTES,
-    );
-    const maxMiB = computed(() => Math.round((maxCardBytes.value / (1024 * 1024)) * 10) / 10);
-    const maxArchiveMiB = computed(
-      () => Math.round((maxArchiveBytes.value / (1024 * 1024)) * 10) / 10,
+    const supportedHint = computed(() =>
+      t("supportedHint", {
+        cardLimit: fileLimitHint(t, state.value.maxCardBytes),
+        archiveLimit: fileLimitHint(t, state.value.maxArchiveBytes),
+      }),
     );
     const isCharxCard = computed(() => detail.value?.sourceFormat === "charx");
     const cards = computed(() => (Array.isArray(state.value.cards) ? state.value.cards : []));
@@ -735,10 +733,7 @@ export const CardLibraryView = {
       actionError.value = "";
       const check = validateCardFile(file, state.value.maxCardBytes, state.value.maxArchiveBytes);
       if (!check.ok) {
-        actionError.value =
-          check.kind === "charx"
-            ? t("archiveSizeLimitError", { mb: maxArchiveMiB.value })
-            : t("sizeLimitError", { mb: maxMiB.value });
+        actionError.value = fileSizeError(t, check);
         return;
       }
 
@@ -989,10 +984,8 @@ export const CardLibraryView = {
       editingPortraits,
       savedCopyBanner,
       exporting,
-      maxCardBytes,
-      maxArchiveBytes,
-      maxMiB,
-      maxArchiveMiB,
+      state,
+      supportedHint,
       isCharxCard,
       cards,
       filteredCards,
@@ -1143,7 +1136,7 @@ export const CardLibraryView = {
         </div>
 
           <div class="ktrp-row-between">
-            <p class="ktrp-muted">{{ t('supportedHint', { mb: maxMiB, archiveMb: maxArchiveMiB }) }}</p>
+            <p class="ktrp-muted">{{ supportedHint }}</p>
             <div class="ktrp-inline-actions">
               <ActionButton
                 size="sm"
@@ -1403,7 +1396,7 @@ export const CardLibraryView = {
                 v-else-if="editingPortraits"
                 :card-id="detail.id"
                 :card-name="detail.fields?.name || selectedCard.name"
-                :max-bytes="maxCardBytes"
+                :max-bytes="state.maxCardBytes"
                 @cancel="cancelPortraitsEditor"
                 @saved="handleCopySaved"
               />

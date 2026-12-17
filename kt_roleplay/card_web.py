@@ -8,13 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .charx import _local_path, _member
 from .errors import CardError
 
-_MAX_HTML = 256 * 1024
-
 
 class WebPanelSource(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', str_strip_whitespace=True)
-    title: str = Field(min_length=1, max_length=100)
-    entry: str = Field(min_length=1, max_length=240)
+    title: str = Field(min_length=1)
+    entry: str = Field(min_length=1)
 
 
 class WebPanel(BaseModel):
@@ -55,8 +53,6 @@ def read_web_panel(archive: ZipFile, members: dict[str, ZipInfo], declaration: o
     item = members.get(source.entry)
     if item is None or item.is_dir():
         raise CardError('webPanel.entry is missing from the CHARX archive')
-    if not 0 < item.file_size <= _MAX_HTML:
-        raise CardError('The card web panel must be a nonempty HTML file of at most 256 KiB')
     try:
         html = _member(archive, item).decode('utf-8-sig')
     except UnicodeDecodeError as exc:

@@ -7,10 +7,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from html import escape
 from time import perf_counter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pydantic import Field
 
+from .novel import Chapter, split_choices
 from .presets import (
     SAMPLING_KEYS,
     Model,
@@ -253,6 +254,33 @@ def render_scene_values(value) -> str:
     return str(value)
 
 
+class NovelTail(NamedTuple):
+    scene: str
+    recent: list[Chapter]
+    context: str
+
+
+def _missing_chapters(recent: list[Chapter], history: list[dict]) -> str:
+    """Match whole assistant turns after prompt filtering, using each occurrence only once."""
+    missing = [(chapter, split_choices(chapter.prose)[0]) for chapter in recent]
+    for row in reversed(history):
+        if not missing:
+            break
+        if row.get('role') != 'assistant' or row.get('tool_calls') or row.get('function_call'):
+            continue
+        text = canonical_text(row.get('content'))
+        if '```kt_roleplay.choices' in text:
+            text = split_choices(text)[0]
+        for index in reversed(range(len(missing))):
+            if text and text == missing[index][1]:
+                missing.pop(index)
+                break
+    if not missing:
+        return ''
+    body = '\n\n'.join(f'{chapter.number}. {chapter.title}\n{prose}' for chapter, prose in missing)
+    return f'\n\n## Committed Chapters\n{body}\nThese chapters supersede earlier drafts.'
+
+
 @dataclass(frozen=True)
 class CompiledRequest:
     messages: list[dict]
@@ -269,6 +297,7 @@ class CompiledRequest:
     degradations: list[str]
     placements: list[dict[str, str]]
     protocol_role: Literal['system', 'user']
+    chapter_text: str
 
 
 _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
@@ -276,6 +305,9 @@ _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
 
 _DISPLAY_TOKEN = re.compile(_JS_REFERENCE.pattern + r'|\{\{\s*(\w+)\s*\}\}')
 _Fragment = tuple[int, int, str]
+
+
+_REGEX_TIMEOUT = 2.0
 
 
 def _rewrite(text: str, rule: PromptRegexRule, deadline: float, bindings: Mapping[str, str] | None,
@@ -355,19 +387,17 @@ def _rewrite(text: str, rule: PromptRegexRule, deadline: float, bindings: Mappin
 
 
 def _filtered(history, rules, notes):
-    end = perf_counter() + 0.200
     result = history.copy()
     total = 0
     for rule in rules:
         if not rule.enabled or not rule.promptOnly:
             continue
-        if perf_counter() >= end:
-            notes.append("Prompt regex budget exhausted.")
-            break
-        deadline = min(end, perf_counter() + 0.040)
+        deadline = perf_counter() + _REGEX_TIMEOUT
         edits = []
         try:
             for depth, message in enumerate(reversed(result)):
+                if rule.maxDepth is not None and depth > rule.maxDepth:
+                    break
                 if perf_counter() >= deadline:
                     raise TimeoutError
                 # Ignore every structured, signed, tool-related or metadata-bearing message.
@@ -375,11 +405,8 @@ def _filtered(history, rules, notes):
                     set(message) != {"role", "content"}
                     or message["role"] not in rule.placement
                     or not isinstance(text := message["content"], str)
-                    or len(text) > 262144
                     or rule.minDepth is not None
                     and depth < rule.minDepth
-                    or rule.maxDepth is not None
-                    and depth > rule.maxDepth
                 ):
                     continue
                 changed, n = _rewrite(text, rule, deadline, None, None)
@@ -388,7 +415,7 @@ def _filtered(history, rules, notes):
                         (len(result) - depth - 1, {**message, "content": changed}, n)
                     )
         except TimeoutError:
-            notes.append(f"Prompt regex budget exceeded: {rule.id}")
+            notes.append(f"Prompt regex timed out: {rule.id}")
             continue
         for index, message, n in edits:
             result[index] = message
@@ -399,7 +426,7 @@ def _filtered(history, rules, notes):
 def apply_display_regex(
     text: str, rules: list[PromptRegexRule], *, role: str, depth: int, bindings: Mapping[str, str]
 ) -> tuple[str, int]:
-    return _display_regex(text, rules, role, depth, bindings, perf_counter() + 0.20, None)
+    return _display_regex(text, rules, role, depth, bindings, None)
 
 
 def project_display_chapters(
@@ -411,18 +438,16 @@ def project_display_chapters(
 
 def _display_regex(
     text: str, rules: list[PromptRegexRule], role: str, depth: int,
-    bindings: Mapping[str, str], end: float, fragments: list[_Fragment] | None,
+    bindings: Mapping[str, str], fragments: list[_Fragment] | None,
 ) -> tuple[str, int]:
     total = 0
     for rule in rules:
-        if perf_counter() >= end:
-            break
         if (not rule.enabled or not rule.markdownOnly or role not in rule.placement
                 or rule.minDepth is not None and depth < rule.minDepth
                 or rule.maxDepth is not None and depth > rule.maxDepth):
             continue
         try:
-            text, matches = _rewrite(text, rule, min(end, perf_counter() + 0.04), bindings, fragments)
+            text, matches = _rewrite(text, rule, perf_counter() + _REGEX_TIMEOUT, bindings, fragments)
         except TimeoutError:
             continue
         total += matches
@@ -432,7 +457,7 @@ def _display_regex(
 def display_fragments(text: str, rules: list[PromptRegexRule], bindings: Mapping[str, str]) -> list[str]:
     """Return only what matched templates inserted, not surrounding assistant prose."""
     fragments: list[_Fragment] = []
-    _display_regex(text, rules, 'assistant', 0, bindings, perf_counter() + 0.20, fragments)
+    _display_regex(text, rules, 'assistant', 0, bindings, fragments)
     return [html for _, _, html in fragments]
 
 
@@ -477,7 +502,7 @@ def compile_rp_messages(
     capabilities: ProviderCapabilities,
     runtime_protocol: str,
     prose_head: str,
-    prose_tail: str,
+    prose_tail: str | NovelTail,
     char_name: str,
     player_name: str,
     world_depth=(),
@@ -499,6 +524,10 @@ def compile_rp_messages(
     matches = 0
     if preset and preset.runtimeOptions.applyPromptRegex:
         history, matches = _filtered(history, preset.regexRules, notes)
+    chapter_text = ''
+    if isinstance(prose_tail, NovelTail):
+        chapter_text = _missing_chapters(prose_tail.recent, history)
+        prose_tail = prose_tail.scene + chapter_text + prose_tail.context
     head, depth, tail = [], [], []
     placements: list[dict[str, str]] = []
     preset_assistants = []
@@ -599,8 +628,11 @@ def compile_rp_messages(
             protocol_role = 'system'
         else:
             prefix = [*prefix, {"role": "user", "content": system}]
-            reason = ('Head system blocks placed as user context: no mergeable first system message.'
-                      if system_prompt_clean else 'Runtime protocol placed as user context: unverified MCP section.')
+            if system_prompt_clean:
+                subject = 'Head system blocks' if preset_system else 'Runtime protocol'
+                reason = f'{subject} placed as user context: no mergeable first system message.'
+            else:
+                reason = 'Runtime protocol placed as user context: unverified MCP section.'
             notes.append(reason)
             for entry in placements:
                 if entry['slot'] == 'head' and entry['role'] == 'system':
@@ -712,6 +744,7 @@ def compile_rp_messages(
         notes,
         placements,
         protocol_role,
+        chapter_text,
     )
 
 

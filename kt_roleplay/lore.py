@@ -4,7 +4,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from random import random
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -172,29 +172,47 @@ def _weighted_winner(group: list[tuple[int, LoreEntry]]) -> int:
 BaseMatches = dict[int, tuple[int | None, list[str]]]
 
 
-def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str], int],
-                   *, render: Callable[[str], str], previous: Sequence[LoreEntry],
+class LoreHit(NamedTuple):
+    entry: LoreEntry
+    detail: dict[str, object]
+
+
+def merge_entries(batches: Sequence[list[LoreHit]], render: Callable[[str], str], cost: Callable[[str], int],
+                  head_ids: frozenset[int]) -> tuple[list[LoreEntry], list[dict], int]:
+    """Keep all occurrences in the winning book, preferring a stable head over a transient match."""
+    owners: dict[tuple[str, int | None, str, str], tuple[bool, int]] = {}
+    rows = []
+    for source, hits in enumerate(batches):
+        for entry, detail in hits:
+            depth = entry.depth if entry.position == 'at_depth' else None
+            outlet = entry.outlet_name if entry.position == 'outlet' else ''
+            key = entry.position, depth, outlet, render(entry.content)
+            priority = (id(entry) not in head_ids, source)
+            owners[key] = min(priority, owners.get(key, priority))
+            rows.append((source, key, entry, detail))
+    entries, details = [], []
+    for source, key, entry, detail in rows:
+        if owners[key][1] == source:
+            entries.append(entry)
+            details.append({**detail, 'tokens': cost(key[-1]), 'layer': 'head' if id(entry) in head_ids else 'tail'})
+    return entries, details, len(rows) - len(entries)
+
+
+def active_entries(book: LoreBook, history: Sequence[str], *,
                    chat_messages: int | None = None, regex_budget: MatchBudget | None = None,
                    outlets: frozenset[str] = frozenset(), timing: LoreTiming | None = None,
-                   rendered_templates: Mapping[str, str] | None = None, trace: list[dict] | None = None,
+                   rendered_templates: Mapping[str, str] | None = None,
                    source: str = 'lore', head_ids: frozenset[int] = frozenset(),
                    base_matches: BaseMatches | None = None, lore_context: LoreContext | None = None,
-                   render_dynamic: Callable[[LoreEntry], LoreEntry] | None) -> tuple[list[LoreEntry], int]:
+                   render_dynamic: Callable[[LoreEntry], LoreEntry] | None) -> list[LoreHit]:
     ctx = lore_context or LoreContext('', (), {}, 'normal')
     if regex_budget is None:
         regex_budget = MatchBudget()
 
-    def placement(entry: LoreEntry, body: str) -> tuple[str, bool, int | None, str, str]:
-        depth = entry.depth if entry.position == 'at_depth' else None
-        outlet = entry.outlet_name if entry.position == 'outlet' else ''
-        return entry.position, id(entry) in head_ids, depth, outlet, body
-
-    # Only compare with earlier books, not repetitions inside this one.
-    prior = {placement(e, render(e.content)) for e in previous}
     message_count = len(history) if chat_messages is None else chat_messages
     scan_text = {}
     recursive_text = []
-    chosen = []
+    chosen: list[LoreHit] = []
     selected = set()
     blocked = set()
     accepted_groups = set()
@@ -207,9 +225,10 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
     effects = {index: timing.status(index, entry.sticky_messages, entry.cooldown_messages)
                for index, entry in enumerate(book.entries)
                if timing is not None and entry.enabled and (entry.sticky_messages or entry.cooldown_messages)}
-    # Bound the number of scans even when an imported book contains a long chain.
-    for level in range(8 if book.recursive_scanning else 1):
+    recursive = False
+    while True:
         context = "\n".join(recursive_text)
+        visible_by_depth: dict[int, str] = {}
         added = []
         candidates = []
         groups = {}
@@ -229,20 +248,20 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 for name in sorted(memberships[index]):
                     groups.setdefault(name, []).append((index, entry))
                 continue
-            if (level and entry.exclude_recursion) or (not level and entry.delay_until_recursion):
+            if (recursive and entry.exclude_recursion) or (not recursive and entry.delay_until_recursion):
                 continue
             depth = book.scan_depth if entry.scan_depth is None else entry.scan_depth
             if depth not in scan_text:
                 scan_text[depth] = "\n".join(history[-depth:]) if depth else ""
-            visible = scan_text[depth]
-            if context:
-                visible += "\n" + context
+            if depth not in visible_by_depth:
+                visible_by_depth[depth] = scan_text[depth] + ('\n' + context if context else '')
+            visible = visible_by_depth[depth]
             try:
                 keys: list[str] | None
-                if level == 0 and base_matches is not None and index in base_matches:
+                if not recursive and base_matches is not None and index in base_matches:
                     score, keys = base_matches[index]
                 else:
-                    keys = [] if trace is not None else None
+                    keys = []
                     score = entry.match_score(entry.scan_input(visible, ctx), regex_budget, matched_keys=keys)
                 if keys:
                     matched[index] = keys
@@ -302,27 +321,19 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 timing.activate(index, entry.sticky_messages, entry.cooldown_messages)
             if not entry.prevent_recursion and entry.content:
                 added.append(entry.content)
-            # Suppress only the emission, not this book's timers, groups or recursive matches.
-            body = render(entry.content)
-            if placement(entry, body) in prior:
-                continue
-            chosen.append(entry)
-            if trace is not None:
-                age = timing.count - timing.next.get(str(index), timing.count) if timing else 0
-                sticky = effects.get(index) == "active"
-                trigger = "sticky" if sticky else "constant" if entry.constant else "recursive" if level else "keyword"
-                trace.append({
-                    "title": entry.name or entry.comment or ", ".join(entry.keys),
-                    "source": source,
-                    "trigger": trigger,
-                    "matchedKeys": matched.get(index, []) if trigger in ("keyword", "recursive") else [],
-                    "stickyRemaining": max(0, entry.sticky_messages - age) if timing else 0,
-                    "cooldownRemaining": entry.cooldown_messages if timing else 0,
-                    "tokens": cost(body),
-                    "layer": "head" if id(entry) in head_ids else "tail",
-                })
-        if not added:
+            age = timing.count - timing.next.get(str(index), timing.count) if timing else 0
+            sticky = effects.get(index) == 'active'
+            trigger = 'sticky' if sticky else 'constant' if entry.constant else 'recursive' if recursive else 'keyword'
+            chosen.append(LoreHit(entry, {
+                'title': entry.name or entry.comment or ', '.join(entry.keys),
+                'source': source,
+                'trigger': trigger,
+                'matchedKeys': matched.get(index, []) if trigger in ('keyword', 'recursive') else [],
+                'stickyRemaining': max(0, entry.sticky_messages - age) if timing else 0,
+                'cooldownRemaining': entry.cooldown_messages if timing else 0,
+            }))
+        if not book.recursive_scanning or not added:
             break
+        recursive = True
         recursive_text.extend(added)
-    # Only cross-book duplicates were selected but not emitted.
-    return sorted(chosen, key=lambda item: item.insertion_order), len(selected) - len(chosen)
+    return sorted(chosen, key=lambda hit: hit.entry.insertion_order)

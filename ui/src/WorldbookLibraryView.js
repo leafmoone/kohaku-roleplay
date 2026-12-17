@@ -8,8 +8,9 @@ import {
 } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_WORLDBOOK_BYTES,
   base64ToUint8Array,
+  fileLimitHint,
+  fileSizeError,
   normalizeWorldbookDiagnostics,
   normalizeWorldbookEntries,
   readFileAsBase64,
@@ -68,11 +69,8 @@ export const WorldbookLibraryView = {
     let previewSeq = 0;
 
     const state = computed(() => owner.state.value || {});
-    const maxWorldbookBytes = computed(
-      () => Number(state.value.maxWorldbookBytes) || DEFAULT_MAX_WORLDBOOK_BYTES,
-    );
-    const maxWorldbookMiB = computed(
-      () => Math.round((maxWorldbookBytes.value / (1024 * 1024)) * 10) / 10,
+    const supportedHint = computed(() =>
+      t("worldbookSupportedHint", { limit: fileLimitHint(t, state.value.maxWorldbookBytes) }),
     );
     const worldbooks = computed(() =>
       Array.isArray(state.value.worldbooks) ? state.value.worldbooks : [],
@@ -262,7 +260,7 @@ export const WorldbookLibraryView = {
 
       const check = validateWorldbookFile(file, state.value.maxWorldbookBytes);
       if (!check.ok) {
-        actionError.value = t("worldbookSizeLimitError", { mb: maxWorldbookMiB.value });
+        actionError.value = fileSizeError(t, check);
         return;
       }
 
@@ -475,7 +473,7 @@ export const WorldbookLibraryView = {
       filteredEntries,
       selectedEntry,
       selectedEntryIndex,
-      maxWorldbookMiB,
+      supportedHint,
       worldbooks,
       filteredWorldbooks,
       selectWorldbook,
@@ -586,7 +584,7 @@ export const WorldbookLibraryView = {
         <div class="ktrp-row-between">
           <div>
             <h3>{{ t('worldbookLibraryTitle') }}</h3>
-            <p class="ktrp-muted">{{ t('worldbookSupportedHint', { mb: maxWorldbookMiB }) }}</p>
+            <p class="ktrp-muted">{{ supportedHint }}</p>
           </div>
           <div class="ktrp-inline-actions">
             <ActionButton

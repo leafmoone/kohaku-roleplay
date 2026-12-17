@@ -2,10 +2,10 @@ import { computed, ref, watch } from "vue";
 import { ActionButton, useOwner } from "@kohakuterrarium/ui-sdk";
 
 import {
-  DEFAULT_MAX_CARD_BYTES,
   buildPortraitsPayload,
   clonePortraitsToForm,
   extractPublicPortraitFields,
+  fileSizeError,
   readFileAsBase64,
   validatePortraitPngFile,
 } from "./helpers.js";
@@ -24,7 +24,7 @@ export const PortraitRuleEditor = {
   props: {
     cardId: { type: String, required: true },
     cardName: { type: String, default: "" },
-    maxBytes: { type: Number, default: DEFAULT_MAX_CARD_BYTES },
+    maxBytes: { type: Number, default: null },
   },
   emits: ["cancel", "saved"],
   setup(props, { emit }) {
@@ -42,7 +42,6 @@ export const PortraitRuleEditor = {
     const pendingUploadIdx = ref(-1);
 
     const fieldMap = computed(() => new Map(publicFields.value.map((f) => [f.key, f])));
-    const maxMiB = computed(() => Math.round((props.maxBytes / (1024 * 1024)) * 10) / 10);
 
     let loadSeq = 0;
     async function loadDraft(cardId) {
@@ -163,10 +162,7 @@ export const PortraitRuleEditor = {
 
       const check = validatePortraitPngFile(file, props.maxBytes);
       if (!check.ok) {
-        saveError.value =
-          check.code === "type"
-            ? t("portraitErrPngType")
-            : t("portraitErrPngSize", { mb: maxMiB.value });
+        saveError.value = check.code === "type" ? t("portraitErrPngType") : fileSizeError(t, check);
         return;
       }
       try {
@@ -194,7 +190,7 @@ export const PortraitRuleEditor = {
         case "missingImage":
           return t("portraitErrMissingImage", { key });
         case "totalSize":
-          return t("portraitErrTotalSize", { mb: maxMiB.value });
+          return t("portraitErrTotalSize", { mb: props.maxBytes / (1024 * 1024) });
         case "duplicateDefault":
           return t("portraitErrDuplicateDefault");
         case "invalidField":

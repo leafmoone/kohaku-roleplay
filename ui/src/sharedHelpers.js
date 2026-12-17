@@ -1,6 +1,23 @@
 // Common value normalizers shared by cards, presets and the novel reader.
 export const PRESENTATION_STYLES = ["prose", "interactive", "game"];
 
+// Only a positive, finite limit from the catalog constrains an upload.
+export function normalizeByteLimit(value) {
+  const bytes = Number(value);
+  return Number.isFinite(bytes) && bytes > 0 ? bytes : null;
+}
+
+export function validateFileSize(file, maxBytes) {
+  if (!Number.isFinite(file?.size) || file.size <= 0) {
+    return { ok: false, code: "empty" };
+  }
+  const limit = normalizeByteLimit(maxBytes);
+  if (limit !== null && file.size > limit) {
+    return { ok: false, code: "size", limit };
+  }
+  return { ok: true };
+}
+
 /**
  * Normalize a choices object ({ prompt, options }) preserving optional tag and summary
  * while staying backward-compatible with legacy string or {label, text} options.
@@ -19,7 +36,7 @@ export function normalizeChoicesPayload(rawChoices) {
       text = label;
     } else if (item && typeof item === "object" && !Array.isArray(item)) {
       if (typeof item.tag === "string") {
-        tag = item.tag.trim().slice(0, 24);
+        tag = item.tag.trim();
       }
       label = String(item.label ?? item.text ?? item.value ?? "").trim();
       if (typeof item.summary === "string") {

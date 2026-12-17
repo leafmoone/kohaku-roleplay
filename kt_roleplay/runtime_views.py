@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar, cast
 
@@ -89,6 +91,46 @@ def cached_projection(plugin: RoleplayPlugin, name: str, key: tuple, build: Call
     return entry[1]
 
 
+def display_projection(plugin: RoleplayPlugin, name: str, key: tuple, build: Callable[[], T]) -> T | None:
+    """Coalesce display work; only the host loop may read or publish session state."""
+    entry = plugin._ui_projections.get(name)
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    if plugin._display_task is not None:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Synchronous readers outside a KT event loop have no publisher to refresh them.
+        return cached_projection(plugin, name, key, build)
+    binding = plugin.binding
+    if binding is None or not (plugin._runtime_active or binding is plugin._dormant_binding):
+        return None
+    epoch = plugin._prompt_epoch
+
+    async def refresh() -> None:
+        try:
+            result = await asyncio.to_thread(build)
+        finally:
+            if plugin._display_task is asyncio.current_task():
+                plugin._display_task = None
+        if plugin._prompt_epoch is not epoch or plugin.binding is not binding:
+            return
+        plugin._ui_projections[name] = (key, result)
+        # Rebuild from live inputs. A newer key starts one replacement instead of publishing stale text.
+        state = plugin.ui_state()
+        if plugin._display_task is None:
+            plugin.ui_emit('state', state)
+
+    def completed(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logging.getLogger(__name__).error('Display projection failed', extra={'projection': name}, exc_info=error)
+
+    plugin._display_task = loop.create_task(refresh())
+    plugin._display_task.add_done_callback(completed)
+    return None
+
+
 def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
     if plugin.novel:
         view = plugin.novel.view(plugin.binding)
@@ -108,10 +150,11 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
                 chapters = cast(list[dict[str, object]], view['chapters'])
                 prose = [cast(str, chapter['prose']) for chapter in chapters]
                 key = (plugin.binding, view.get('presetRevision'), rules, bindings, prose)
-                projected = cached_projection(plugin, 'chapters', key, lambda: project_display_chapters(prose, rules, bindings))
-                for chapter, raw, display in zip(chapters, prose, projected, strict=True):
-                    if display != raw:
-                        chapter['displayProse'] = display
+                projected = display_projection(plugin, 'chapters', key, lambda: project_display_chapters(prose, rules, bindings))
+                if projected is not None:
+                    for chapter, raw, display in zip(chapters, prose, projected, strict=True):
+                        if display != raw:
+                            chapter['displayProse'] = display
         elif plugin.mode == 'novel':
             view.update(canContinueChapter=False, branchOverview=[], preset=None, presetRevision=0, applyDisplayRegex=True, displayRegexCount=0,
                         presentationStyle='interactive', playerPersonaId=None)
@@ -195,10 +238,13 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             reply = cached_projection(plugin, 'last_narrative', (*history, conversation, len(conversation), id(reply)),
                 lambda: next((m for m in reversed(conversation.get_messages()) if m.role == 'assistant' and not m.tool_calls), None))
         if reply is not None and (raw := reply.get_text_content()):
-            key = (*history, play.preset_revision, rules, play.card.name, play.player.name, raw)
-            text, matches = cached_projection(plugin, 'preview', key, lambda: apply_display_regex(raw, rules, role='assistant', depth=0,
-                                                 bindings={'char': play.card.name, 'user': play.player.name}))
-            view['displayPreview'] = {'text': text, 'changed': text != raw, 'matches': matches}
+            bindings = {'char': play.card.name, 'user': play.player.name}
+            key = (play.preset_revision, rules, bindings, raw)
+            preview = display_projection(plugin, 'preview', key, lambda: apply_display_regex(
+                raw, rules, role='assistant', depth=0, bindings=bindings))
+            if preview is not None:
+                text, matches = preview
+                view['displayPreview'] = {'text': text, 'changed': text != raw, 'matches': matches}
     view.update(controls_view(plugin, play))
     view["headerSummary"] = header_summary(view, play.header_pins)
     return view

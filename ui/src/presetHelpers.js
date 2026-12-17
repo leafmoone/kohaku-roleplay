@@ -10,21 +10,7 @@ import {
   resolveEffectiveStoryChoices,
 } from "./sharedHelpers.js";
 
-export const DEFAULT_MAX_PRESET_BYTES = 4 * 1024 * 1024;
-
-/**
- * Validate a selected preset file without rejecting unexpected filename extensions.
- */
-export function validatePresetFile(file, maxBytes) {
-  if (!file || typeof file.size !== "number" || file.size <= 0) {
-    return { ok: false, code: "size" };
-  }
-  const limit = Number(maxBytes);
-  if (Number.isFinite(limit) && limit > 0 && file.size > limit) {
-    return { ok: false, code: "size" };
-  }
-  return { ok: true };
-}
+export { validateFileSize as validatePresetFile } from "./sharedHelpers.js";
 
 /**
  * Strip a trailing .json extension from an uploaded preset filename.
@@ -32,7 +18,7 @@ export function validatePresetFile(file, maxBytes) {
 export function stripPresetExtension(filename) {
   const raw = String(filename || "").trim();
   const stripped = raw.toLowerCase().endsWith(".json") ? raw.slice(0, -5).trim() : raw;
-  return (stripped || "Preset").slice(0, 120);
+  return stripped || "Preset";
 }
 
 const SAMPLING_FIELD_SPECS = Object.freeze([

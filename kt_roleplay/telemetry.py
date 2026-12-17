@@ -19,6 +19,7 @@ class LoreTrace:
     total: int = 0
     failures: int = 0
     duplicates: int = 0
+    regex_timeouts: int = 0
 
     def view(self):
         return {

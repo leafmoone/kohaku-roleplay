@@ -11,7 +11,7 @@ from .tool_base import DirectTool
 
 class MvuChanges(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    changes: list[MvuChange] = Field(min_length=1, max_length=32)
+    changes: list[MvuChange] = Field(min_length=1)
 
 
 class MvuHost(Protocol):

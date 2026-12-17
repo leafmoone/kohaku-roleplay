@@ -1,7 +1,5 @@
 """Select current-session public projections for the title-bar summary."""
 
-MAX_HEADER_PINS = 8
-
 
 def header_summary(view: dict[str, object], pinned: list[str]) -> dict[str, object]:
     candidates = {}
@@ -24,4 +22,4 @@ def header_summary(view: dict[str, object], pinned: list[str]) -> dict[str, obje
     return {"options": [{"id": item["id"], "label": item["label"], "type": item["type"]}
                         for item in candidates.values()],
             "pinned": [key for key in pinned if key in candidates],
-            "items": [candidates[key] for key in pinned if key in candidates], "maxPins": MAX_HEADER_PINS}
+            "items": [candidates[key] for key in pinned if key in candidates], "maxPins": None}
