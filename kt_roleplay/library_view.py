@@ -22,7 +22,7 @@ def card_detail(directory: Path, key: str) -> dict:
     if book is not None:
         diagnostics = book.diagnostics()
         summary = {"entryCount": diagnostics["totalEntries"], "scanDepth": book.scan_depth,
-                   "tokenBudget": book.token_budget, "diagnostics": diagnostics}
+                   "diagnostics": diagnostics}
     # Translate notices saved by earlier versions without touching the original card or library row.
     warnings = list(dict.fromkeys(
         CARD_EXTENSION_NOTICE if notice in OLD_EXTENSION_NOTICES else notice for notice in card.warnings

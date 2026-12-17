@@ -6,7 +6,7 @@ from collections import Counter
 from pydantic import ValidationError
 
 from .errors import CardError
-from .lore import LoreBook, LoreEntry, LorePosition, SecondaryLogic
+from .lore import DEFAULT_SCAN_DEPTH, LoreBook, LoreEntry, LorePosition, SecondaryLogic
 from .lore_regex import is_regex_key, valid_regex_key
 from .lore_templates import compile_template, is_template
 
@@ -86,7 +86,6 @@ def _read_entry(item: object, *, standalone: bool) -> LoreEntry:
     try:
         return LoreEntry.model_validate({
             "keys": keys, "secondary_keys": secondary, "content": text, "content_template": template,
-            'ignore_budget': fields.get('ignoreBudget', fields.get('ignore_budget', False)),
             'character_filter': {'names': scope} if isinstance(scope, list) else scope,
             'triggers': fields.get('triggers') or [], 'match_fields': match_fields,
             "position": position, "outlet_name": outlet.strip(),
@@ -138,9 +137,6 @@ def _entry_preview(index: int, item: object, standalone: bool, entry: LoreEntry 
     }
 
 
-TEMPLATE_BOOK_BUDGET = 4096
-
-
 def read_worldbook(source: dict[str, object], *, preview: list[dict[str, object]] | None = None) -> LoreBook:
     entries = source.get("entries")
     standalone = isinstance(entries, dict)
@@ -161,12 +157,10 @@ def read_worldbook(source: dict[str, object], *, preview: list[dict[str, object]
             skipped[issue] += 1
         if preview is not None:
             preview.append(_entry_preview(index, item, standalone, entry, issue))
-    default_budget = TEMPLATE_BOOK_BUDGET if any(entry.content_template for entry in rows) else 512
     try:
         return LoreBook.model_validate({
             "entries": rows, "issues": dict(skipped),
-            "scan_depth": source.get("scan_depth", source.get("scanDepth", 4)),
-            "token_budget": source.get("token_budget", source.get("tokenBudget", default_budget)),
+            "scan_depth": source.get("scan_depth", source.get("scanDepth", DEFAULT_SCAN_DEPTH)),
             "recursive_scanning": source.get("recursive_scanning", source.get("recursiveScanning", False)),
             "group_scoring": source.get("use_group_scoring", source.get("useGroupScoring")) or False,
         })

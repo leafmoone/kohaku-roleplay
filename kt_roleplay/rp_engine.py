@@ -46,23 +46,13 @@ def effective_story_choices(enabled: bool, style: PresentationStyle) -> bool:
     return enabled and style != 'prose'
 
 
-def tavern_presentation_guidance(style: PresentationStyle, widget: bool) -> str:
-    text = render_presentation_guidance(style)
-    if widget and style != 'prose':
-        text += ' The status card appears automatically after your reply. Do not invoke show_card just to redraw status.'
-    return text
-
-
 def render_presentation_guidance(style: PresentationStyle) -> str:
     return {
-        'prose': ('Write immersive narrative prose only. Do not proactively invoke show_card, ask_user, or show_app, '
-                  'and do not emit <ui> blocks or choice fences.'),
-        'interactive': ('Lead with story prose. Use ask_user only when concrete player input is needed. Use show_card or <ui> '
-                        'for in-scene interactions or status, not for automatic story branches.'),
-        'game': ('Enhance RPG gameplay with show_card for checks and events, not for automatic story branches; '
-                 'use <ui> for status, inventory and charts. '
-                 'Use show_app when a full interactive board or panel fits. Fall back to prose when a renderer is unavailable; '
-                 'never repeat options across widgets.'),
+        'prose': 'Keep the visible story in immersive prose. No interactive prompts, widgets, <ui> blocks or choice fences.',
+        'interactive': ('Lead with story prose. Ask only for necessary player input. Reserve widgets for in-scene '
+                        'interactions, not automatic story branches.'),
+        'game': ('Use available UI for RPG checks, events, inventory and boards, not automatic story branches. '
+                 'Fall back to prose when unavailable; never repeat options across widgets.'),
     }[style]
 
 
@@ -172,9 +162,7 @@ def room_cast(guests: list['TavernGuest'], primary: str, player_name: str) -> st
     from .projections import expand
 
     cast = ', '.join([f'{primary} (primary)', *(g.name for g in guests), f'{player_name} (player)'])
-    lines = ['## Room Cast & Shared Scene', f'Present: {cast}.',
-             (f'Shared-Scene Continuity Rule: guests join the ongoing scene; they never replace {primary}. '
-              'Keep everyone in the same physical space and conversation, noticing and reacting to one another.')]
+    lines = ['## Room Cast & Shared Scene', f'Present: {cast}.']
     for guest in guests:
         profile = {k: expand(getattr(guest, k), guest.name, player_name, '')
                    for k in ('description', 'personality', 'scenario', 'mes_example') if getattr(guest, k)}
@@ -211,11 +199,10 @@ def render_prose_tavern_tail(lore, state):
     return _sections([*_lore_sections(lore), ("Current State", "\n\n".join(state))])
 
 
-def render_prose_novel_head(settings, cast, direction):
+def render_prose_novel_head(settings, cast):
     items = [
         ("Story", settings.title),
         ("Premise", settings.premise),
-        ("Story Direction", direction),
         ("Character Sheets", settings.sheetHint),
     ]
     for label, voice in (
@@ -281,6 +268,7 @@ class CompiledRequest:
     regex_matches: int
     degradations: list[str]
     placements: list[dict[str, str]]
+    protocol_role: Literal['system', 'user']
 
 
 _JS_REFERENCE = re.compile(r"\$(?:\$|&|[1-9][0-9]?|0[1-9]|<[^<>]{1,80}>)")
@@ -487,6 +475,7 @@ def compile_rp_messages(
     *,
     preset: SessionPreset | None,
     capabilities: ProviderCapabilities,
+    runtime_protocol: str,
     prose_head: str,
     prose_tail: str,
     char_name: str,
@@ -592,11 +581,14 @@ def compile_rp_messages(
         for d, order, text in world_depth
         if text
     )
-    system = "\n\n".join(r["content"] for r in head if r["role"] == "system")
-    merged_system = False
+    preset_system = "\n\n".join(r["content"] for r in head if r["role"] == "system")
+    # Host protocols share the prefix, never preset permissions, macros or placement counts.
+    system = "\n\n".join(filter(None, (preset_system, runtime_protocol)))
+    protocol_role: Literal['system', 'user'] = 'user'
     if system:
         if (
-            prefix
+            system_prompt_clean
+            and prefix
             and prefix[0]["role"] == "system"
             and isinstance(prefix[0].get("content"), str)
         ):
@@ -604,10 +596,11 @@ def compile_rp_messages(
                 {**prefix[0], "content": prefix[0]["content"] + "\n\n" + system},
                 *prefix[1:],
             ]
-            merged_system = True
+            protocol_role = 'system'
         else:
             prefix = [*prefix, {"role": "user", "content": system}]
-            reason = 'Head system blocks placed as user context: no mergeable first system message.'
+            reason = ('Head system blocks placed as user context: no mergeable first system message.'
+                      if system_prompt_clean else 'Runtime protocol placed as user context: unverified MCP section.')
             notes.append(reason)
             for entry in placements:
                 if entry['slot'] == 'head' and entry['role'] == 'system':
@@ -651,10 +644,13 @@ def compile_rp_messages(
         else:
             boundary = min(suffix, boundaries[max(0, len(history) - d)])
         inserts[boundary].append(row)
-    suffix_rows = (
-        [{"role": "user", "content": prose_tail}] if prose_tail else []
-    ) + tail
-    inserts[suffix].extend(suffix_rows)
+    # An assistant depth note is context, not a prefill. Separate it only when no data follows it.
+    end = inserts[suffix]
+    if prose_tail:
+        end.append({'role': 'user', 'content': prose_tail})
+    elif end and end[-1]['role'] == 'assistant' and (not tail or tail[0]['role'] == 'assistant'):
+        end.append({'role': 'user', 'content': '[End of depth context]'})
+    end.extend(tail)
     compiled = list(prefix)
     # Depth offsets refer to original history. Insertions split, rather than participate in, squash runs.
     offset = 0
@@ -704,7 +700,7 @@ def compile_rp_messages(
         json.dumps(prefix, ensure_ascii=False, sort_keys=True),
         prefix,
         history,
-        merged_system
+        (protocol_role == 'system' and bool(preset_system))
         or any(r["role"] == "system" for _, _, r in depth)
         or any(r["role"] == "system" for r in tail),
         "\n\n".join(r["content"] for r in head),
@@ -715,6 +711,7 @@ def compile_rp_messages(
         matches,
         notes,
         placements,
+        protocol_role,
     )
 
 

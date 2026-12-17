@@ -3721,9 +3721,8 @@ export const RoleplayDockPanel = {
             <p class="ktrp-muted">
               {{
                 t('tavernWorldbookActive', {
-                  count: state.lore.totalEntries ?? state.lore.activeCount ?? state.lore.activeTitles?.length ?? 0,
+                  count: state.lore.activeCount ?? state.lore.activeTitles?.length ?? 0,
                   used: state.lore.usedTokens ?? 0,
-                  budget: state.lore.budgetTokens ?? 0,
                 })
               }}
             </p>

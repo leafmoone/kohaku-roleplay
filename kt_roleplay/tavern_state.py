@@ -14,13 +14,13 @@ from .gameplay_pack import GameplayPack
 from .lore import LoreBook
 from .memory_tables import MemoryTableStore
 from .mvu import MvuInit
-from .panels import NativePanel
+from .panels import InventoryPanel, NativePanel, QuestPanel
 from .persona_library import PersonaId
 from .portraits import PortraitRule
 from .presets import PromptRegexRule, SessionPreset
 from .projections import Player
 from .rp_engine import PresentationStyle, display_rules
-from .script_session import SessionScripts
+from .script_session import SessionScripts, approved
 from .worldbook_library import WorldbookReference
 
 
@@ -131,3 +131,21 @@ def effective_tavern_state_fields(play: TavernSession) -> list[StateField]:
     if play.useDefaultStatusFields and play.enableChatStatusWidget and play.presentationStyle != 'prose' and default_status_eligible(play):
         return default_tavern_status_fields([play.card.name, *(g.name for g in play.guests)])
     return []
+
+
+def gameplay_panels(play: TavernSession) -> list[NativePanel]:
+    return [panel for panel in play.native_panels if isinstance(panel, (InventoryPanel, QuestPanel))]
+
+
+def mvu_route(play: TavernSession) -> Literal['fork', 'legacy', 'tool'] | None:
+    if play.mvu is None:
+        return None
+    if play.mvu_settle_mode == 'fork':
+        return 'fork'
+    return 'legacy' if play.mvu_legacy else 'tool'
+
+
+def runnable_scripts(play: TavernSession, turn: int | None) -> list[CardScript]:
+    if play.mvu is None or turn is None:
+        return []
+    return approved(play.scripts, play.script_state)

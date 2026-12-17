@@ -12,7 +12,7 @@ from .tool_base import DirectTool
 
 
 class TavernChanges(StoryModel):
-    changes: list[FieldUpdate] = Field(min_length=1, description="Absolute field values for one in-world action. Use separate calls for independent actions.")
+    changes: list[FieldUpdate] = Field(min_length=1, description="Absolute field values, not deltas.")
 
 
 class StateHost(Protocol):

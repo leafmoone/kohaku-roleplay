@@ -22,6 +22,7 @@ const PresetGroupList = {
   props: {
     groups: { type: Array, required: true },
     busy: { type: Boolean, default: false },
+    showSlotMeta: { type: Boolean, default: true },
     onToggle: { type: Function, required: true },
   },
   setup() {
@@ -86,14 +87,14 @@ const PresetGroupList = {
             <span class="ktrp-preset-btn-dot" aria-hidden="true" />
             <span>{{ blk.name }}</span>
             <span
-              v-if="blk.slot === 'at_depth'"
+              v-if="showSlotMeta && blk.slot === 'at_depth'"
               class="ktrp-chip ktrp-depth-pill ktrp-preset-flag-badge"
               data-test="preset-block-depth"
             >
               @Depth {{ blk.depth }}
             </span>
             <span
-              v-if="blk.sourceRole"
+              v-if="showSlotMeta && blk.sourceRole"
               class="ktrp-chip ktrp-role-badge ktrp-preset-flag-badge"
               :class="'is-' + blk.sourceRole"
               data-test="preset-block-role"
@@ -196,6 +197,14 @@ export const PresetControls = {
       return { id: current.presetId, name: current.name };
     });
 
+    const allGroups = computed(() => {
+      if (!normalizedPreset.value) return [];
+      return groupPresetBlocksBySlot(
+        normalizedPreset.value.groups,
+        normalizedPreset.value.blocks,
+        null,
+      );
+    });
     const tailGroups = computed(() => {
       if (!normalizedPreset.value) return [];
       return groupPresetBlocksBySlot(
@@ -282,17 +291,9 @@ export const PresetControls = {
     const canToggleSquash = computed(() => Boolean(normalizedPreset.value));
     const isBuiltInPreset = computed(() => {
       const current = normalizedPreset.value;
-      const pid = current?.presetId || "";
-      if (!pid) return false;
-      if (
-        current.builtinVersion !== null ||
-        pid === "__builtin_immersive__" ||
-        pid === "__builtin_roleplay_free__" ||
-        pid === "__builtin_r18__"
-      ) {
-        return true;
-      }
-      const match = libraryPresets.value.find((item) => item && item.id === pid);
+      if (!current) return false;
+      if (current.builtinVersion !== null) return true;
+      const match = libraryPresets.value.find((item) => item && item.id === current.presetId);
       return Boolean(match && match.builtIn);
     });
     const canUpgradeBuiltIn = computed(() => normalizedPreset.value?.updateAvailable === true);
@@ -577,6 +578,7 @@ export const PresetControls = {
       builtInPresets,
       importedPresets,
       missingActivePresetOption,
+      allGroups,
       tailGroups,
       depthGroups,
       headGroups,
@@ -642,11 +644,16 @@ export const PresetControls = {
             data-testid="kt-rp-preset-active-counts"
           >
             {{
-              t('presetActiveCountsShort', {
-                tail: normalizedPreset.activeTailCount,
-                depth: normalizedPreset.activeDepthCount,
-                head: normalizedPreset.activeHeadCount,
-              })
+              isBuiltInPreset
+                ? t('presetActiveTotalShort', {
+                    active: normalizedPreset.activeCount,
+                    total: normalizedPreset.blocks.length,
+                  })
+                : t('presetActiveCountsShort', {
+                    tail: normalizedPreset.activeTailCount,
+                    depth: normalizedPreset.activeDepthCount,
+                    head: normalizedPreset.activeHeadCount,
+                  })
             }}
           </span>
         </div>
@@ -1040,7 +1047,27 @@ export const PresetControls = {
             </details>
           </div>
 
-          <!-- 3-Slot Tabs: Head / @Depth / Tail -->
+          <!-- Built-in Preset: flat full group list (no 3-slot tabs) -->
+          <div
+            v-if="isBuiltInPreset"
+            class="ktrp-preset-slot-section"
+            data-testid="kt-rp-preset-builtin-section"
+            data-test="preset-builtin-section"
+          >
+            <p v-if="!allGroups.length" class="ktrp-muted">
+              {{ t('presetNoBlocks') }}
+            </p>
+            <PresetGroupList
+              v-else
+              :groups="allGroups"
+              :busy="disabled || mutating"
+              :show-slot-meta="false"
+              :on-toggle="toggleBlock"
+            />
+          </div>
+
+          <!-- Third-Party Preset: 3-Slot Tabs (Head / @Depth / Tail) -->
+          <template v-else>
           <div
             class="ktrp-preset-slot-tabs"
             role="tablist"
@@ -1163,6 +1190,7 @@ export const PresetControls = {
               :on-toggle="toggleBlock"
             />
           </div>
+          </template>
         </template>
       </div>
     </section>

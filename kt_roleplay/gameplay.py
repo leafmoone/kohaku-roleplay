@@ -36,10 +36,7 @@ Action = Annotated[ItemAction | ObjectiveAction | QuestAction, Field(discriminat
 
 class Actions(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    actions: list[Action] = Field(min_length=1, max_length=24, description=(
-        'Ordered steps of ONE in-world action that must succeed together. Submit unrelated actions in separate calls, '
-        'even within the same player turn.'
-    ))
+    actions: list[Action] = Field(min_length=1, max_length=24, description='Steps in execution order.')
 
 
 def _completes(panel: NativePanel, key: str, value: Value) -> TypeGuard[QuestPanel]:

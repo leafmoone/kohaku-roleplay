@@ -19,7 +19,7 @@ def outlet_expander(entries: Iterable[LoreEntry], render: Callable[[str], str]) 
             items.setdefault(entry.outlet_name, []).append(_OUTLET.sub("", render(entry.content)))
 
     def expand(text: str) -> str:
-        # Each named outlet expands at most once: duplicate references cannot bypass the token budget.
+        # Only the first reference consumes a named outlet.
         return _OUTLET.sub(lambda match: "\n".join(items.pop(match[1].strip(), [])), text)
 
     return expand

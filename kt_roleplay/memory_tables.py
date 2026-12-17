@@ -342,11 +342,7 @@ def memory_tables_tail(store: MemoryTableStore, max_chars: int = 4800) -> str:
         return re.sub(r"[\t\r\n]+", " ", s)
 
     def lines():
-        yield "\nStory memory (TSV reference). " + (
-            "Use rp_update_memory_table for incremental changes."
-            if store.auto_mode == "inline"
-            else "Write the story; memory is settled independently."
-        )
+        yield "\nStory memory (TSV reference):"
         for t in store.tables:
             if not t.enabled:
                 continue

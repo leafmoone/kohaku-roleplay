@@ -388,17 +388,20 @@ export function normalizePresetBlocks(rawBlocks) {
 }
 
 /**
- * Group normalized preset blocks for a target slot ('head', 'at_depth', or 'tail') preserving group order.
+ * Group normalized preset blocks for a target slot ('head', 'at_depth', or 'tail'),
+ * or across all slots when targetSlot is omitted, preserving group and block order.
  */
 export function groupPresetBlocksBySlot(groups, blocks, targetSlot) {
-  const slot = normalizePresetSlot(targetSlot);
-  const slotBlocks = (Array.isArray(blocks) ? blocks : []).filter((blk) => blk.slot === slot);
+  const filterSlot = targetSlot ? normalizePresetSlot(targetSlot) : null;
+  const slotBlocks = (Array.isArray(blocks) ? blocks : []).filter(
+    (blk) => !filterSlot || blk.slot === filterSlot,
+  );
   if (!slotBlocks.length) return [];
 
   const buckets = new Map();
   const orderedGroups = [];
   for (const grp of Array.isArray(groups) ? groups : []) {
-    if (grp.slot !== slot) continue;
+    if (filterSlot && grp.slot !== filterSlot) continue;
     if (!buckets.has(grp.id)) {
       const entry = { ...grp, ungrouped: false, blocks: [] };
       buckets.set(grp.id, entry);
@@ -419,10 +422,10 @@ export function groupPresetBlocksBySlot(groups, blocks, targetSlot) {
   const result = orderedGroups.filter((grp) => grp.blocks.length > 0);
   if (ungroupedBlocks.length) {
     result.push({
-      id: `__ungrouped_${slot}`,
+      id: `__ungrouped_${filterSlot || "all"}`,
       name: "",
       selectionMode: "multi",
-      slot,
+      slot: filterSlot || "head",
       ungrouped: true,
       blocks: ungroupedBlocks,
     });

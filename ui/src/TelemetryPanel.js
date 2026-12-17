@@ -27,6 +27,34 @@ const BREAKDOWN_KEYS = Object.freeze([
   { key: "chaptersOrOther", colorClass: "is-other", labelKey: "telemetrySegOther" },
 ]);
 
+const SYSTEM_PART_SPECS = Object.freeze([
+  { key: "hostTokens", testId: "kt-rp-telemetry-system-host", labelKey: "telemetrySystemHostStat" },
+  { key: "presetTokens", testId: "kt-rp-telemetry-system-preset", labelKey: "telemetrySystemPresetStat" },
+  { key: "protocolTokens", testId: "kt-rp-telemetry-system-protocol", labelKey: "telemetrySystemProtocolStat" },
+]);
+
+const PROTOCOL_LABEL_KEYS = Object.freeze({
+  prose: "telemetryProtocolProse",
+  interactive: "telemetryProtocolInteractive",
+  game: "telemetryProtocolGame",
+  statusWidget: "telemetryProtocolStatusWidget",
+  guests: "telemetryProtocolGuests",
+  state: "telemetryProtocolState",
+  defaultState: "telemetryProtocolDefaultState",
+  gameplay: "telemetryProtocolGameplay",
+  mvuFork: "telemetryProtocolMvuFork",
+  mvuLegacy: "telemetryProtocolMvuLegacy",
+  mvuTool: "telemetryProtocolMvuTool",
+  choices: "telemetryProtocolChoices",
+  choicesOff: "telemetryProtocolChoicesOff",
+  memoryInline: "telemetryProtocolMemoryInline",
+  memoryFork: "telemetryProtocolMemoryFork",
+  protagonist: "telemetryProtocolProtagonist",
+  director: "telemetryProtocolDirector",
+  narrator: "telemetryProtocolNarrator",
+  proseStyle: "telemetryProtocolProseStyle",
+});
+
 /**
  * Pure helper computing normalized segment shares for the CSS stacked breakdown bar.
  */
@@ -116,6 +144,18 @@ export const TelemetryPanel = {
     const loreEntries = computed(() =>
       Array.isArray(detail.value?.lore?.entries) ? detail.value.lore.entries : [],
     );
+
+    const loreDuplicateCount = computed(() => {
+      const val = detail.value?.lore?.duplicateCount;
+      return Number.isInteger(val) && val > 0 ? val : 0;
+    });
+
+    const systemSnapshot = computed(() => {
+      const raw = detail.value?.system;
+      return raw && typeof raw === "object" && !Array.isArray(raw) && Number.isInteger(raw.totalTokens)
+        ? raw
+        : null;
+    });
 
     const mvuSnapshot = computed(() =>
       detail.value && detail.value.mvu && typeof detail.value.mvu === "object"
@@ -290,6 +330,10 @@ export const TelemetryPanel = {
       return raw || "";
     }
 
+    function protocolLabel(code) {
+      return PROTOCOL_LABEL_KEYS[code] ? t(PROTOCOL_LABEL_KEYS[code]) : code;
+    }
+
     return {
       t,
       expanded,
@@ -301,6 +345,9 @@ export const TelemetryPanel = {
       headerActiveLoreCount,
       segments,
       loreEntries,
+      loreDuplicateCount,
+      systemSnapshot,
+      systemParts: SYSTEM_PART_SPECS,
       mvuSnapshot,
       presetSnapshot,
       isolationSnapshot,
@@ -321,6 +368,7 @@ export const TelemetryPanel = {
       sourceLabel,
       triggerLabel,
       layerLabel,
+      protocolLabel,
     };
   },
   template: `
@@ -507,6 +555,71 @@ export const TelemetryPanel = {
                   {{ note }}
                 </li>
               </ul>
+            </div>
+
+            <div
+              v-if="systemSnapshot"
+              class="ktrp-telemetry-preset-row"
+              data-testid="kt-rp-telemetry-system"
+              data-test="telemetry-system"
+            >
+              <div class="ktrp-row-between">
+                <span class="ktrp-label">{{ t('telemetrySystemTitle') }}</span>
+                <div class="ktrp-chip-row">
+                  <span
+                    class="ktrp-chip ktrp-mono-chip"
+                    data-testid="kt-rp-telemetry-system-total"
+                  >
+                    {{ t('telemetryEstTokensShort', { count: systemSnapshot.totalTokens }) }}
+                  </span>
+                  <span
+                    v-if="systemSnapshot.protocolRole"
+                    class="ktrp-chip"
+                    :class="
+                      systemSnapshot.protocolRole === 'user'
+                        ? 'ktrp-kv-pill is-warn'
+                        : 'ktrp-role-badge is-system'
+                    "
+                    data-testid="kt-rp-telemetry-protocol-role"
+                    :data-role="systemSnapshot.protocolRole"
+                  >
+                    {{
+                      systemSnapshot.protocolRole === 'user'
+                        ? t('telemetryProtocolRoleUser')
+                        : t('telemetryProtocolRoleSystem')
+                    }}
+                  </span>
+                </div>
+              </div>
+              <div class="ktrp-chip-row" data-testid="kt-rp-telemetry-system-parts">
+                <span
+                  v-for="part in systemParts"
+                  :key="part.key"
+                  class="ktrp-chip ktrp-mono-chip"
+                  :data-testid="part.testId"
+                >
+                  {{ t(part.labelKey, { tokens: systemSnapshot[part.key] ?? 0 }) }}
+                </span>
+              </div>
+              <div
+                v-if="Array.isArray(systemSnapshot.protocols) && systemSnapshot.protocols.length"
+                class="ktrp-chip-row"
+                data-testid="kt-rp-telemetry-protocols"
+                data-test="telemetry-protocols"
+              >
+                <span class="ktrp-muted ktrp-telemetry-matched-keys">{{ t('telemetryProtocolsLabel') }}</span>
+                <span
+                  v-for="code in systemSnapshot.protocols"
+                  :key="code"
+                  class="ktrp-chip"
+                  :data-testid="'kt-rp-telemetry-protocol-' + code"
+                  :data-protocol="code"
+                  v-text="protocolLabel(code)"
+                />
+              </div>
+              <p class="ktrp-muted ktrp-telemetry-matched-keys" data-testid="kt-rp-telemetry-system-note">
+                {{ t('telemetrySystemEstNote') }}
+              </p>
             </div>
 
             <div
@@ -706,11 +819,10 @@ export const TelemetryPanel = {
               <span class="ktrp-label">{{ t('telemetryLoreTitle') }}</span>
               <span class="ktrp-muted ktrp-mono-text">
                 {{
-                  t('telemetryLoreBudget', {
+                  t('telemetryLoreUsage', {
                     active: detail.lore?.activeCount ?? loreEntries.length,
                     total: detail.lore?.totalEntries ?? loreEntries.length,
                     used: detail.lore?.usedTokens ?? 0,
-                    budget: detail.lore?.budgetTokens ?? 0,
                   })
                 }}
               </span>
@@ -721,6 +833,14 @@ export const TelemetryPanel = {
               data-testid="kt-rp-telemetry-template-failures"
             >
               {{ t('telemetryLoreTemplateFailures', { count: detail.lore.templateFailures }) }}
+            </p>
+            <p
+              v-if="loreDuplicateCount > 0"
+              class="ktrp-muted"
+              data-testid="kt-rp-telemetry-lore-duplicates"
+              data-test="telemetry-lore-duplicates"
+            >
+              {{ t('telemetryLoreDuplicates', { count: loreDuplicateCount }) }}
             </p>
             <div v-if="loreEntries.length" class="ktrp-telemetry-lore-list">
               <div

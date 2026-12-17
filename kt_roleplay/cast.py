@@ -23,7 +23,6 @@ from .default_narrator import DEFAULT_NARRATOR_PORTRAIT_URL, Narrator
 from .isolation import dedicated_config, dedicated_npc_config
 from .novel import (
     CHOICE_DIRECTIONS,
-    CHOICE_SHAPE,
     PLAYER,
     ActorMemory,
     CharacterSheet,
@@ -155,7 +154,11 @@ def npc_spec(actor: str) -> dict:
 
 def director_recipe(directory: Path, name: str) -> Path:
     director = {**creature_spec("novel"), "name": name}
-    director["system_prompt"] = "You are the omniscient novelist. Commit directly when no independent NPC proposal is needed. Otherwise dispatch only to characters who can perceive the scene, with a separate perceptual cue for each. End the turn while reports are missing; never invent them. When ready, commit the chapter and state changes once using rp_commit_scene; the host publishes it. Do not open another scene after a delayed notification for a finished scene. Preserve the player's agency and keep private information separate from what each character can know."
+    director["system_prompt"] = (
+        "You are the omniscient novelist. Seek independent NPC proposals only when needed; never invent missing reports. "
+        "Commit each chapter and its changes once via rp_commit_scene; the host publishes it. "
+        "Do not reopen finished scenes on delayed notifications. Respect player agency and each character's knowledge."
+    )
     return write_recipe(directory, director)
 
 
@@ -267,22 +270,27 @@ class NovelBinding:
         settings, members = self.settings(binding), self.members(binding)
         initial = set(settings.initialActors) if settings.initialActors else {member.actor for member in members}
         cast = {member.actor: cast_material(member) for member in members if member.actor in initial}
-        player_instruction = ("Treat reader input as the protagonist's intent; do not decide the protagonist's choices for them. "
-                              if settings.playerMode == "protagonist" else
-                              "Treat reader input as direction for the story, not as actions or dialogue from a player character. ")
-        direction = (player_instruction + "For state changes use sheet_updates; record witnessed facts, uncertain beliefs and impressions separately with memory_updates. "
-                "Use card_updates for changes to declared card fields. Do not share private memories, sheets or matched worldbook entries wholesale with NPCs. "
-                "When mounted, narrator guides the narrative camera and pacing; proseStyle overlays diction and literary texture without changing story facts or character intent. Neither is a character in the scene.")
-        return render_prose_novel_head(settings, cast, direction)
+        return render_prose_novel_head(settings, cast)
 
-    def choices_guidance(self, settings: NovelSettings) -> str:
-        if not effective_story_choices(settings.enableStoryChoices, settings.presentationStyle):
-            return 'Leave outcome.choices null and do not emit kt_roleplay.choices fences.'
-        direction = ('concrete protagonist actions or dialogue without deciding the protagonist’s choice in prose'
-                     if settings.playerMode == 'protagonist' else 'distinct director instructions about focus, conflict or pacing')
-        return (f'When the reader can direct what happens next, use outcome.choices in rp_commit_scene: {CHOICE_SHAPE}. '
-                f'{CHOICE_DIRECTIONS} Write in the novel’s language. The text field must contain {direction}. '
-                'Keep outcome.prose pure narrative without fences.')
+    def director_protocols(self, settings: NovelSettings) -> dict[str, str]:
+        protagonist = settings.playerMode == 'protagonist'
+        direction = ("Treat reader input as the protagonist's intent; leave decisions to the reader." if protagonist else
+                     "Treat reader input as direction for the story, not player-character actions or dialogue.")
+        rules: dict[str, str] = {settings.playerMode: (
+            direction + '\nSeparate witnessed facts, uncertain beliefs and impressions.\n'
+            'Never forward private memories, sheets or matched worldbook entries wholesale to NPCs.'
+        )}
+        if settings.narrator:
+            rules['narrator'] = 'The narrator guides camera and pacing and is not a character in the scene.'
+        if settings.style:
+            rules['proseStyle'] = 'Prose Style guides diction and texture without changing facts, character intent or cast.'
+        if effective_story_choices(settings.enableStoryChoices, settings.presentationStyle):
+            direction = ('concrete protagonist actions or dialogue' if protagonist else
+                         'distinct director instructions about focus, conflict or pacing')
+            rules['choices'] = f'For outcome.choices, write {direction} in the novel’s language. {CHOICE_DIRECTIONS}'
+        else:
+            rules['choicesOff'] = 'Leave outcome.choices null.'
+        return rules
 
     def prompt_tail(self, binding) -> str:
         if self.actor:

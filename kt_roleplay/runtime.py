@@ -90,7 +90,10 @@ from .tavern_opening import SCRIPT_CLOCK_UNAVAILABLE, WorldbookSnapshot
 from .tavern_state import (
     TavernSession,
     effective_tavern_state_fields,
+    gameplay_panels,
+    mvu_route,
     normalize_saved_tavern_record,
+    runnable_scripts,
 )
 from .tool_base import DirectTool, antigravity_tool
 
@@ -609,19 +612,18 @@ class RoleplayPlugin(BasePlugin):
             record = self._record()
             allowed = set(SAFE_RP_TOOLS)
             play = TavernSession.model_validate(record) if record else None
-            if play and effective_tavern_state_fields(play):
-                allowed.add("rp_set_card_state")
-            if record:
+            if play:
                 allowed.update({'rp_roll_dice', 'rp_update_objective', 'rp_update_memory_table'})
+                if effective_tavern_state_fields(play):
+                    allowed.add('rp_set_card_state')
+                if gameplay_panels(play):
+                    allowed.add('rp_apply_gameplay')
+                if mvu_route(play) == 'tool':
+                    allowed.add('rp_update_mvu')
+                if runnable_scripts(play, self._script_turn_index()):
+                    allowed.add('rp_run_card_script')
             if record and record.get('gameplay_pack'):
                 allowed.update(pack_tools(record, context.host_agent))
-            if play and play.mvu is not None and play.mvu_settle_mode == 'inline' and not play.mvu_legacy:
-                allowed.add('rp_update_mvu')
-            if record and any(p.get("type") in ("inventory", "quest") for p in record.get("native_panels", [])):
-                allowed.add("rp_apply_gameplay")
-            if (play and play.mvu is not None and self._script_turn_index() is not None
-                    and approved(play.scripts, play.script_state)):
-                allowed.add("rp_run_card_script")
             return ToolVisibility(allowed_tools=frozenset(allowed), allowed_subagents=frozenset())
         if self.novel is None:
             return None

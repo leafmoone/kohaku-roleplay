@@ -2,7 +2,6 @@
 
 import json
 import re
-from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -88,39 +87,6 @@ def is_static_constant_entry(entry: LoreEntry) -> bool:
     return is_always_constant_entry(entry) and entry.position != 'at_depth'
 
 
-def static_lore_ids(books: list[LoreBook], outlets: frozenset[str], cost: Callable[[str], int],
-                    allowance: int, lore_context: LoreContext) -> set[int]:
-    stable: set[int] = set()
-    remaining = allowance
-    variable_budget = False
-    for book in books:
-        if not book.token_budget:
-            continue
-        book_remaining = min(book.token_budget, remaining)
-        # Only earlier books can spend shared tokens before this book's deterministic tier.
-        variable_next = variable_budget
-        for entry in sorted(book.entries, key=lambda item: -item.priority):
-            if not is_always_constant_entry(entry):
-                if entry.enabled and not entry.ignore_budget:
-                    variable_next = True
-                continue
-            if not entry.eligible(lore_context) or (entry.position == 'outlet' and entry.outlet_name not in outlets):
-                continue
-            if variable_budget and not entry.ignore_budget:
-                continue
-            if not entry.ignore_budget:
-                size = cost(entry.content)
-                if size > book_remaining:
-                    continue
-                book_remaining -= size
-                remaining -= size
-            # Depth entries consume the same budget but keep their history anchors.
-            if entry.position != 'at_depth':
-                stable.add(id(entry))
-        variable_budget = variable_next
-    return stable
-
-
 def depth_lore(entries: list[LoreEntry]) -> list[LoreEntry]:
     return sorted((entry for entry in entries if entry.position == "at_depth"),
                   key=lambda entry: (-entry.depth, entry.insertion_order))
@@ -152,14 +118,12 @@ def tavern_dynamic_context(lore: dict[str, object], state: list[str]) -> str:
 
 
 def _has_dynamic_outlet(books: list[LoreBook], outlets: frozenset[str], stable: set[int] | frozenset[int]) -> bool:
-    # Budget-exempt outlets can still activate in a book with a zero token budget.
     return any(e.enabled and e.position == 'outlet' and e.outlet_name in outlets and id(e) not in stable
-               for book in books for e in book.entries if book.token_budget or e.ignore_budget)
+               for book in books for e in book.entries)
 
 
-def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str], cost: Callable[[str], int],
-                    allowance: int, lore_context: LoreContext) -> frozenset[int]:
-    stable = static_lore_ids(books, outlets, cost, allowance, lore_context)
+def tavern_head_ids(books: list[LoreBook], outlets: frozenset[str], lore_context: LoreContext) -> frozenset[int]:
+    stable = {id(e) for book in books for e in book.entries if is_static_constant_entry(e) and e.eligible(lore_context)}
     # One dynamic outlet moves all outlet expansion (both direction strings) to the tail.
     if _has_dynamic_outlet(books, outlets, stable):
         stable.difference_update(id(e) for book in books for e in book.entries if e.position=='outlet')

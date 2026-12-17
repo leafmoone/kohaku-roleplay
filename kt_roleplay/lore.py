@@ -12,6 +12,7 @@ from .lore_regex import MatchBudget, is_regex_key
 from .lore_timing import LoreTiming
 from .st_macros import reads_lore_variable
 
+DEFAULT_SCAN_DEPTH = 4
 SecondaryLogic = Literal["and_any", "not_all", "not_any", "and_all"]
 LorePosition = Literal["before_char", "after_char", "before_notes", "after_notes", "at_depth", "before_em", "after_em", "outlet"]
 
@@ -49,7 +50,6 @@ class LoreEntry(BaseModel):
     scan_depth: int | None = Field(default=None, ge=0)
     priority: int = 0
     position: LorePosition = 'after_char'
-    ignore_budget: bool = False
     character_filter: CharacterFilter = Field(default_factory=CharacterFilter)
     triggers: list[str] = Field(default_factory=list)
     match_fields: list[str] = Field(default_factory=list)
@@ -134,14 +134,6 @@ def is_always_constant_entry(entry: LoreEntry) -> bool:
             and not reads_lore_variable(entry.content))
 
 
-def _budget_tier(entry: LoreEntry, sticky: bool) -> int:
-    if is_always_constant_entry(entry):
-        return 0
-    if entry.constant:
-        return 1
-    return 2 if sticky else 3
-
-
 class LoreDiagnostics(TypedDict):
     totalEntries: int
     supportedEntries: int
@@ -151,8 +143,7 @@ class LoreDiagnostics(TypedDict):
 class LoreBook(BaseModel):
     model_config = ConfigDict(strict=True)
     entries: list[LoreEntry]
-    scan_depth: int = Field(default=4, ge=0)
-    token_budget: int = Field(default=512, ge=0)
+    scan_depth: int = Field(default=DEFAULT_SCAN_DEPTH, ge=0)
     recursive_scanning: bool = False
     group_scoring: bool = False
     issues: dict[str, int] = Field(default_factory=dict)
@@ -181,17 +172,25 @@ def _weighted_winner(group: list[tuple[int, LoreEntry]]) -> int:
 BaseMatches = dict[int, tuple[int | None, list[str]]]
 
 
-def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str], int], allowance: int,
-                   *, chat_messages: int | None = None, regex_budget: MatchBudget | None = None,
+def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str], int],
+                   *, render: Callable[[str], str], previous: Sequence[LoreEntry],
+                   chat_messages: int | None = None, regex_budget: MatchBudget | None = None,
                    outlets: frozenset[str] = frozenset(), timing: LoreTiming | None = None,
                    rendered_templates: Mapping[str, str] | None = None, trace: list[dict] | None = None,
                    source: str = 'lore', head_ids: frozenset[int] = frozenset(),
                    base_matches: BaseMatches | None = None, lore_context: LoreContext | None = None,
-                   render_dynamic: Callable[[LoreEntry], LoreEntry] | None) -> list[LoreEntry]:
+                   render_dynamic: Callable[[LoreEntry], LoreEntry] | None) -> tuple[list[LoreEntry], int]:
     ctx = lore_context or LoreContext('', (), {}, 'normal')
     if regex_budget is None:
         regex_budget = MatchBudget()
-    budget = min(book.token_budget, allowance)
+
+    def placement(entry: LoreEntry, body: str) -> tuple[str, bool, int | None, str, str]:
+        depth = entry.depth if entry.position == 'at_depth' else None
+        outlet = entry.outlet_name if entry.position == 'outlet' else ''
+        return entry.position, id(entry) in head_ids, depth, outlet, body
+
+    # Only compare with earlier books, not repetitions inside this one.
+    prior = {placement(e, render(e.content)) for e in previous}
     message_count = len(history) if chat_messages is None else chat_messages
     scan_text = {}
     recursive_text = []
@@ -283,8 +282,7 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 winner = _weighted_winner(eligible)
                 winners.add(winner)
                 reserved.update(memberships[winner])
-        # Candidates already follow descending priority. Only change budget order, not group draws.
-        for index, entry in sorted(candidates, key=lambda row: _budget_tier(row[1], effects.get(row[0]) == 'active')):
+        for index, entry in candidates:
             if entry.group and index not in winners:
                 blocked.add(index)
                 continue
@@ -298,36 +296,33 @@ def active_entries(book: LoreBook, history: Sequence[str], cost: Callable[[str],
                 continue
             if render_dynamic is not None and id(entry) not in head_ids:
                 entry = render_dynamic(entry)
-            size = cost(entry.content)
-            if entry.ignore_budget or size <= budget:
-                chosen.append(entry)
-                selected.add(index)
-                accepted_groups.update(memberships[index])
-                if not entry.ignore_budget:
-                    budget -= size
-                if timing is not None:
-                    timing.activate(index, entry.sticky_messages, entry.cooldown_messages)
-                if trace is not None:
-                    age = timing.count - timing.next.get(str(index), timing.count) if timing else 0
-                    sticky = effects.get(index) == "active"
-                    trigger = (
-                        "sticky" if sticky else "constant" if entry.constant else "recursive" if level else "keyword"
-                    )
-                    trace.append(
-                        {
-                            "title": entry.name or entry.comment or ", ".join(entry.keys),
-                            "source": source,
-                            "trigger": trigger,
-                            "matchedKeys": matched.get(index, []) if trigger in ("keyword", "recursive") else [],
-                            "stickyRemaining": max(0, entry.sticky_messages - age) if timing else 0,
-                            "cooldownRemaining": entry.cooldown_messages if timing else 0,
-                            "tokens": size, 'ignoreBudget': entry.ignore_budget,
-                            "layer": "head" if id(entry) in head_ids else "tail",
-                        }
-                    )
-                if not entry.prevent_recursion and entry.content:
-                    added.append(entry.content)
+            selected.add(index)
+            accepted_groups.update(memberships[index])
+            if timing is not None:
+                timing.activate(index, entry.sticky_messages, entry.cooldown_messages)
+            if not entry.prevent_recursion and entry.content:
+                added.append(entry.content)
+            # Suppress only the emission, not this book's timers, groups or recursive matches.
+            body = render(entry.content)
+            if placement(entry, body) in prior:
+                continue
+            chosen.append(entry)
+            if trace is not None:
+                age = timing.count - timing.next.get(str(index), timing.count) if timing else 0
+                sticky = effects.get(index) == "active"
+                trigger = "sticky" if sticky else "constant" if entry.constant else "recursive" if level else "keyword"
+                trace.append({
+                    "title": entry.name or entry.comment or ", ".join(entry.keys),
+                    "source": source,
+                    "trigger": trigger,
+                    "matchedKeys": matched.get(index, []) if trigger in ("keyword", "recursive") else [],
+                    "stickyRemaining": max(0, entry.sticky_messages - age) if timing else 0,
+                    "cooldownRemaining": entry.cooldown_messages if timing else 0,
+                    "tokens": cost(body),
+                    "layer": "head" if id(entry) in head_ids else "tail",
+                })
         if not added:
             break
         recursive_text.extend(added)
-    return sorted(chosen, key=lambda item: item.insertion_order)
+    # Only cross-book duplicates were selected but not emitted.
+    return sorted(chosen, key=lambda item: item.insertion_order), len(selected) - len(chosen)

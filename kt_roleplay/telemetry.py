@@ -1,26 +1,31 @@
 """Last-request diagnostics; never persist prompt text or add it to model context."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from kohakuterrarium.core.conversation.elide import estimate_message_tokens
 from kohakuterrarium.llm.message import UserMessage
+
+if TYPE_CHECKING:
+    from .rp_engine import CompiledRequest
 
 
 @dataclass
 class LoreTrace:
     entries: list[dict] = field(default_factory=list)
     total: int = 0
-    budget: int = 0
     failures: int = 0
+    duplicates: int = 0
 
     def view(self):
         return {
             "totalEntries": self.total,
             "activeCount": len(self.entries),
+            "duplicateCount": self.duplicates,
             "usedTokens": sum(e["tokens"] for e in self.entries),
-            "budgetTokens": self.budget,
             "templateFailures": self.failures,
             "entries": self.entries,
         }
@@ -44,7 +49,7 @@ def legacy_lore_view(detail):
     return {
         **{
             k: lore[k]
-            for k in ("totalEntries", "usedTokens", "budgetTokens", "templateFailures")
+            for k in ("totalEntries", "usedTokens", "templateFailures")
         },
         "activeTitles": [e["title"] for e in lore["entries"]],
     }
@@ -70,6 +75,20 @@ def _cost(s):
 
 def _message_cost(m, text):
     return _cost(text(m)) + (_cost(json.dumps(m['tool_calls'], ensure_ascii=False)) if m.get('tool_calls') else 0)
+
+
+def system_usage(source: list[dict], compiled: 'CompiledRequest', protocol: str, names: list[str],
+                 text: Callable[[dict], str]) -> dict[str, int | str | list[str]]:
+    # Count the actual system rows, including any authorized depth/tail inserts. Attribute
+    # join separators and rounding to the appended section, never to a missing preset.
+    host = sum(_message_cost(row, text) for row in source if row.get('role') == 'system')
+    total = sum(_message_cost(row, text) for row in compiled.messages if row.get('role') == 'system')
+    runtime = 0
+    if compiled.protocol_role == 'system':
+        first = text(compiled.messages[0])
+        runtime = _cost(first) - _cost(first.removesuffix('\n\n' + protocol))
+    return {'totalTokens': total, 'hostTokens': host, 'presetTokens': total - host - runtime,
+            'protocolTokens': runtime, 'protocolRole': compiled.protocol_role, 'protocols': names}
 
 
 def append_tool_usage(detail, extra, text):
