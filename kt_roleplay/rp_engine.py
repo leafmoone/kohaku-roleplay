@@ -26,7 +26,7 @@ from .st_macros import (
     canonical_text,
     history_values,
     render_macros,
-    render_template,
+    render_with_notes,
 )
 
 if TYPE_CHECKING:
@@ -550,7 +550,8 @@ def compile_rp_messages(
         else ()
     ):
         template = _CATGODML_MARKERS.sub('', block.content)
-        text, volatile, variables = render_template(template, context, block.order, variables)
+        text, volatile, variables, warnings = render_with_notes(template, context, block.order, variables)
+        notes.extend(warning for warning in warnings if warning not in notes)
         volatile_head |= block.slot == 'head' and volatile
         text = text.strip()
         # Never copy rendered macros, history or private card data into diagnostics.
@@ -558,7 +559,7 @@ def compile_rp_messages(
                      'role': 'omitted', 'reason': '', 'preview': text if trusted.get(block.id) == text else ''}
         placements.append(placement)
         if not text:
-            placement['reason'] = 'Empty after rendering.'
+            placement['reason'] = warnings[0] if warnings else 'Empty after rendering.'
             continue
         role = "user"
         imported = (
@@ -712,7 +713,8 @@ def compile_rp_messages(
             trailing.update(role='user', reason='Assistant prefill is disabled or unavailable for this request.')
     if preset and preset.prefill and can_prefill:
         template = _CATGODML_MARKERS.sub('', preset.prefill)
-        text, _, _ = render_template(template, context, len(preset.blocks), variables)
+        text, _, _, warnings = render_with_notes(template, context, len(preset.blocks), variables)
+        notes.extend(warning for warning in warnings if warning not in notes)
         if text.strip():
             explicit_prefill = text
             if trailing:

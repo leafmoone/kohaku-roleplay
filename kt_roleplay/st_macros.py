@@ -54,10 +54,66 @@ class _Macro:
 
 
 _TOKEN = re.compile(r'\{\{|\}\}|::|:')
+_LOCAL = re.compile(r'\.([^\W\d_](?:[\w-]*[^\W_])?)')
+_ASSIGN = re.compile(r'\s*' + _LOCAL.pattern + r'\s*=(?!=)\s*')
+_FALSE = {'', '0', 'false', 'off', 'no'}
+
+
+def _condition(part: _Macro) -> _Macro | None:
+    """Compile only authored operands. Never interpret a rendered value as a macro."""
+    if len(part.args) != 1:
+        return None
+    pieces = [p.strip() if isinstance(p, str) else p for p in part.args[0]]
+    invert = bool(pieces and isinstance(pieces[0], str) and pieces[0].startswith('!'))
+    if invert:
+        pieces[0] = str(pieces[0])[1:].lstrip()
+    pieces = [p for p in pieces if p]
+    if len(pieces) != 1:
+        return None
+    test = pieces[0]
+    if isinstance(test, str):
+        if _LOCAL.fullmatch(test) or test.casefold() in MACROS:
+            test = _Macro(test if test.startswith('.') else test.casefold(), [], part.start, part.end)
+        elif test.casefold() not in _FALSE | {'true', '1', 'on', 'yes'}:
+            return None
+    elif not _known(test):
+        return None
+    return _Macro('!if' if invert else 'if', [[test], []], part.start, part.end)
+
+
+def _scopes(parts: list[str | _Macro]) -> list[str | _Macro] | None:
+    """Pair sibling condition tags before cleanup so branches cannot become unconditional."""
+    out: list[str | _Macro] = []
+    stack: list[_Macro] = []
+    for part in parts:
+        if isinstance(part, _Macro) and part.name in ('if', 'else', '/if'):
+            if part.name == 'if':
+                branch = _condition(part)
+                if branch is None:
+                    break
+                stack.append(branch)
+                continue
+            if not stack or part.args:
+                break
+            if part.name == 'else':
+                if len(stack[-1].args) == 3:
+                    break
+                stack[-1].args.append([])
+                continue
+            branch = stack.pop()
+            part = _Macro(branch.name, branch.args, branch.start, part.end)
+        (stack[-1].args[-1] if stack else out).append(part)
+    else:
+        if not stack:
+            return out
+    return None
 
 
 def _parse(text: str) -> list[str | _Macro]:
     out: list[str | _Macro] = []
+    if '{{' not in text:
+        return [text]
+    invalid: list[str | _Macro] = [_Macro('invalid conditional', [], 0, len(text))]
     stack: list[tuple[int, list[list[str | _Macro]]]] = []
     end = 0
     for token in _TOKEN.finditer(text):
@@ -73,9 +129,23 @@ def _parse(text: str) -> list[str | _Macro]:
                 name = '//' if header.startswith('//') else header.casefold()
                 args = fields[1:]
                 leading = fields[0][0] if fields[0] else ''
-                if name not in MACROS and name != 'setvar' and isinstance(leading, str) and (m := re.match(r'\s*(getvar|setvar|roll|random|pick)\s+', leading, re.IGNORECASE)):
+                if _LOCAL.fullmatch(header):
+                    name = header
+                elif isinstance(leading, str) and (m := _ASSIGN.match(leading)) and not args:
+                    name = 'setvar'
+                    args = [[m[1]], [leading[m.end():], *fields[0][1:]]]
+                elif name not in MACROS and name not in ('setvar', 'if') and isinstance(leading, str) and (
+                    m := re.match(r'\s*(getvar|setvar|roll|random|pick|if)\s+', leading, re.IGNORECASE)
+                ):
                     name = m[1].casefold()
                     args = [[leading[m.end():], *fields[0][1:]], *args]
+                # A conditional may also be scoped inside an assignment or macro argument.
+                for i, arg in enumerate(args):
+                    if any(isinstance(p, _Macro) for p in arg):
+                        scoped = _scopes(arg)
+                        if scoped is None:
+                            return invalid
+                        args[i] = scoped
                 (stack[-1][1][-1] if stack else out).append(_Macro(name, args, start, end))
             case '::' if stack:
                 stack[-1][1].append([])
@@ -86,7 +156,8 @@ def _parse(text: str) -> list[str | _Macro]:
             case _:
                 target.append(token[0])
     out.append(text[stack[0][0] if stack else end:])
-    return out
+    # Preserve malformed source for full imports, but never run either branch.
+    return _scopes(out) or invalid
 
 
 def _variable(context: MacroContext, args: list[str], index: int) -> str:
@@ -169,13 +240,17 @@ def render_lore_variables(text: str, context: MacroContext) -> tuple[str, bool]:
     return return_text, injected
 
 
+def _is_branch(part: _Macro) -> bool:
+    return part.name in ('if', '!if') and len(part.args) in (2, 3)
+
+
 def _known(part: _Macro) -> bool:
     pending = [part]
     while pending:
         node = pending.pop()
-        if node.name in _SPECIAL:
+        if node.name in _SPECIAL or (_LOCAL.fullmatch(node.name) and not node.args):
             continue
-        if node.name not in MACROS and node.name != 'setvar':
+        if node.name not in MACROS and node.name != 'setvar' and not _is_branch(node):
             return False
         pending.extend(p for arg in node.args for p in arg if isinstance(p, _Macro))
     return True
@@ -195,8 +270,13 @@ def render_macros(text: str, context: MacroContext, index: int) -> tuple[str, bo
 
 
 def render_template(text: str, context: MacroContext, index: int, variables: Mapping[str, str]) -> tuple[str, bool, dict[str, str]]:
-    """Propagate authored setvar values only within this request, never into persisted MVU state."""
+    return render_with_notes(text, context, index, variables)[:3]
+
+
+def render_with_notes(text: str, context: MacroContext, index: int, variables: Mapping[str, str]) -> tuple[str, bool, dict[str, str], list[str]]:
+    """Share assignments only inside this request, never with persisted MVU state."""
     local = dict(variables)
+    notes: list[str] = []
     volatile = False
 
     def join(parts: list[str | _Macro], replacements: dict[int, str]) -> str:
@@ -219,14 +299,42 @@ def render_template(text: str, context: MacroContext, index: int, variables: Map
         return ''.join(out)
 
     parts = _parse(text)
-    pending = [(part, False) for part in reversed(parts) if isinstance(part, _Macro)]
+    # Stage 0 schedules arguments, -1 consumes them, 1/2 consumes the chosen branch.
+    pending = [(part, 0) for part in reversed(parts) if isinstance(part, _Macro)]
     replacements: dict[int, str] = {}
     while pending:
-        part, expanded = pending.pop()
+        part, stage = pending.pop()
+        if part.name == 'invalid conditional':
+            notes.append('Invalid or unsupported conditional; block omitted.')
+            replacements[part.start] = ''
+            continue
+        if not part.args and (match := _LOCAL.fullmatch(part.name)):
+            key = match[1]
+            if key not in local:
+                notes.append(f'Undefined preset variable: .{key}')
+            replacements[part.start] = local.get(key, '')
+            continue
+        if _is_branch(part):
+            if stage > 0:
+                replacements[part.start] = join(part.args[stage], replacements).strip()
+                continue
+            if stage == 0:
+                pending.append((part, -1))
+                children = part.args[0]
+            else:
+                truth = join(part.args[0], replacements).strip().casefold() not in _FALSE
+                selected = 1 if truth != (part.name == '!if') else 2
+                if selected == len(part.args):
+                    replacements[part.start] = ''
+                    continue
+                pending.append((part, selected))
+                children = part.args[selected]
+            pending.extend((child, 0) for child in reversed(children) if isinstance(child, _Macro))
+            continue
         resolve = MACROS.get(part.name)
         if resolve is None and part.name != 'setvar':
             continue
-        if expanded:
+        if stage:
             args = [join(arg, replacements).strip() for arg in part.args]
             if part.name == 'setvar':
                 if len(args) == 1:
@@ -240,7 +348,7 @@ def render_template(text: str, context: MacroContext, index: int, variables: Map
                     replacements[part.start] = value
                     volatile |= part.name in _VOLATILE
         else:
-            pending.append((part, True))
-            pending.extend((child, False) for arg in reversed(part.args)
+            pending.append((part, -1))
+            pending.extend((child, 0) for arg in reversed(part.args)
                            for child in reversed(arg) if isinstance(child, _Macro))
-    return join(parts, replacements), volatile, local
+    return join(parts, replacements), volatile, local, notes
