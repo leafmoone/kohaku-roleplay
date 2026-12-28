@@ -89,9 +89,6 @@ export function normalizeWorldbookEntries(rawEntries) {
   });
 }
 
-const STORY_OR_INSTRUCTION_LINE_RE =
-  /(\{\{(char|user|original)\}\}|<\/?[a-z_]+>|^(system|instruction|rules?|scenario|example|dialogue|plot)\s*:|^\s*["“「*])/i;
-
 /**
  * Validate a selected character card file without rejecting unexpected filename extensions.
  */
@@ -118,32 +115,22 @@ export async function readFileAsBase64(file) {
   return btoa(binary);
 }
 
+function expandPersonaText(value, rawName) {
+  const text = String(value ?? "").trim();
+  return rawName ? text.replace(/\{\{char\}\}/gi, () => rawName) : text;
+}
+
 /**
- * Extract a conservative, user-editable persona draft from a card.
- * Never passes plot-heavy or instruction-laden descriptions verbatim as confirmed appearance.
+ * Prefill the editable persona draft for user review.
  */
 export function extractSafePersonaDraft(cardDetail) {
   const fields = cardDetail?.fields || {};
   const rawName = String(fields.name || cardDetail?.name || "").trim();
-  const rawPersonality = String(fields.personality || "").trim();
-  const rawDescription = String(fields.description || "").trim();
-
-  const safeLines = [];
-  let charCount = 0;
-  for (const rawLine of rawDescription.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (STORY_OR_INSTRUCTION_LINE_RE.test(line)) continue;
-    if (charCount + line.length > 260) break;
-    safeLines.push(line);
-    charCount += line.length;
-  }
-
   return {
     name: rawName,
-    appearance: safeLines.join(" "),
-    personality: rawPersonality.slice(0, 400),
-    voice: "",
+    appearance: expandPersonaText(fields.description, rawName),
+    personality: expandPersonaText(fields.personality, rawName),
+    voice: expandPersonaText(fields.mes_example, rawName),
   };
 }
 

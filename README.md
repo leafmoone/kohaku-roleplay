@@ -18,7 +18,7 @@
 kt install .
 ```
 
-1. 打开 **Roleplay Library** 标签页（或从设置页 **Roleplay Cards** 进入），导入本地角色卡（也可直接使用示例卡 [物资登记员](examples/native-ledger.json)），同时可在 **Worldbook Library** 导入世界书。
+1. 打开 **Roleplay Library** 标签页（或从设置页 **Roleplay Cards** 进入），导入本地角色卡（`examples/personas/` 下内置 12 张「月影」系列常规会话人设示例卡可供直接导入），同时可在 **Worldbook Library** 导入世界书。
 2. **开始酒馆**：选中单张角色卡，选择开场白与玩家设定后点击开局；在会话右下角打开 **role** 面板即可查看状态、配置世界书、快捷回复或打开作者网页。
 3. **开始小说**：在角色库勾选一张或多张登场卡组建剧组，选择视角模式、旁白／文风卡、世界书与序章后点击开局，即可自动进入全屏沉浸书页工作台。
 

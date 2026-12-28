@@ -44,7 +44,7 @@
 
 ## 酒馆原生面板（`panels`）
 
-在 `data.extensions["kohaku-roleplay"].panels` 声明 UI 面板（每项含唯一 `id`、`label`、`type`），可查看示例卡 [物资登记员](../examples/native-ledger.json)：
+在 `data.extensions["kohaku-roleplay"].panels` 声明 UI 面板（每项含唯一 `id`、`label`、`type`）：
 
 | `type` | 附加字段 |
 | --- | --- |
@@ -90,7 +90,7 @@
 
 ## 独立原生玩法包（`gameplayPack`）
 
-角色卡可在 `data.extensions["kohaku-roleplay"].gameplayPack` 声明外部原生玩法包（如示例 [进度时钟包](../examples/progress-clock/kohaku.yaml) 与配套卡 [档案室](../examples/archive-survey.json)、[渡船](../examples/ferry-crossing.json)）：
+角色卡可在 `data.extensions["kohaku-roleplay"].gameplayPack` 声明外部原生玩法包（如示例 [进度时钟包](../examples/progress-clock/kohaku.yaml)）：
 
 - 卡片仅声明 `name`、精确版本 `x.y.z` 与可选 JSON `settings`，导入卡片不会自动安装或执行代码；
 - 独立包在自身 `kohaku.yaml` 中将 `creatures/rp_tavern` 标记为 `roleplay_pack: true`，加载 `tavern` 模式 `roleplay` 与同名规则插件；
