@@ -10,6 +10,7 @@ from typing import Literal
 from uuid import uuid4
 
 from kohakuterrarium.builtins.plugins.ui_declarative.plugin import attached_renderers
+from kohakuterrarium.external.assembly import ExternalCreature
 from kohakuterrarium.llm.message import ImagePart
 from kohakuterrarium.modules.plugin.base import (
     BasePlugin,
@@ -74,7 +75,7 @@ from .play_controls import (
     remember_call,
 )
 from .presets import SessionPreset
-from .projections import Player, mount_persona
+from .projections import Player, mount_persona, persona_prompt_section
 from .rp_engine import detect_provider_capabilities, effective_story_choices
 from .scene_tools import ingest_report, resolve_story_director
 from .script_session import (
@@ -291,6 +292,7 @@ class RoleplayPlugin(BasePlugin):
                     self._mcp_prompt_dirty |= not clean
                     self.check_isolation(binding.host_agent)
         if self._runtime_active and self.binding is binding and self._prompt_epoch is epoch:
+            self._sync_persona_section()
             self._reconcile_rewrite()
             self._emit_lifecycle_state()
 
@@ -333,6 +335,7 @@ class RoleplayPlugin(BasePlugin):
     async def on_agent_stop(self) -> None:
         was_active = self._runtime_active
         self._runtime_active = False
+        self._sync_persona_section()
         self._clear_request_state()
         self._isolation = None
         if was_active:
@@ -377,6 +380,7 @@ class RoleplayPlugin(BasePlugin):
         self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
         agent = context.host_agent
         self._install_request_guard(context)
+        self._sync_persona_section()
         self._upgrade_saved_script_clock(before_current=False)
         if self.mode not in ("novel", "npc") or agent is None:
             return
@@ -488,6 +492,7 @@ class RoleplayPlugin(BasePlugin):
             self.report_watch = None
 
     async def on_session_attach(self) -> None:
+        self._sync_persona_section()
         self._upgrade_saved_script_clock(before_current=False)
 
     def _upgrade_saved_script_clock(self, *, before_current: bool) -> None:
@@ -531,6 +536,7 @@ class RoleplayPlugin(BasePlugin):
     def on_disable(self) -> None:
         was_active = self._runtime_active
         self._detach_runtime_hooks()
+        self._sync_persona_section()
         if was_active:
             self._emit_lifecycle_state()
 
@@ -538,6 +544,7 @@ class RoleplayPlugin(BasePlugin):
         context = self.binding
         was_active = self._runtime_active
         self._detach_runtime_hooks()
+        self._sync_persona_section()
         try:
             if self._cancel_rewrite:
                 self._cancel_rewrite()
@@ -877,10 +884,30 @@ class RoleplayPlugin(BasePlugin):
         raw = self.binding.get_state(self.mode) if self.binding is not None else None
         return normalize_saved_tavern_record(raw) if self.mode == "tavern" else raw
 
+    def _external_persona_host(self) -> ExternalCreature | None:
+        if self.mode != "persona" or self._active_binding is None:
+            return None
+        agent = self._active_binding.host_agent
+        if isinstance(agent, ExternalCreature) and hasattr(agent, "set_system_prompt_section"):
+            return agent
+        return None
+
+    def _sync_persona_section(self) -> None:
+        # External harnesses receive prompt changes as slips instead of running pre_llm_call.
+        agent = self._external_persona_host()
+        if agent is None:
+            return
+        owner = "roleplay:persona"
+        record = self._record() if self._runtime_active else None
+        section = persona_prompt_section(Attach.model_validate(record).persona) if record is not None else ""
+        if not agent.has_system_prompt_section(owner, section):
+            agent.set_system_prompt_section(owner, section)
+
     def _save(self, value: object) -> None:
         if self.binding is None or self.binding.session_store is None:
             raise OwnerArgumentError("Start a persistent KT session before binding a card")
         self.binding.set_state(self.mode, value)
+        self._sync_persona_section()
         if self._owner_action.get():
             self._turn_prompt = None
 
@@ -956,7 +983,7 @@ class RoleplayPlugin(BasePlugin):
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
         self._sync_director_slip()
         if self.mode == 'persona':
-            if not self._runtime_active:
+            if not self._runtime_active or self._external_persona_host() is not None:
                 return None
             record = self._record()
             return mount_persona(messages, Attach.model_validate(record).persona) if record is not None else None
