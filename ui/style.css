@@ -244,6 +244,47 @@
   min-width: 0;
 }
 
+.ktrp-persona-current {
+  align-items: center;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.ktrp-persona-current .ktrp-active-meta {
+  flex: 1 1 6rem;
+  align-items: flex-start;
+}
+
+.ktrp-persona-cards {
+  max-height: min(23rem, 42vh);
+  overscroll-behavior: contain;
+}
+
+.ktrp-persona-cards .ktrp-card-tile {
+  flex-shrink: 0;
+  font: inherit;
+}
+
+.ktrp-persona-cards .ktrp-card-tile:enabled:hover,
+.ktrp-persona-cards .ktrp-card-tile[aria-current="true"] {
+  background: var(--color-surface-alt);
+  border-color: var(--color-accent, var(--color-text));
+}
+
+.ktrp-persona-cards .ktrp-card-tile:focus-visible {
+  outline: 2px solid var(--color-accent, var(--color-text));
+  outline-offset: -2px;
+}
+
+.ktrp-persona-cards .ktrp-card-tile:disabled {
+  cursor: wait;
+}
+
+.ktrp-persona-cards .ktrp-chip {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
+
 .ktrp-card-tile-name {
   font-weight: 600;
   overflow: hidden;
@@ -503,6 +544,7 @@
   line-height: 1.4;
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -511,6 +553,7 @@
 .ktrp-branch-preview.is-full-text {
   display: block;
   -webkit-line-clamp: unset;
+  line-clamp: unset;
   overflow: visible;
 }
 
@@ -1176,6 +1219,7 @@ html.dark .ktrp-mvu-bool-pill.is-on {
 .ktrp-collapsible-body.is-collapsed {
   display: -webkit-box;
   -webkit-line-clamp: 3;
+  line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -2021,6 +2065,7 @@ html.dark .ktrp-mvu-bool-pill.is-on {
 .ktrp-narrator-summary {
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }

@@ -1,7 +1,6 @@
 import { computed, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   ActionButton,
-  confirm,
   notify,
   openTab,
   useCreature,
@@ -18,7 +17,6 @@ import {
   callOwnerEndpoint,
   collectGreetings,
   extractExplicitPresetRevision,
-  extractSafePersonaDraft,
   findPrivilegedRootCreature,
   formatPresentationStyleLabel,
   isRoleplayRuntimeActive,
@@ -47,6 +45,7 @@ import { MemoryTablesPanel, compareIsoTimestamps } from "./MemoryTablesPanel.js"
 import { MvuPanel } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
+import { PersonaDockPanel } from "./PersonaDockPanel.js";
 import { PortraitFrame } from "./PortraitFrame.js";
 import { QuickRepliesSection } from "./QuickRepliesSection.js";
 import { TavernGuestsSection } from "./TavernGuestsSection.js";
@@ -88,6 +87,7 @@ export const RoleplayDockPanel = {
     MvuPanel,
     NativePanels,
     NovelReaderModalHost,
+    PersonaDockPanel,
     PortraitFrame,
     PresetControls,
     QuickRepliesSection,
@@ -141,14 +141,6 @@ export const RoleplayDockPanel = {
     const catalogLoading = ref(false);
     let catalogSeq = 0;
     let personasListSeq = 0;
-
-    const personaForm = ref({
-      name: "",
-      appearance: "",
-      personality: "",
-      voice: "",
-    });
-    const personaDirty = ref(false);
 
     const tavernForm = ref({
       personaMode: "__default__",
@@ -415,6 +407,7 @@ export const RoleplayDockPanel = {
     let stateFetchSeq = 0;
     let stateMutationSeq = 0;
     let confirmedStateSeq = 0;
+    const readStateRevision = () => confirmedStateSeq;
     let livePushSeq = 0;
     let liveOrMutSeq = 0;
     let latestLiveOrMutState = null;
@@ -1242,8 +1235,10 @@ export const RoleplayDockPanel = {
       }
     }
 
+    let cardsSeq = 0;
     async function loadCards() {
-      if (owner.status.value !== "ready") return;
+      if (owner.status.value !== "ready" || mode.value !== "tavern") return;
+      const seq = ++cardsSeq;
       cardsLoading.value = true;
       cardsError.value = "";
       try {
@@ -1251,6 +1246,7 @@ export const RoleplayDockPanel = {
           owner.call("cards", {}),
           loadCatalogWorldbooks(),
         ]);
+        if (seq !== cardsSeq) return;
         cards.value = Array.isArray(result?.cards)
           ? result.cards
           : Array.isArray(result)
@@ -1265,9 +1261,9 @@ export const RoleplayDockPanel = {
           selectedCardId.value = cards.value[0]?.id || "";
         }
       } catch (err) {
-        cardsError.value = err?.message || String(err);
+        if (seq === cardsSeq) cardsError.value = err?.message || String(err);
       } finally {
-        cardsLoading.value = false;
+        if (seq === cardsSeq) cardsLoading.value = false;
       }
     }
 
@@ -1298,11 +1294,15 @@ export const RoleplayDockPanel = {
     }
 
     watch(
-      () => [owner.status.value, mode.value],
+      [() => owner.status.value, mode],
       ([status, currentMode]) => {
-        if (status === "ready" && (currentMode === "persona" || currentMode === "tavern")) {
+        if (status === "ready" && currentMode === "tavern") {
           loadCards();
-        } else if (currentMode === "novel" || currentMode === "npc") {
+        } else if (currentMode !== "tavern") {
+          cardsSeq += 1;
+          detailSeq += 1;
+          cardsLoading.value = false;
+          detailLoading.value = false;
           cards.value = [];
           selectedCardId.value = "";
           selectedDetail.value = null;
@@ -1329,11 +1329,7 @@ export const RoleplayDockPanel = {
     watch(
       () => [selectedCardId.value, owner.status.value, mode.value],
       ([cardId, status, currentMode]) => {
-        if (
-          status === "ready" &&
-          cardId &&
-          (currentMode === "persona" || currentMode === "tavern")
-        ) {
+        if (status === "ready" && cardId && currentMode === "tavern") {
           tavernForm.value.personaMode = "__default__";
           tavernForm.value.greetingIndex = 0;
           tavernForm.value.worldbookMode = "__default__";
@@ -1353,82 +1349,16 @@ export const RoleplayDockPanel = {
           resumeError.value = "";
           return;
         }
-        if (next?.mode === "npc") {
-          return;
-        }
+        if (next?.mode !== "tavern") return;
         if (next.cardId && !selectedCardId.value) {
           selectedCardId.value = next.cardId;
         }
-        if (next.mode === "persona" && next.active && next.persona && !personaDirty.value) {
-          personaForm.value = {
-            name: String(next.persona.name || ""),
-            appearance: String(next.persona.appearance || ""),
-            personality: String(next.persona.personality || ""),
-            voice: String(next.persona.voice || ""),
-          };
-        }
-        if (next.mode === "tavern" && next.active && !notesDirty.value) {
+        if (next.active && !notesDirty.value) {
           notesDraft.value = String(next.notes || "");
         }
       },
       { immediate: true, deep: true },
     );
-
-    function fillSafeDraft() {
-      if (!selectedDetail.value) return;
-      personaForm.value = extractSafePersonaDraft(selectedDetail.value);
-      personaDirty.value = true;
-      actionError.value = "";
-    }
-
-    async function applyPersona() {
-      if (busy.value) return;
-      actionError.value = "";
-      const confirmedName = personaForm.value.name.trim();
-      if (!confirmedName) {
-        actionError.value = t("personaNameRequired");
-        return;
-      }
-      if (!selectedCardId.value) return;
-
-      busy.value = true;
-      try {
-        await owner.call("apply_persona", {
-          cardId: selectedCardId.value,
-          persona: {
-            name: confirmedName,
-            appearance: personaForm.value.appearance.trim(),
-            personality: personaForm.value.personality.trim(),
-            voice: personaForm.value.voice.trim(),
-          },
-        });
-        personaDirty.value = false;
-        notify(t("personaApplied"), "success");
-      } catch (err) {
-        actionError.value = err?.message || String(err);
-      } finally {
-        busy.value = false;
-      }
-    }
-
-    async function removePersona() {
-      if (busy.value) return;
-      const accepted = await confirm(t("removePersonaConfirm"), t("removePersona"));
-      if (!accepted) return;
-
-      busy.value = true;
-      actionError.value = "";
-      try {
-        await owner.call("remove_persona", {});
-        personaDirty.value = false;
-        personaForm.value = { name: "", appearance: "", personality: "", voice: "" };
-        notify(t("personaRemoved"), "info");
-      } catch (err) {
-        actionError.value = err?.message || String(err);
-      } finally {
-        busy.value = false;
-      }
-    }
 
     async function startTavern() {
       if (busy.value || !selectedCardId.value || !runtimeActive.value) return;
@@ -2317,8 +2247,9 @@ export const RoleplayDockPanel = {
       catalogCardScriptsDefault,
       catalogLoading,
       greetings,
-      personaForm,
-      personaDirty,
+      baseScopeKey,
+      readStateRevision,
+      commitLiveOrMutationState,
       tavernForm,
       notesDraft,
       notesDirty,
@@ -2463,9 +2394,6 @@ export const RoleplayDockPanel = {
       actionError,
       loadCards,
       loadCatalogWorldbooks,
-      fillSafeDraft,
-      applyPersona,
-      removePersona,
       startTavern,
       saveNotes,
       applySessionLibraryWorldbook,
@@ -3727,34 +3655,19 @@ export const RoleplayDockPanel = {
           </div>
         </section>
 
-        <!-- SETUP OR PERSONA MODE -->
-        <section v-else class="ktrp-stack">
-          <!-- Active persona banner -->
-          <div v-if="mode === 'persona' && active" class="ktrp-active-card" data-testid="kt-rp-persona-active">
-            <PortraitFrame
-              :card-id="state.cardId || ''"
-              :name="state.persona?.name || ''"
-              :has-portrait="Boolean(state.hasPortrait ?? activeCardSummary?.hasPortrait ?? true)"
-              arg-key="id"
-              size="md"
-            />
-            <div class="ktrp-active-meta">
-              <span class="ktrp-chip ktrp-chip--accent">{{ t('personaActiveBanner') }}</span>
-              <h4>{{ state.persona?.name }}</h4>
-              <p v-if="state.persona?.voice" class="ktrp-muted">{{ state.persona.voice }}</p>
-            </div>
-            <ActionButton
-              variant="danger"
-              size="sm"
-              :disabled="busy"
-              data-testid="kt-rp-persona-remove-btn"
-              @click="removePersona"
-            >
-              {{ t('removePersona') }}
-            </ActionButton>
-          </div>
+        <PersonaDockPanel
+          v-else-if="mode === 'persona'"
+          :key="baseScopeKey"
+          :owner="owner"
+          :state="state"
+          :read-state-revision="readStateRevision"
+          :library-nav-unavailable="libraryNavUnavailable"
+          @open-library="openLibraryTab"
+          @commit="commitLiveOrMutationState($event, true)"
+        />
 
-          <!-- Card selector shared by Persona and Tavern setup -->
+        <!-- TAVERN SETUP -->
+        <section v-else class="ktrp-stack">
           <div class="ktrp-field-block">
             <div class="ktrp-row-between">
               <label class="ktrp-label" for="ktrp-card-select">{{ t('chooseCard') }}</label>
@@ -3815,8 +3728,7 @@ export const RoleplayDockPanel = {
             </div>
           </div>
 
-          <!-- TAVERN SETUP -->
-          <div v-if="mode === 'tavern'" class="ktrp-stack" data-testid="kt-rp-tavern-setup">
+          <div class="ktrp-stack" data-testid="kt-rp-tavern-setup">
             <div>
               <h4>{{ t('tavernSetupTitle') }}</h4>
               <p class="ktrp-muted">{{ t('tavernSetupHint') }}</p>
@@ -3971,84 +3883,6 @@ export const RoleplayDockPanel = {
                 @click="startTavern"
               >
                 {{ t('startTavern') }}
-              </ActionButton>
-            </div>
-          </div>
-
-          <!-- PERSONA CONFIRMATION FORM -->
-          <div v-else class="ktrp-stack" data-testid="kt-rp-persona-form">
-            <div class="ktrp-row-between">
-              <div>
-                <h4>{{ t('personaSectionTitle') }}</h4>
-                <p class="ktrp-muted">{{ t('personaSectionHint') }}</p>
-              </div>
-            </div>
-
-            <ActionButton
-              size="sm"
-              :disabled="!selectedDetail || detailLoading || busy"
-              data-testid="kt-rp-persona-extract-btn"
-              @click="fillSafeDraft"
-            >
-              {{ t('extractFromCard') }}
-            </ActionButton>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-persona-name">{{ t('personaName') }}</label>
-              <input
-                id="ktrp-persona-name"
-                v-model="personaForm.name"
-                type="text"
-                class="ktrp-input"
-                data-testid="kt-rp-persona-name"
-                @input="personaDirty = true"
-              />
-            </div>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-persona-appearance">{{ t('personaAppearance') }}</label>
-              <textarea
-                id="ktrp-persona-appearance"
-                v-model="personaForm.appearance"
-                rows="3"
-                class="ktrp-textarea"
-                data-testid="kt-rp-persona-appearance"
-                @input="personaDirty = true"
-              />
-            </div>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-persona-personality">{{ t('personaPersonality') }}</label>
-              <textarea
-                id="ktrp-persona-personality"
-                v-model="personaForm.personality"
-                rows="2"
-                class="ktrp-textarea"
-                data-testid="kt-rp-persona-personality"
-                @input="personaDirty = true"
-              />
-            </div>
-
-            <div class="ktrp-field-block">
-              <label class="ktrp-label" for="ktrp-persona-voice">{{ t('personaVoice') }}</label>
-              <textarea
-                id="ktrp-persona-voice"
-                v-model="personaForm.voice"
-                rows="2"
-                class="ktrp-textarea"
-                data-testid="kt-rp-persona-voice"
-                @input="personaDirty = true"
-              />
-            </div>
-
-            <div class="ktrp-row-end">
-              <ActionButton
-                variant="primary"
-                :disabled="busy || !selectedCardId"
-                data-testid="kt-rp-persona-apply-btn"
-                @click="applyPersona"
-              >
-                {{ active ? t('updatePersona') : t('applyPersona') }}
               </ActionButton>
             </div>
           </div>
