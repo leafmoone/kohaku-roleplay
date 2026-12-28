@@ -3,7 +3,7 @@
 from collections import Counter
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from .card_state import FieldKey, StateField, Value
 from .portraits import MatchValue
@@ -51,7 +51,7 @@ class ChoicePanel(PanelSpec):
 
 
 NativePanel = Annotated[MeterPanel | InventoryPanel | QuestPanel | ChoicePanel, Field(discriminator="type")]
-_PANEL = TypeAdapter(NativePanel)
+_PANEL = RootModel[NativePanel]
 
 
 def _public_index(fields: list[StateField]) -> dict[str, StateField]:
@@ -67,7 +67,7 @@ def read_panels(raw: object, fields: list[StateField]) -> tuple[list[NativePanel
     rejected = 0
     for item in raw:
         try:
-            panel = _PANEL.validate_python(item)
+            panel = _PANEL.model_validate(item).root
             if panel.id in used:
                 raise ValueError("Duplicate panel id")
             if isinstance(panel, MeterPanel):

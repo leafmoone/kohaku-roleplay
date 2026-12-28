@@ -5,7 +5,8 @@ from typing import Protocol
 from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field
 
-from .mvu import MvuChange
+from .mvu import MvuChange, MvuDataError
+from .novel import SceneError
 from .tool_base import DirectTool
 
 
@@ -44,5 +45,11 @@ class UpdateMvu(DirectTool):
         return MvuChanges.model_json_schema()
 
     async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
-        changed = await self.host.apply_mvu_changes(MvuChanges.model_validate(args).changes)
+        try:
+            changed = await self.host.apply_mvu_changes(MvuChanges.model_validate(args).changes)
+        except (MvuDataError, SceneError) as exc:
+            error = exc if isinstance(exc, MvuDataError) else exc.__cause__
+            if not isinstance(error, MvuDataError):
+                raise
+            return ToolResult(error=error.repair_detail or str(error))
         return _mvu_result(changed, 'Updated session variables.')

@@ -88,7 +88,7 @@ async def add_cast_node(engine, root, binding, member: CastMember, story: Story)
         director.require_runtime(ticket)
         for node, channel, direction in ((root, actor, "send"), (root, actor, "listen"), (npc, actor, "listen"),
                                          (npc, "report_to_root", "send")):
-            wire_creature_on_engine(engine, graph_id, node.creature_id, channel, direction, enabled=True)
+            wire_creature_on_engine(engine, graph_id, node.creature_id, channel, direction)
     except BaseException:
         if npc is not None:
             await engine.remove_creature(npc.creature_id, split=False)

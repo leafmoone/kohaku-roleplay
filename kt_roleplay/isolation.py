@@ -9,12 +9,10 @@ from copy import copy
 logger = logging.getLogger(__name__)
 
 PURE_MODES = frozenset({"tavern", "novel", "npc"})
-SAFE_RP_BUILTIN_TOOLS = frozenset(
-    {"ask_user", "info", "scratchpad", "search_memory", "show_card"}
-)
-SAFE_RP_UI_TOOLS = frozenset({"show_app"})
+SAFE_RP_BUILTIN_TOOLS = frozenset({"ask", "info", "scratchpad", "search_history"})
+SAFE_RP_UI_TOOLS = frozenset({"canvas"})
 SAFE_RP_TOOLS = SAFE_RP_BUILTIN_TOOLS | SAFE_RP_UI_TOOLS
-SAFE_NPC_TOOLS = frozenset({"scratchpad", "search_memory"})
+SAFE_NPC_TOOLS = frozenset({"scratchpad", "search_history"})
 ALLOWED_PURE_RP_PLUGINS = frozenset(
     {
         "roleplay",
@@ -40,6 +38,9 @@ WORKSPACE_PLUGINS = frozenset(
         "seamless_memory",
         "swanlab",
         "computer_use",
+        "browser",
+        "computer",
+        "persistent",
     }
 )
 
@@ -207,6 +208,9 @@ def enforce_pure_rp_isolation(
                         row["name"],
                         type(exc).__name__,
                     )
+        # KT registers its skill dispatcher even when the creature requests no skills.
+        if agent.registry.get_tool("skill") is not None and agent.is_tool_enabled("skill"):
+            agent.set_tool_enabled("skill", False)
         skills = agent.skills
         discovered = skills.list_enabled() if skills else []
         for skill in discovered:
@@ -221,7 +225,7 @@ def enforce_pure_rp_isolation(
         if not row["enabled"] and row["name"] in WORKSPACE_PLUGINS
     ]
     controller = agent.controller
-    visibility = controller._get_tool_visibility()
+    visibility = controller.tool_visibility()
     visible = set(agent.registry.list_tools()) | set(agent.executor.list_tools())
     if visibility and visibility.allowed_tools is not None:
         visible.intersection_update(visibility.allowed_tools)

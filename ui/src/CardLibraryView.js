@@ -283,6 +283,7 @@ export const CardLibraryView = {
       tavernLaunchWorldbookMode.value = "__default__";
       tavernLaunchPresetMode.value = "__default__";
       tavernLaunchScriptsMode.value = "__default__";
+      tavernLaunchStoryChoices.value = true;
       editingCopy.value = false;
       editingPortraits.value = false;
       expandedDetails.value = {};

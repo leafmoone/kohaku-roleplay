@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from collections.abc import Callable
 from copy import deepcopy
+from itertools import islice
 from math import isfinite
 from typing import Literal, NotRequired, Self, TypeGuard
 
@@ -24,6 +25,8 @@ from yaml.nodes import MappingNode
 class MvuDataError(ValueError):
     """A data-only MVU operation or initializer is invalid."""
 
+    repair_detail: str | None = None
+
 
 SideSchema = dict[str, dict[str, JsonValue]]
 _META_KEYS = {'extensible', 'template', 'strictTemplate', 'strictSet'}
@@ -31,6 +34,41 @@ _META_KEYS = {'extensible', 'template', 'strictTemplate', 'strictSet'}
 
 def _schema_path(parts: list[str]) -> str:
     return ''.join('/' + part.replace('~', '~0').replace('/', '~1') for part in parts)
+
+
+def operation_error(exc: MvuDataError, tree: JsonValue, number: int, op: str, path: list[str]) -> MvuDataError:
+    """Keep sibling names out of the public receipt; only the repair request needs them."""
+    pointer = _schema_path(path) or '/'
+    parent = tree
+    segment = ''
+    for index, segment in enumerate(path):
+        if index == len(path) - 1:
+            break
+        try:
+            if isinstance(parent, list):
+                parent = parent[array_index(segment, len(parent))]
+            elif isinstance(parent, dict) and segment in parent:
+                parent = parent[segment]
+            else:
+                break
+        except MvuDataError:
+            break
+    if isinstance(parent, dict):
+        names = json.dumps(list(islice(parent, 20)), ensure_ascii=False)
+        context = f'parent object, available keys: {names}' + (' …' if len(parent) > 20 else '')
+    elif isinstance(parent, list):
+        context = f'parent array, length: {len(parent)}'
+    else:
+        context = f'parent type: {type(parent).__name__}'
+    message = str(exc)
+    error = MvuDataError(message if pointer in message else f'{message}: {pointer}')
+    error.repair_detail = f'#{number} {op} {pointer}: {message}; failed segment {segment!r}; {context}'
+    return error
+
+
+def object_target(schema: SideSchema, path: list[str]) -> bool:
+    target = schema.get(_schema_path(path), {})
+    return isinstance(target.get('template'), dict) or 'extensible' in target
 
 
 def _extract_meta(value: JsonValue, path: list[str], schema: SideSchema) -> JsonValue:
@@ -101,7 +139,7 @@ def _json_mapping(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
 
 
 def _yaml_data(text: str) -> object:
-    for event in yaml.parse(text, Loader=_DataLoader):
+    for event in yaml.parse(text):
         if isinstance(event, AliasEvent) or getattr(event, "anchor", None) or getattr(event, "tag", None):
             raise MvuDataError("MVU initializer uses non-data YAML syntax")
     return yaml.load(text, Loader=_DataLoader)
@@ -233,26 +271,28 @@ def apply_changes(values: dict[str, JsonValue], changes: list[MvuChange], *, sch
     from .mvu_patch import change_node, node_at
 
     tree = deepcopy(values)
-    for change in changes:
-        check_path(change.path)
-        path = change.path
-        value = change.value
-        parent = node_at(tree, path[:-1])
-        if change.op == 'remove':
-            tree = change_node(tree, 'remove', path, None, observe, schema=schema)
-            continue
-        if change.op == 'assign' or (change.op == 'set' and isinstance(parent, dict) and path[-1] not in parent):
-            tree = change_node(tree, 'add', path, value, observe, schema=schema)
-            continue
-        current = node_at(tree, path)
-        path, current = scalar_target(schema, path, current, value)
-        if _kind(current) != _kind(value):
-            raise MvuDataError('Unknown or incompatible MVU variable')
-        if change.op == 'add' and isinstance(current, (int,float)) and isinstance(value, (int,float)) and not isinstance(value,bool):
-            value = add_numbers(current, value)
-        elif change.op != 'set':
-            raise MvuDataError('Unsupported typed MVU update')
-        tree = change_node(tree, 'replace', path, value, observe, schema=schema)
+    for number, change in enumerate(changes, 1):
+        path, value = change.path, change.value
+        try:
+            check_path(path)
+            parent = node_at(tree, path[:-1])
+            if change.op == 'remove':
+                tree = change_node(tree, 'remove', path, None, observe, schema=schema)
+                continue
+            if change.op == 'assign' or (change.op == 'set' and isinstance(parent, dict) and path[-1] not in parent):
+                tree = change_node(tree, 'add', path, value, observe, schema=schema)
+                continue
+            current = node_at(tree, path)
+            path, current = scalar_target(schema, path, current, value)
+            if _kind(current) != _kind(value) and not (change.op == 'set' and object_target(schema, path)):
+                raise MvuDataError('Unknown or incompatible MVU variable')
+            if change.op == 'add' and isinstance(current, (int,float)) and isinstance(value, (int,float)) and not isinstance(value,bool):
+                value = add_numbers(current, value)
+            elif change.op != 'set':
+                raise MvuDataError('Unsupported typed MVU update')
+            tree = change_node(tree, 'replace', path, value, observe, schema=schema)
+        except MvuDataError as exc:
+            raise operation_error(exc, tree, number, change.op, change.path) from exc
     return validate_updated_values(tree)
 
 

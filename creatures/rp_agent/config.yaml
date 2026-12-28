@@ -8,11 +8,10 @@ output:
   controller_direct: true
 fork_enabled: false
 tools:
-  - {name: ask_user, type: builtin}
+  - {name: ask, type: builtin}
   - {name: info, type: builtin}
   - {name: scratchpad, type: builtin}
-  - {name: search_memory, type: builtin}
-  - {name: show_card, type: builtin}
+  - {name: search_history, type: builtin}
 subagents: []
 mcp_servers: []
 skills: []

@@ -30,6 +30,9 @@ export const DirectorControls = {
   name: "RoleplayDirectorControls",
   components: { ActionButton },
   props: {
+    runtimeActive: { type: Boolean, required: true },
+    directorSlip: { type: Object, default: null },
+    updateDirectorSlip: { type: Function, required: true },
     authorNote: { type: Object, default: null },
     objectives: { type: Array, default: () => [] },
     saveAuthorNote: { type: Function, required: true },
@@ -39,6 +42,27 @@ export const DirectorControls = {
   },
   setup(props) {
     const t = useRoleplayText();
+
+    const slipDraft = ref("");
+    const slipBusy = ref(false);
+    const slipError = ref("");
+    const slipDisabled = computed(() => props.disabled || !props.runtimeActive || slipBusy.value);
+
+    async function commitSlip(withdraw) {
+      if (slipDisabled.value) return;
+      const text = slipDraft.value.trim();
+      if (withdraw ? !props.directorSlip : !text) return;
+      slipBusy.value = true;
+      slipError.value = "";
+      try {
+        await props.updateDirectorSlip(withdraw ? "" : text);
+        if (!withdraw) slipDraft.value = "";
+      } catch (err) {
+        slipError.value = err?.message || String(err);
+      } finally {
+        slipBusy.value = false;
+      }
+    }
 
     const noteTextDraft = ref("");
     const noteOnceDraft = ref(false);
@@ -227,6 +251,10 @@ export const DirectorControls = {
 
     return {
       t,
+      slipDraft,
+      slipDisabled,
+      slipError,
+      commitSlip,
       noteTextDraft,
       noteOnceDraft,
       noteDirty,
@@ -259,6 +287,45 @@ export const DirectorControls = {
   },
   template: `
     <section class="ktrp-card-box ktrp-director-panel" data-testid="kt-rp-director-controls">
+      <div class="ktrp-director-block" data-testid="kt-rp-director-slip">
+        <details>
+          <summary class="ktrp-box-head">{{ t('directorSlipTitle') }}</summary>
+          <div class="ktrp-director-block">
+            <p class="ktrp-muted ktrp-director-hint">{{ t('directorSlipHint') }}</p>
+            <textarea
+              v-model="slipDraft"
+              rows="2"
+              class="ktrp-textarea ktrp-director-textarea"
+              :aria-label="t('directorSlipTitle')"
+              :disabled="slipDisabled"
+              data-testid="kt-rp-director-slip-input"
+              @input="slipError = ''"
+            />
+            <ActionButton
+              size="sm"
+              variant="primary"
+              :disabled="slipDisabled || !slipDraft.trim()"
+              data-testid="kt-rp-director-slip-save"
+              @click="commitSlip(false)"
+            >{{ directorSlip ? t('directorSlipReplace') : t('directorSlipSave') }}</ActionButton>
+          </div>
+        </details>
+        <div v-if="directorSlip" class="ktrp-row-between" data-testid="kt-rp-director-slip-pending">
+          <span class="ktrp-slip-summary" role="status" :title="directorSlip.text">
+            {{ t('directorSlipPending', { text: directorSlip.text }) }}
+          </span>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            :disabled="slipDisabled"
+            data-testid="kt-rp-director-slip-withdraw"
+            @click="commitSlip(true)"
+          >{{ t('directorSlipWithdraw') }}</ActionButton>
+        </div>
+        <p v-if="!runtimeActive" class="ktrp-muted ktrp-director-hint">{{ t('dormantActionBlocked') }}</p>
+        <p v-else-if="slipError" class="ktrp-error-inline" role="alert">{{ slipError }}</p>
+      </div>
+
       <!-- Author's Note (tail-injected transient director note) -->
       <div class="ktrp-director-block" data-testid="kt-rp-author-note-section">
         <div class="ktrp-row-between">

@@ -8,11 +8,12 @@ import sys
 from pathlib import Path
 from typing import Protocol
 
+import pydantic
 from kohakuterrarium.modules.tool.base import ToolResult
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .card_scripts import CardScript, ScriptButton
-from .mvu import validate_updated_values
+from .mvu import MvuDataError, validate_updated_values
 from .script_values import CardScriptError, assert_js_numbers, validated_script_values
 from .tool_base import DirectTool
 
@@ -41,7 +42,10 @@ def _worker_result(data: dict, *, mvu: bool = False) -> dict:
         payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode("ascii")
         worker = Path(__file__).with_name("script_vm.py").resolve()
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
-        argv = [sys.executable, '-I', '-B', str(worker)] + (['mvu'] if mvu else [])
+        argv = [sys.executable, '-I', '-B', str(worker)]
+        if mvu:
+            # KT Desktop keeps its runtime dependencies outside the embedded interpreter.
+            argv.extend(['mvu', str(Path(pydantic.__file__).resolve().parents[1])])
         process = subprocess.run(argv, cwd=worker.parent, env=env, check=False,
                                  input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3.0 if mvu else 2.0)
         if process.returncode:
@@ -56,6 +60,10 @@ def _worker_result(data: dict, *, mvu: bool = False) -> dict:
         reason = {"engine_missing": "Card script engine is not installed", "script_limit": "Card script exceeded its limits",
                   "worker_dependency_missing": "The card script worker is missing a required package dependency",
                   "unsupported_api": "Card script referenced an unavailable JavaScript or Tavern Helper API"}
+        if mvu and status == 'mvu_data_error':
+            error = MvuDataError(result['reason'])
+            error.repair_detail = result['repair_detail']
+            raise error
         if mvu and status == 'invalid_update':
             raise CardScriptError(result['reason'])
         raise CardScriptError(reason.get(str(status), "Card script used an unsupported API or failed"))

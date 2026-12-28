@@ -257,15 +257,19 @@ def _render_lore(payload: dict):
 
 
 def main() -> None:
-    mvu = sys.argv[1:] == ['mvu']
+    mvu = sys.argv[1:2] == ['mvu']
     try:
         raw = sys.stdin.buffer.read()
         if mvu:
             # -I excludes the script's directory. Import the trusted package, not card or session paths.
             from pathlib import Path
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            sys.path[:0] = [str(Path(__file__).resolve().parents[1]), *sys.argv[2:3]]
+            from kt_roleplay.mvu import MvuDataError
             from kt_roleplay.script_mvu import execute_update
-            result = execute_update(json.loads(raw))
+            try:
+                result = execute_update(json.loads(raw))
+            except MvuDataError as exc:
+                result = {'status': 'mvu_data_error', 'reason': str(exc), 'repair_detail': exc.repair_detail}
         elif sys.argv[1:] == ['lore']:
             for text in _render_lore(json.loads(raw)):
                 print(json.dumps(text, ensure_ascii=True), flush=True)

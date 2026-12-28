@@ -19,6 +19,8 @@ from .mvu import (
     check_path,
     check_value,
     existing_key,
+    object_target,
+    operation_error,
     scalar_target,
     validate_updated_values,
 )
@@ -96,6 +98,11 @@ def change_node(tree, op, path, value, observe, create=False, *, schema: SideSch
     if op == "remove":
         del parent[key]
     elif op in ("replace", "add"):
+        if value is not None and not isinstance(value, dict) and object_target(schema, path):
+            reason = f'Expected an object for {_schema_path(path)}'
+            if isinstance(value, str):
+                reason += ", not string '{}' (use {} instead)" if value == '{}' else ', not a string (use an object literal)'
+            raise MvuDataError(reason)
         parent[key] = deepcopy(value)
     else:
         raise MvuDataError("Unsupported MVU operation")
@@ -124,14 +131,14 @@ def apply_json_patch(
     if not isinstance(commands, list) or not commands:
         raise MvuDataError("Expected a nonempty MVU JSON Patch array")
     tree = deepcopy(values)
-    for command in commands:
+    for number, command in enumerate(commands, 1):
         if not isinstance(command, dict):
             raise MvuDataError("Expected an MVU JSON Patch operation")
-        op, ptr = command.get('op'), command.get('path', '')
+        if not is_patch_command(command) or re.search(r'~(?![01])', command['path']):
+            raise MvuDataError(f'Invalid MVU JSON Patch operation or JSON Pointer at #{number}')
+        op, ptr = command['op'], command['path']
+        path = [part.replace('~1', '/').replace('~0', '~') for part in ptr[1:].split('/')]
         try:
-            if not is_patch_command(command) or re.search(r'~(?![01])', ptr):
-                raise MvuDataError('Invalid MVU JSON Patch operation or JSON Pointer')
-            path = [part.replace('~1', '/').replace('~0', '~') for part in ptr[1:].split('/')]
             value = command.get('value')
             operation = 'add' if op == 'insert' else op
             if op == 'delta':
@@ -142,5 +149,5 @@ def apply_json_patch(
                 operation = 'replace'
             tree = change_node(tree, operation, path, value, observe, create=create, schema=schema)
         except MvuDataError as exc:
-            raise MvuDataError(f'{exc} (op={op}, path={ptr})') from exc
+            raise operation_error(exc, tree, number, op, path) from exc
     return validate_updated_values(tree)

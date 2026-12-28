@@ -6,8 +6,8 @@ from collections.abc import Callable, Iterable
 from hashlib import sha256
 from sqlite3 import Error as DatabaseError
 
-from kohakuterrarium.core.conversation.continuation import live_branch_path
 from kohakuterrarium.llm.message import SystemMessage, UserMessage
+from kohakuterrarium.session.conversation.continuation import live_branch_path
 from pydantic import ValidationError
 
 from .memory_tables import MemoryTableStore, ToolBatch, apply_ops, memory_tables_tail
@@ -119,6 +119,7 @@ async def _extract(host, mem, turn, current: Callable[[], bool], text: str, *,
             host,
             host.binding.host_agent.llm,
             [SystemMessage(directive), UserMessage(json.dumps(data, ensure_ascii=False))],
+            'roleplay_memory',
         )
         if combined:
             if not isinstance(raw, dict):
@@ -169,12 +170,13 @@ async def finish_tavern(host, controller, message, text, *, retry=False, expecte
     narrative = narrative_text(text)
     epoch = host._prompt_epoch
     turn = host._script_turn_index()
+    running = binding.host_agent.running_turn
 
     def current():
         return (
             host._prompt_epoch is epoch
             and host._web_panel_scope == scope
-            and _current(host, binding, db, controller, message, turn)
+            and _current(host, binding, db, controller, message, turn, running, retry)
         )
 
     async with host._scripts.lock:

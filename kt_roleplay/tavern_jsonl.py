@@ -7,17 +7,16 @@ from datetime import UTC, datetime
 from pathlib import PureWindowsPath
 from uuid import uuid4
 
-from kohakuterrarium.core.conversation.continuation import (
+from kohakuterrarium.modules.ui_owner import OwnerArgumentError
+from kohakuterrarium.session.conversation.continuation import (
     persist_branch_view,
     selected_branch_view,
 )
-from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from kohakuterrarium.session.history.replay import (
     replay_conversation,
     select_live_event_ids,
 )
-from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
-from kohakuterrarium.studio.attach._event_stream import StreamOutput
+from kohakuterrarium.studio.node.attach.event_stream import StreamOutput
 
 from .paths import library_dir
 from .st_macros import canonical_text
@@ -138,33 +137,41 @@ async def import_messages(plugin, binding, messages: list[ChatRow]) -> None:
     if latest is None:
         raise OwnerArgumentError('The tavern closed while rewinding for import')
     plugin._clear_request_state()
+    ticket = plugin.require_runtime()
     plugin._web_panel_scope = uuid4().hex
     opening_id = uuid4().hex if not messages[0].user else None
     turn = 0
     view: dict[int, int] = {}
     parents: list[tuple[int, int]] = []
-    for i, row in enumerate(messages):
-        if i == 0 or row.user:
-            parents = list(view.items())
-            turn += 1
-            view[turn] = maxima.get(turn, 0) + 1
-        branch = view[turn]
-        lineage = {'turn_index': turn, 'branch_id': branch, 'parent_branch_path': parents}
-        if row.user:
-            meta = {**row.metadata, 'roleplayImportedUser': True}
-            store.append_event(ns, 'user_message', {'content': row.text, 'metadata': meta}, **lineage)
-            controller.conversation.append('user', row.text, metadata=meta)
-        else:
-            _, start = store.append_event(ns, 'assistant_round_start', {}, **lineage)
-            meta = {**row.metadata, 'roleplayOpeningId': opening_id} if i == 0 else row.metadata
-            msg = controller.conversation.append('assistant', row.text, metadata=meta)
-            store.append_event(ns, 'assistant_message', {'round_start_event_id': start,
-                               'message': {**msg.to_dict(), 'metadata': meta}}, **lineage)
-    agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, view[turn], parents
+    # Let KT record the imported conversation once, with the completed branch path.
+    with controller.conversation.one_change():
+        for i, row in enumerate(messages):
+            if i == 0 or row.user:
+                parents = list(view.items())
+                turn += 1
+                view[turn] = maxima.get(turn, 0) + 1
+            branch = view[turn]
+            lineage = {'turn_index': turn, 'branch_id': branch, 'parent_branch_path': parents}
+            if row.user:
+                meta = {**row.metadata, 'roleplayImportedUser': True}
+                store.append_event(ns, 'user_message', {'content': row.text, 'metadata': meta}, **lineage)
+                controller.conversation.append('user', row.text, metadata=meta)
+            else:
+                _, start = store.append_event(ns, 'assistant_round_start', {}, **lineage)
+                meta = {**row.metadata, 'roleplayOpeningId': opening_id} if i == 0 else row.metadata
+                msg = controller.conversation.append('assistant', row.text, metadata=meta)
+                store.append_event(ns, 'assistant_message', {'round_start_event_id': start,
+                                   'message': {**msg.to_dict(), 'metadata': meta}}, **lineage)
+        agent._turn_index, agent._branch_id, agent._parent_branch_path = turn, view[turn], parents
     persist_branch_view(store, ns, view)
-    save_agent_snapshot(store, ns, agent, controller.conversation.snapshot_messages())
     plugin._save({**latest, 'openingSent': True, 'openingId': opening_id, 'greetingIndex': 0,
                   'greeting': messages[0].text if opening_id else ''})
+    await agent._session_output.drain()
+    plugin.require_runtime(ticket)
+    notify_idle(agent)
+
+
+def notify_idle(agent) -> None:
     for output in agent.output_router._secondary_outputs:
         if isinstance(output, StreamOutput):
             output._put({'type': 'idle'})

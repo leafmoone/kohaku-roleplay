@@ -7,18 +7,22 @@ from asyncio import to_thread
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from kohakuterrarium.core.conversation.continuation import (
-    normalize_branch_view,
-    persist_branch_view,
-    selected_branch_view,
-)
 from kohakuterrarium.errors import AgentNotRunningError, ConflictError
-from kohakuterrarium.llm.message import ImagePart
+from kohakuterrarium.llm.message import ImagePart, changed, make_multimodal_content
 from kohakuterrarium.modules.output.event import OutputEvent
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError, OwnerForbiddenError
-from kohakuterrarium.parsing import is_action_event, parse_full
-from kohakuterrarium.session.store.records.snapshot import save_agent_snapshot
+from kohakuterrarium.parsing import (
+    CommandEvent,
+    SubAgentCallEvent,
+    ToolCallEvent,
+    parse_full,
+)
+from kohakuterrarium.session.conversation.chosen import normalize_branch_view
+from kohakuterrarium.session.conversation.continuation import (
+    persist_branch_view,
+    selected_branch_view,
+)
 from pydantic import Field, ValidationError
 
 from .cards import CardError
@@ -33,7 +37,7 @@ from .memory_tables_session import ACTIONS as MEMORY_ACTIONS
 from .memory_tables_session import call_memory
 from .mvu import public_options
 from .mvu_legacy import response_span, strip_ui_markers
-from .mvu_session import MVU_ACTIONS, call_mvu
+from .mvu_session import MVU_ACTIONS, call_mvu, current_answer
 from .novel import SceneError, StoryChoicesToggle
 from .novel_reader import READER_ACTIONS, call_reader
 from .panels import ChoicePanel
@@ -68,8 +72,8 @@ from .recovery import resume_scene
 from .runtime_views import Attach, idle_tavern, tavern_actions
 from .script_session import approved
 from .script_tool import CardScriptError
-from .tavern_jsonl import export_file, import_messages, parse_chat_rows
-from .tavern_media import attach_scene_image, save_scene_image, scene_image
+from .tavern_jsonl import export_file, import_messages, notify_idle, parse_chat_rows
+from .tavern_media import save_scene_image, scene_image, scene_image_event
 from .tavern_opening import (
     SCRIPT_CLOCK_UNAVAILABLE,
     WorldbookSnapshot,
@@ -328,6 +332,14 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
     }:
         raise OwnerArgumentError('Start this creature in KT before using this action')
     try:
+        if action in ('set_director_slip', 'clear_director_slip'):
+            if plugin.mode not in ('tavern', 'novel') or binding is None or binding.host_agent is None:
+                raise OwnerArgumentError('Director slips require a live tavern or novel director')
+            if action == 'clear_director_slip' and args:
+                raise OwnerArgumentError('Clearing a director slip takes no arguments')
+            text = PlayerText.model_validate(args).text.strip() if action == 'set_director_slip' else ''
+            plugin.set_director_slip(text)
+            return emit_state(plugin)
         if plugin.mode == 'tavern' and action in ('save_quick_reply', 'delete_quick_reply'):
             if action == 'save_quick_reply':
                 reply = QuickReply.model_validate(args)
@@ -703,11 +715,6 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
     if not plugin._runtime_active or plugin.binding is not binding or binding.controller is not controller or binding.session_store is not store:
         raise OwnerArgumentError("The session changed before publishing its opening")
 
-    # KT 2.2.2 treats every live text frame as model streaming, and a
-    # synthetic processing_end would also activate Studio's summary hook.
-    # Persist the opening first, then refresh attached chats as already idle.
-    from kohakuterrarium.studio.attach._event_stream import StreamOutput
-
     if opening is not None and (agent is None or history is None or store is None):
         raise OwnerArgumentError('Publishing a tavern opening requires persistent history')
     prepared = opening.model_dump() if opening is not None else {}
@@ -732,6 +739,7 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
     if not plugin._runtime_active or plugin.binding is not binding:
         raise OwnerArgumentError('The session changed before publishing its message')
     sink = history or binding
+    content = make_multimodal_content(text, [image] if image else None)
     if opening is not None:
         check_unpublished_opening(plugin, opening, ticket, previous)
         if history is None or store is None:
@@ -748,17 +756,17 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
                          'lore_activation', 'openingId', 'openingTurn', 'openingSent', 'web_panel_ready')
                 prepared = {**latest, **{key: prepared[key] for key in owned}}
             plugin._save(prepared)
-            message = controller.conversation.append('assistant', text, metadata={'roleplayOpeningId': opening.openingId})
+            message = controller.conversation.append('assistant', content, metadata={'roleplayOpeningId': opening.openingId})
         finally:
             plugin._publishing_opening = False
     else:
-        message = controller.conversation.append('assistant', text)
+        message = controller.conversation.append('assistant', content)
         await sink.emit(OutputEvent(type='text', content=text))
     plugin.require_runtime(ticket)
     if image is not None:
         # Like the opening text, persist it and let the idle refresh load
         # the whole row rather than synthesize a live model turn.
-        await sink.emit(attach_scene_image(message, image))
+        await sink.emit(scene_image_event(image))
         plugin.require_runtime(ticket)
     wire = message.to_dict()
     if opening is not None:
@@ -773,10 +781,7 @@ async def _publish_opening(plugin: RoleplayPlugin, text: str, opening: TavernSes
     if agent is not None and not agent.is_processing:
         if opening and opening.openingTurn and store is not None:
             persist_branch_view(store, agent.config.name, {opening.openingTurn: agent._branch_id})
-            save_agent_snapshot(store, agent.config.name, agent, controller.conversation.snapshot_messages())
-        for output in agent.output_router._secondary_outputs:
-            if isinstance(output, StreamOutput):
-                output._put({"type": "idle"})
+        notify_idle(agent)
 
 
 async def publish_assistant(plugin: RoleplayPlugin, controller, text: str, *, image: ImagePart | None) -> None:
@@ -787,11 +792,12 @@ async def publish_assistant(plugin: RoleplayPlugin, controller, text: str, *, im
     await binding.emit(OutputEvent(type="assistant_round_start"))
     if not plugin._runtime_active or plugin.binding is not binding:
         raise OwnerArgumentError('The session changed before publishing its message')
-    message = controller.conversation.append("assistant", text)
+    content = make_multimodal_content(text, [image] if image else None)
+    message = controller.conversation.append("assistant", content)
     await binding.emit(OutputEvent(type="text", content=text))
     plugin.require_runtime(ticket)
     if image is not None:
-        await binding.emit(attach_scene_image(message, image))
+        await binding.emit(scene_image_event(image))
         plugin.require_runtime(ticket)
     await binding.emit(OutputEvent(type="assistant_message", payload={"message": message.to_dict()}))
 
@@ -802,23 +808,27 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
     binding = plugin._active_binding
     if plugin.mode != "tavern" or binding is None or binding.controller is None or not response.strip():
         return
-    controller = binding.controller
-    message = controller._completed_assistant_message
-    history = controller.conversation.get_messages()
-    if message is None or not history or history[-1] is not message or message.tool_calls:
+    controller, agent = binding.controller, binding.host_agent
+    if agent is None or agent.running_turn is None:
         return
-    if controller._interrupted:
+    running, message = agent.running_turn, controller.answer
+    if message is None or message.tool_calls or not current_answer(binding, controller, message, running):
         return
+
+    def current() -> bool:
+        return (plugin._runtime_active and plugin.binding is binding and binding.controller is controller
+                and current_answer(binding, controller, message, running))
+
     # Native calls are present on the message; text-mode calls are encoded
     # in the prose. Neither an intermediate call nor an aborted reply gets CG.
     if not controller._is_native_mode and any(
-        is_action_event(event) for event in parse_full(message.get_text_content(), controller._parser_config)
+        isinstance(event, (ToolCallEvent, SubAgentCallEvent, CommandEvent))
+        for event in parse_full(message.get_text_content(), controller._parser_config)
     ):
         return
     # Persist the turn's display name outside provider messages (ST names may include spaces or Unicode).
-    agent = binding.host_agent
-    if agent is not None and (store := binding.session_store) is not None:
-        for item in agent._active_event_run or ():
+    if (store := binding.session_store) is not None:
+        for item in running.run:
             source = (item.event.context or {}).get('source', '')
             if item.event.type == 'user_input' and source.startswith(SPEAKER_SOURCE):
                 store.append_event(binding.agent_name, 'roleplay_speaker', {'name': source[len(SPEAKER_SOURCE):]},
@@ -828,15 +838,15 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
     if (active := plugin._script_turn()) is not None:
         await plugin._scripts.fire('assistant', sequence=active[1], args={'text':response})
     record = plugin._record()
-    if not plugin._runtime_active or not record or plugin.binding is not binding or controller._interrupted or controller._completed_assistant_message is not message:
+    if not record or not current():
         return None
     rewritten = None
     if record.get('mvu') is not None or (record.get('memory_tables') or {}).get('auto_mode') == 'fork':
         await finish_tavern(plugin, controller, message, response)
-        if not plugin._runtime_active or plugin.binding is not binding or controller._completed_assistant_message is not message or controller._interrupted:
+        if not current():
             return None
-        current = (plugin._record() or {}).get('mvu') or {}
-        if current.get('settled_turn') is not None and current['settled_turn'] == plugin._script_turn_index():
+        settled = ((plugin._record() or {}).get('mvu') or {}).get('settled_turn')
+        if settled is not None and settled == plugin._script_turn_index():
             try:
                 span = response_span(response)
             except ValueError:
@@ -857,13 +867,18 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
         cleaned = strip_ui_markers(response)
         if cleaned and cleaned != response:
             rewritten = cleaned
+    visible = rewritten if rewritten and isinstance(message.content, str) else response
     if record.get('scene_media_rules'):
         image = await tavern_scene_image(plugin, None)
-        if (image is not None and plugin._runtime_active and plugin.binding is binding and not controller._interrupted
-                and controller._completed_assistant_message is message):
-            await binding.emit(attach_scene_image(message, image))
-    if (plugin._note_ticket is not None and plugin._runtime_active and plugin.binding is binding and not controller._interrupted
-            and controller._completed_assistant_message is message):
+        if image is not None and current() and controller.answer is not None:
+            # A string return from this hook would replace all parts, including the image.
+            answer = controller.answer
+            parts = (make_multimodal_content(visible, [image]) if isinstance(answer.content, str)
+                     else [*answer.content, image])
+            controller.answer = changed(answer, content=parts)
+            rewritten = None
+            await binding.emit(scene_image_event(image))
+    if plugin._note_ticket is not None and current():
         current_play = TavernSession.model_validate(plugin._record())
         if plugin._used_note(current_play.author_note):
             plugin._save(
@@ -873,8 +888,7 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
             )
             plugin._note_ticket = None
             plugin.ui_emit("state", plugin.ui_state())
-    if (plugin._runtime_active and plugin.binding is binding and controller._completed_assistant_message is message
-            and not controller._interrupted and (latest := plugin._record()) is not None):
+    if current() and (latest := plugin._record()) is not None:
         play = TavernSession.model_validate(latest)
         arrivals = any(not guest.introduced for guest in play.guests)
         if arrivals:
@@ -882,16 +896,8 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
             plugin._save(play.model_dump())
         if arrivals or play.display_regex_rules or (play.preset and play.preset.regexRules):
             plugin.ui_emit('state', plugin.ui_state())
-        visible = rewritten if rewritten and isinstance(message.content, str) else response
         await emit_chat_status(plugin, binding, play, visible, plugin._script_turn_index())
     # KT replaces the entire canonical content on a rewrite. Never flatten its parts or erase a block-only reply.
-    if (
-        rewritten
-        and plugin._runtime_active
-        and isinstance(message.content, str)
-        and plugin.binding is binding
-        and controller._completed_assistant_message is message
-        and not controller._interrupted
-    ):
+    if rewritten and isinstance(message.content, str) and current():
         return rewritten
     return None

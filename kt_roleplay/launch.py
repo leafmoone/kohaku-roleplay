@@ -6,12 +6,17 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from kohakuterrarium.api.auth.dependencies import get_auth_config
-from kohakuterrarium.api.ext import current_service, require_admin, studio
+from kohakuterrarium.api.ext import (
+    current_engine,
+    current_service,
+    require_admin,
+    studio,
+)
 from kohakuterrarium.core.events import TriggerEvent
 from kohakuterrarium.modules.ui_owner import OwnerArgumentError
 from kohakuterrarium.studio.sessions.lifecycle import rename_session
 from kohakuterrarium.studio.studio import Studio
-from kohakuterrarium.terrarium import LocalTerrariumService, TerrariumService
+from kohakuterrarium.terrarium import TerrariumService
 from kohakuterrarium.terrarium.creature.ops import wire_creature_on_engine
 from kohakuterrarium.terrarium.tools.context import resolve_group_context
 from pydantic import Field
@@ -57,12 +62,12 @@ from .worldbook_library import WorldbookNotFound, worldbook_for_play
 ServiceDep = Annotated[TerrariumService, Depends(current_service)]
 
 
-def local_host(request: Request, service: ServiceDep) -> None:
-    if get_auth_config(request).multi_user_enabled or not isinstance(service, LocalTerrariumService):
+def local_host(request: Request) -> None:
+    if get_auth_config(request).multi_user_enabled:
         raise HTTPException(403, "Roleplay launch requires a local single-user Studio host")
 
 
-router = APIRouter(dependencies=[Depends(require_admin), Depends(local_host)])
+router = APIRouter(dependencies=[Depends(require_admin), Depends(local_host), Depends(current_engine)])
 StudioDep = Annotated[Studio, Depends(studio)]
 
 
@@ -233,7 +238,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
         group = resolve_group_context(root.agent.executor._build_tool_context())
         engine = group.engine
         await engine.add_channel(sid, "report_to_root", description="NPC scene reports")
-        wire_creature_on_engine(engine, sid, root.creature_id, "report_to_root", "listen", enabled=True)
+        wire_creature_on_engine(engine, sid, root.creature_id, "report_to_root", "listen")
         taken = taken_actor_names(group)
         members = []
         for key, card in cards:
@@ -253,7 +258,7 @@ async def start_novel(body: NovelStart, host: StudioDep, service: ServiceDep) ->
             recipes.append(recipe)
         await engine.checkpoint_graph(sid)
         binding, _, _ = plugin.require_runtime(ticket)
-        rename_session(service, sid, settings.title)
+        await rename_session(service, sid, settings.title)
         binding.set_state("cast", [member.model_dump() for member in members])
         settings = settings.model_copy(update={"initialActors": story.cast})
         binding.set_state("novelSettings", settings.model_dump())

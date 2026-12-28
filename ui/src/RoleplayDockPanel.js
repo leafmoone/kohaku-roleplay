@@ -542,6 +542,7 @@ export const RoleplayDockPanel = {
           const activeConflicts = Boolean(nextVal.active) !== Boolean(cur.active);
           const modeConflicts = nextVal.mode !== cur.mode;
           const revConflicts = (curRev ?? null) !== (nextRev ?? null);
+          const slipConflicts = nextVal.director_slip?.id !== cur.director_slip?.id;
           const isSameModeStaleOrEqualRev =
             !modeConflicts &&
             (curRev === null || nextRev === null || nextRev <= curRev);
@@ -555,7 +556,7 @@ export const RoleplayDockPanel = {
               }
             }
             if (
-              (runtimeConflicts || activeConflicts || modeConflicts || revConflicts) &&
+              (runtimeConflicts || activeConflicts || modeConflicts || revConflicts || slipConflicts) &&
               guardedRefreshDepth === 0
             ) {
               scheduleGuardedRecoveryRefresh();
@@ -749,33 +750,21 @@ export const RoleplayDockPanel = {
       }
       return res;
     };
-    const saveAuthorNote = async (payload) => {
+    const saveAuthorNote = (payload) => callDirectorAction("set_author_note", payload);
+    const upsertObjective = (payload) => callDirectorAction("upsert_objective", payload);
+    const deleteObjective = (payload) => callDirectorAction("delete_objective", payload);
+    const updateDirectorSlip = (text) => text
+      ? callDirectorAction("set_director_slip", { text })
+      : callDirectorAction("clear_director_slip", {});
+
+    const callDirectorAction = async (action, payload) => {
+      const scope = tavernScopeKey.value;
+      const currentMode = mode.value;
       const mutSnap = ++stateMutationSeq;
       const confirmedSnap = confirmedStateSeq;
       const pushSnap = livePushSeq;
-      const res = await owner.call("set_author_note", payload);
-      return applyStateReply(
-        res,
-        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
-        pushSnap,
-      );
-    };
-    const upsertObjective = async (payload) => {
-      const mutSnap = ++stateMutationSeq;
-      const confirmedSnap = confirmedStateSeq;
-      const pushSnap = livePushSeq;
-      const res = await owner.call("upsert_objective", payload);
-      return applyStateReply(
-        res,
-        mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
-        pushSnap,
-      );
-    };
-    const deleteObjective = async (payload) => {
-      const mutSnap = ++stateMutationSeq;
-      const confirmedSnap = confirmedStateSeq;
-      const pushSnap = livePushSeq;
-      const res = await owner.call("delete_objective", payload);
+      const res = await owner.call(action, payload);
+      if (scope !== tavernScopeKey.value || currentMode !== mode.value) return;
       return applyStateReply(
         res,
         mutSnap === stateMutationSeq && confirmedSnap === confirmedStateSeq,
@@ -2346,6 +2335,7 @@ export const RoleplayDockPanel = {
       retryMvuFork,
       fetchPromptTelemetry,
       saveAuthorNote,
+      updateDirectorSlip,
       upsertObjective,
       deleteObjective,
       sessionPresetRevision,
@@ -2856,6 +2846,9 @@ export const RoleplayDockPanel = {
 
             <DirectorControls
               :key="'novel-dir:' + tavernScopeKey"
+              :runtime-active="runtimeActive"
+              :director-slip="state.director_slip || null"
+              :update-director-slip="updateDirectorSlip"
               :author-note="state.authorNote || null"
               :objectives="state.objectives || []"
               :save-author-note="saveAuthorNote"
@@ -3392,6 +3385,9 @@ export const RoleplayDockPanel = {
 
           <DirectorControls
             :key="'tavern-dir:' + tavernScopeKey"
+            :runtime-active="runtimeActive"
+            :director-slip="state.director_slip || null"
+            :update-director-slip="updateDirectorSlip"
             :author-note="state.authorNote || null"
             :objectives="state.objectives || []"
             :save-author-note="saveAuthorNote"

@@ -2471,6 +2471,18 @@ html.dark .ktrp-dice-crit-pill.is-fail {
 
 /* Director Note & Stage Objectives */
 
+.ktrp-director-block summary {
+  cursor: pointer;
+}
+
+.ktrp-slip-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .ktrp-director-textarea {
   width: 100%;
   resize: vertical;

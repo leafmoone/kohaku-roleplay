@@ -2,10 +2,10 @@
 
 import json
 import re
-from ast import literal_eval
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from math import isfinite
 
 from pydantic import JsonValue
 
@@ -18,6 +18,7 @@ from .mvu import (
     apply_changes,
     check_path,
     check_value,
+    operation_error,
     scalar_target,
     validate_updated_values,
 )
@@ -34,7 +35,12 @@ _ANALYSIS = re.compile(r"\A\s*<Analysis>.*?</Analysis>\s*", re.DOTALL)
 _PATCH = re.compile(r"<JSONPatch>\s*(.*?)\s*</JSONPatch>\s*\Z", re.DOTALL)
 _PATH_SEGMENT = re.compile(r"([^.[\]]+)((?:\[(?:0|[1-9][0-9]*)\])*)")
 _COMMAND = re.compile(r"_\.(set|add|assign|insert|remove|unset)\s*\(")
-_SINGLE = re.compile(r"'(?:[^'\\\r\n]|\\['\\nrt])*'")
+_PATCH_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.IGNORECASE | re.DOTALL)
+_SPACE = re.compile(r"\s+|//[^\r\n\u2028\u2029]*")
+_REASON = re.compile(r"[ \t]*//([^\r\n\u2028\u2029]*)")
+_NUMBER = re.compile(r"-?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\w$.])")
+_ESCAPES = {"'": "'", '"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+_MAX_DEPTH = 64
 _JSON = json.JSONDecoder(object_pairs_hook=_json_mapping)
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -118,13 +124,132 @@ class LiteralUpdate:
     command: dict
 
 
-def _literal(text, pos):
-    if match := _SINGLE.match(text, pos):
-        return literal_eval(match[0]), match.end()
-    try:
-        return _JSON.raw_decode(text, pos)
-    except (ValueError, RecursionError) as exc:
-        raise MvuDataError("MVU arguments must be literals") from exc
+def _error(text: str, pos: int, reason: str) -> MvuDataError:
+    line, start = 1, 0
+    for newline in re.finditer(r"\r\n?|[\n\u2028\u2029]", text[:pos]):
+        line += 1
+        start = newline.end()
+    return MvuDataError(f"{reason} at line {line}, column {pos - start + 1}")
+
+
+def _skip(text: str, pos: int) -> int:
+    while pos < len(text):
+        if match := _SPACE.match(text, pos):
+            pos = match.end()
+        elif text.startswith('/*', pos):
+            end = text.find('*/', pos + 2)
+            if end < 0:
+                raise _error(text, pos, 'Unclosed MVU block comment')
+            pos = end + 2
+        else:
+            break
+    return pos
+
+
+def _hex_escape(text: str, pos: int, size: int) -> int:
+    digits = text[pos:pos + size]
+    if len(digits) != size or not re.fullmatch('[0-9a-fA-F]+', digits):
+        raise _error(text, pos, 'Invalid MVU hexadecimal escape')
+    return int(digits, 16)
+
+
+def _string(text: str, pos: int) -> tuple[str, int]:
+    quote = text[pos]
+    parts: list[str] = []
+    pos += 1
+    while pos < len(text):
+        char = text[pos]
+        if char == quote:
+            return ''.join(parts), pos + 1
+        if char < ' ' or '\ud800' <= char <= '\udfff':
+            raise _error(text, pos, 'Invalid MVU string character')
+        pos += 1
+        if char != '\\':
+            parts.append(char)
+            continue
+        escape = text[pos:pos + 1]
+        if escape in _ESCAPES:
+            parts.append(_ESCAPES[escape])
+            pos += 1
+            continue
+        if escape not in ('x', 'u'):
+            raise _error(text, pos, 'Invalid MVU string escape')
+        size = 2 if escape == 'x' else 4
+        code = _hex_escape(text, pos + 1, size)
+        pos += size + 1
+        if 0xD800 <= code <= 0xDBFF and text.startswith('\\u', pos):
+            low = _hex_escape(text, pos + 2, 4)
+            if 0xDC00 <= low <= 0xDFFF:
+                code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00
+                pos += 6
+        if 0xD800 <= code <= 0xDFFF:
+            raise _error(text, pos - 6, 'Unpaired MVU surrogate')
+        parts.append(chr(code))
+    raise _error(text, pos, 'Unclosed MVU string')
+
+
+def _object_key(text: str, pos: int) -> tuple[str, int]:
+    if pos < len(text) and text[pos] in "'\"":
+        return _string(text, pos)
+    if pos == len(text) or not (text[pos].isidentifier() or text[pos] == '$'):
+        raise _error(text, pos, 'Expected an MVU object key')
+    start = pos
+    pos += 1
+    while pos < len(text) and (text[pos] in '$\u200c\u200d' or ('_' + text[pos]).isidentifier()):
+        pos += 1
+    return text[start:pos], pos
+
+
+def _literal(text: str, pos: int) -> tuple[JsonValue, int]:
+    def parse(index: int, depth: int) -> tuple[JsonValue, int]:
+        char = text[index:index + 1]
+        if char in ("'", '"'):
+            return _string(text, index)
+        if char in ('{', '['):
+            if depth >= _MAX_DEPTH:
+                raise _error(text, index, 'MVU literal nesting exceeds 64 levels')
+            close = '}' if char == '{' else ']'
+            pairs: list[tuple[str, JsonValue]] = []
+            items: list[JsonValue] = []
+            cursor = _skip(text, index + 1)
+            while not text.startswith(close, cursor):
+                if char == '{':
+                    key, cursor = _object_key(text, cursor)
+                    cursor = _skip(text, cursor)
+                    if not text.startswith(':', cursor):
+                        raise _error(text, cursor, "Expected ':' after MVU object key")
+                    value, cursor = parse(_skip(text, cursor + 1), depth + 1)
+                    pairs.append((key, value))
+                else:
+                    value, cursor = parse(cursor, depth + 1)
+                    items.append(value)
+                cursor = _skip(text, cursor)
+                if text.startswith(close, cursor):
+                    break
+                if not text.startswith(',', cursor):
+                    raise _error(text, cursor, f"Expected ',' or '{close}' in MVU literal")
+                cursor = _skip(text, cursor + 1)
+            if char == '[':
+                return items, cursor + 1
+            try:
+                return _json_mapping(pairs), cursor + 1
+            except MvuDataError as exc:
+                raise _error(text, index, 'Duplicate MVU object key') from exc
+        for word, constant in (('true', True), ('false', False), ('null', None)):
+            if text.startswith(word, index):
+                return constant, index + len(word)
+        if match := _NUMBER.match(text, index):
+            token = match[0]
+            try:
+                number = float(token) if any(c in token for c in '.eE') else int(token)
+            except ValueError as exc:
+                raise _error(text, index, 'Invalid MVU decimal number') from exc
+            if isinstance(number, float) and not isfinite(number):
+                raise _error(text, index, 'MVU numbers must be finite')
+            return number, match.end()
+        raise _error(text, index, 'Expected an MVU data literal')
+
+    return parse(pos, 0)
 
 
 def _path(path: str) -> list[str]:
@@ -180,35 +305,36 @@ def _json_updates(body: str) -> list[LiteralUpdate]:
 
 
 def read_update(body: str) -> list[LiteralUpdate]:
-    if body.lstrip().startswith('['):
+    pos = _skip(body, 0)
+    if body.startswith('[', pos):
         return _json_updates(body)
     result = []
-    pos = 0
     while pos < len(body):
-        skip = re.compile(r"(?:\s|//[^\n]*(?:\n|$))*").match(body, pos)
-        assert skip is not None
-        pos = skip.end()
-        if pos == len(body):
-            break
         match = _COMMAND.match(body, pos)
         if not match:
-            raise MvuDataError("Expected a list of literal MVU commands")
-        start, pos, op = pos, match.end(), match[1]
-        args, tokens = [], []
-        while True:
-            pos += len(body[pos:]) - len(body[pos:].lstrip())
+            raise _error(body, pos, 'Expected a literal MVU command')
+        start, pos, op = pos, _skip(body, match.end()), match[1]
+        args: list[JsonValue] = []
+        tokens: list[str] = []
+        while not body.startswith(')', pos):
+            if len(args) == 3:
+                raise _error(body, pos, 'Too many MVU command arguments')
             value, end = _literal(body, pos)
             args.append(value)
             tokens.append(body[pos:end])
-            pos = end + len(body[end:]) - len(body[end:].lstrip())
-            if len(args) > 3:
-                raise MvuDataError("Too many MVU command arguments")
-            if body[pos : pos + 1] != ",":
+            pos = _skip(body, end)
+            if not body.startswith(',', pos):
                 break
-            pos += 1
-        if body[pos : pos + 1] != ")" or not isinstance(args[0], str):
-            raise MvuDataError("Invalid MVU literal command")
-        path = _path(args.pop(0))
+            pos = _skip(body, pos + 1)
+        if not body.startswith(')', pos) or not args or not isinstance(args[0], str):
+            raise _error(body, pos, 'Invalid MVU literal command')
+        try:
+            path = _path(args[0])
+            args = args[1:]
+            for value in args:
+                check_value(value)
+        except MvuDataError as exc:
+            raise _error(body, start, str(exc)) from exc
         counts = {
             "set": (1, 2),
             "add": (1,),
@@ -218,13 +344,11 @@ def read_update(body: str) -> list[LiteralUpdate]:
             "unset": (0, 1),
         }
         if len(args) not in counts[op]:
-            raise MvuDataError("Invalid MVU command argument count")
-        for value in args:
-            check_value(value)
+            raise _error(body, pos, 'Invalid MVU command argument count')
         pos += 1
         if body[pos : pos + 1] == ";":
             pos += 1
-        comment = re.compile(r"[ \t]*//([^\n]*)").match(body, pos)
+        comment = _REASON.match(body, pos)
         command = {
             "type": op,
             "full_match": body[start:pos].strip(),
@@ -232,10 +356,9 @@ def read_update(body: str) -> list[LiteralUpdate]:
             "reason": comment[1].strip() if comment else "",
         }
         result.append(LiteralUpdate(op, path, args, command))
-        if comment:
-            pos = comment.end()
+        pos = _skip(body, comment.end() if comment else pos)
     if not result:
-        raise MvuDataError("MVU update block is empty")
+        raise _error(body, pos, 'MVU update block is empty')
     return result
 
 
@@ -325,12 +448,21 @@ def apply_literal_update(
                 "A command-parsed listener requires literal commands, not JSON Patch"
             )
         patch_text = patch[1] if patch else body
+        if patch and (fence := _PATCH_FENCE.fullmatch(patch_text)):
+            patch_text = fence[1]
         return apply_json_patch(values, patch_text, observe=observe, create=create, schema=schema)
     commands = read_update(body)
     tree = deepcopy(values)
+    indices = range(len(commands))
     if command_filter is not None:
-        tree, keep = command_filter(tree, [item.command for item in commands], text)
-        commands = [commands[i] for i in keep]
-    for item in commands:
-        tree = _apply(tree, item, observe, schema)
+        tree, indices = command_filter(tree, [item.command for item in commands], text)
+    for index in indices:
+        item = commands[index]
+        try:
+            tree = _apply(tree, item, observe, schema)
+        except MvuDataError as exc:
+            path = item.path
+            if item.op in ('assign', 'insert') and len(item.args) == 2 and isinstance(item.args[0], (str, int)):
+                path = [*path, str(item.args[0])]
+            raise operation_error(exc, tree, index + 1, item.op, path) from exc
     return validate_updated_values(tree)

@@ -13,8 +13,8 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from kohakuterrarium.builtins.tools.app.documents import AppDocumentStore, app_spec
-from kohakuterrarium.builtins.tools.app.hosts import parse_allowed_hosts
+from kohakuterrarium.builtins.tools.canvas.hosts import parse_allowed_hosts
+from kohakuterrarium.builtins.tools.canvas.page import page_spec
 from kohakuterrarium.errors import RendererUnavailable
 from kohakuterrarium.modules.output.event import OutputEvent
 from kohakuterrarium.modules.output.widgets.service import WidgetHandle
@@ -25,7 +25,7 @@ from pydantic import JsonValue
 from .card_state import FieldUpdate, Value
 from .mvu import check_value
 from .mvu_legacy import parse_mvu_path
-from .mvu_session import call_mvu
+from .mvu_session import call_mvu, current_answer
 from .rp_engine import display_fragments, display_rules
 from .tavern_state import TavernSession, effective_tavern_state_fields
 
@@ -264,15 +264,16 @@ def app_available(binding: PluginContext) -> bool:
 
 async def open_tavern_app(plugin: RoleplayPlugin, binding: PluginContext, html: str, title: str,
                           surface: Literal['chat', 'canvas'], data: dict | None) -> str | None:
-    documents = AppDocumentStore()
     store = binding.session_store
-    doc = documents.put(html, store, data)
-    spec = app_spec(doc, _HOSTS if data is not None else ())
+    artifact = ''
+    if store is not None:
+        artifact = f'roleplay/{uuid4().hex}.html'
+        await asyncio.to_thread(store.write_artifact, artifact, html.encode('utf-8'))
+    spec = page_spec(html, store, artifact, data, _HOSTS if data is not None else ())
     try:
         handle = await binding.widgets.open('kt.app', spec, title=title, surface=surface, fallback=title, routing='drop')
     except RendererUnavailable:
         return None
-    documents.bind(handle.id, doc, store)
     if plugin._runtime_active and plugin.binding is binding:
         if surface == 'chat':
             plugin.stop_status_listener()
@@ -301,11 +302,12 @@ async def emit_chat_status(plugin: RoleplayPlugin, binding: PluginContext, play:
         names = {'char': play.card.name, 'user': play.player.name}
         epoch = plugin._prompt_epoch
         controller = binding.controller
-        message = controller._completed_assistant_message if controller else None
+        if controller is None or controller.answer is None or binding.host_agent is None:
+            return
+        message, running = controller.answer, binding.host_agent.running_turn
         html = await asyncio.to_thread(lambda: status_document(display_fragments(reply, rules, names)))
         if (not plugin._runtime_active or plugin._prompt_epoch is not epoch or plugin.binding is not binding
-                or binding.controller is not controller or controller is None or controller._interrupted
-                or controller._completed_assistant_message is not message):
+                or binding.controller is not controller or not current_answer(binding, controller, message, running)):
             return
         record = plugin._record()
         if record is None:

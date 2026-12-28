@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from kohakuterrarium.core.tools.output import artifact_served_url
-from kohakuterrarium.llm.message import ImagePart, Message, TextPart
+from kohakuterrarium.llm.message import ImagePart
 from kohakuterrarium.modules.output.event import OutputEvent
 
 from .charx import CardMedia, read_charx_image
@@ -29,10 +29,7 @@ def save_scene_image(directory: Path, card_id: str, scene: CardMedia, store) -> 
     return ImagePart(artifact_served_url(store, filename, path), source_type=SCENE_SOURCE, source_name=scene.name)
 
 
-def attach_scene_image(message: Message, image: ImagePart) -> OutputEvent:
-    body = message.content
-    parts = [TextPart(body)] if isinstance(body, str) else list(body or ())
-    message.content = [*parts, image]
+def scene_image_event(image: ImagePart) -> OutputEvent:
     # Stock Studio consumes the display event live; canonical message parts
     # retain the image for history replay and conversation snapshots.
     return OutputEvent(type="assistant_image", payload={"url": image.url, "detail": image.detail,

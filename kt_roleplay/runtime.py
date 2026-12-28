@@ -10,7 +10,6 @@ from typing import Literal
 from uuid import uuid4
 
 from kohakuterrarium.builtins.plugins.ui_declarative.plugin import attached_renderers
-from kohakuterrarium.core.events import TriggerEvent
 from kohakuterrarium.llm.message import ImagePart
 from kohakuterrarium.modules.plugin.base import (
     BasePlugin,
@@ -24,7 +23,7 @@ from kohakuterrarium.terrarium.tools.context import (
     resolve_group_context,
     resolve_group_target,
 )
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, RootModel
 
 from . import runtime_actions, runtime_prompt, runtime_views
 from .card_state import FieldUpdate
@@ -119,7 +118,7 @@ class RoleplayPlugin(BasePlugin):
     def __init__(self, **options: object) -> None:
         super().__init__()
         mode = options.get("mode", "persona")
-        self.mode = TypeAdapter(Literal["persona", "tavern", "novel", "npc"]).validate_python(mode)
+        self.mode = RootModel[Literal["persona", "tavern", "novel", "npc"]].model_validate(mode).root
         self.novel = NovelBinding(self.mode == "npc") if self.mode in ("novel", "npc") else None
         self._active_binding: PluginContext | None = None
         self._dormant_binding: PluginContext | None = None
@@ -130,6 +129,7 @@ class RoleplayPlugin(BasePlugin):
         self._web_panel_scope = ''
         self.report_watch = None
         self.can_open_scene = False
+        self._director_slip_id = ''
         self._scene_feedback: tuple[str, str] | None = None
         self._committed_prose: str | None = None
         self._committed_choices: ChoicePrompt | None = None
@@ -300,7 +300,7 @@ class RoleplayPlugin(BasePlugin):
 
     def _owns_rewrite_turn(self, root) -> bool:
         return not self._queued_rewrite_id or any((item.event.context or {}).get('pending_id') == self._queued_rewrite_id
-                   for item in (getattr(root, '_active_event_run', None) or ()))
+                   for item in (root.running_turn.run if root.running_turn is not None else ()))
 
     def _watch_queued_rewrite(self) -> None:
         cancel = self._cancel_rewrite
@@ -377,99 +377,45 @@ class RoleplayPlugin(BasePlugin):
         self._web_panel_scope = uuid4().hex if self.mode == 'tavern' else ''
         agent = context.host_agent
         self._install_request_guard(context)
+        self._upgrade_saved_script_clock(before_current=False)
         if self.mode not in ("novel", "npc") or agent is None:
             return
-        original = agent._collect_and_push_feedback
+        original = agent._may_not_ask
 
-        async def finish_feedback(controller, handles, handle_order, native_tool_call_ids, native_mode) -> bool:
-            # KT 2.2.2 appends native results before draining input and queuing
-            # feedback. Keep that settlement; defer queued player turns only
-            # when a successful scene tool ends the model continuation.
-            if not self._runtime_active or self.binding is not context or context.controller is not controller:
+        async def finish_feedback(turn) -> bool:
+            # KT consumes both fields while notifying plugins before the next request.
+            ended, outside = tuple(agent._ended_calls), agent._outside_input
+            if await original(turn):
+                return True
+            if (not self._runtime_active or self.binding is not context or agent.running_turn is not turn
+                    or agent._may_not_ask is not finish_feedback):
                 return False
-            if agent._collect_and_push_feedback is not finish_feedback:
-                return await original(controller, handles, handle_order, native_tool_call_ids, native_mode)
-            drain, push = agent._drain_mid_turn_pending_inputs, controller.push_event
-            owner = current_task()
-            settled = False
-            withheld: TriggerEvent | None = None
-
-            async def drain_input(active_controller) -> int:
-                nonlocal settled
-                marker = self._scene_feedback
-                if self._committed_prose is not None:
-                    marker = ("rp_commit_scene", self._committed_prose)
-                if (agent._collect_and_push_feedback is finish_feedback
-                        and current_task() is owner and active_controller is context.controller and marker is not None and handles
-                        and (not native_mode or self._has_tool_result(controller.conversation.get_messages(), native_tool_call_ids.values(), *marker))):
-                    settled = True
-                    return 0
-                return await drain(active_controller)
-
-            async def push_feedback(event: TriggerEvent) -> None:
-                nonlocal withheld
-                if (agent._collect_and_push_feedback is finish_feedback
-                        and current_task() is owner and settled and event.type == "tool_complete"):
-                    withheld = event
-                else:
-                    await push(event)
-
-            agent._drain_mid_turn_pending_inputs = drain_input
-            controller.push_event = push_feedback
-            try:
-                again = await original(controller, handles, handle_order, native_tool_call_ids, native_mode)
-            finally:
-                if agent._drain_mid_turn_pending_inputs is drain_input:
-                    agent._drain_mid_turn_pending_inputs = drain
-                if controller.push_event is push_feedback:
-                    controller.push_event = push
-            if not self._runtime_active or self.binding is not context or context.controller is not controller:
+            marker, self._scene_feedback = self._scene_feedback, None
+            prose, choices, image = self._committed_prose, self._committed_choices, self._committed_image
+            if prose is not None:
+                marker = ('rp_commit_scene', prose)
+            if marker is None:
                 return False
-            if agent._collect_and_push_feedback is not finish_feedback:
-                if withheld is not None:
-                    await push(withheld)
-                return again
-            self._scene_feedback = None
-            if not withheld:
-                return again
-            if self._committed_prose is not None:
-                choices = self._committed_choices
-                chat_text = self._committed_prose
-                settings = self.novel.settings(self.binding)
-                if choices and effective_story_choices(settings.enableStoryChoices, settings.presentationStyle) and "kt_roleplay.choices" in attached_renderers(agent):
-                    chat_text += "\n\n" + format_choice_fence(choices)
-                await runtime_actions.publish_assistant(self, controller, chat_text, image=self._committed_image)
-                if not self._runtime_active or self.binding is not context or context.controller is not controller:
-                    return False
-                self._committed_prose = None
-                self._committed_choices = None
-                self._committed_image = None
-            return False
+            self._committed_prose = self._committed_choices = self._committed_image = None
+            if prose is not None and self.novel is not None:
+                settings = self.novel.settings(context)
+                if choices and effective_story_choices(settings.enableStoryChoices, settings.presentationStyle) and 'kt_roleplay.choices' in attached_renderers(agent):
+                    prose += '\n\n' + format_choice_fence(choices)
+                await runtime_actions.publish_assistant(self, context.controller, prose, image=image)
+            return (len(ended) == 1 and ended[0].kind == 'tool' and ended[0].name == marker[0]
+                    and ended[0].ran and ended[0].success and not outside and not agent._outside_input
+                    and not agent.has_pending_mid_turn_inputs and not agent.loop.calls)
 
         def restore() -> None:
-            if agent._collect_and_push_feedback is finish_feedback:
-                agent._collect_and_push_feedback = original
+            if agent._may_not_ask is finish_feedback:
+                agent._may_not_ask = original
 
-        agent._collect_and_push_feedback = finish_feedback
+        agent._may_not_ask = finish_feedback
         self._restore_feedback = restore
 
     def mark_scene_feedback(self, tool_name: str, output: str) -> None:
         self.require_runtime()
         self._scene_feedback = (tool_name, output)
-
-    @staticmethod
-    def _has_tool_result(messages, current_ids, tool_name: str, expected_output: str) -> bool:
-        """Match the native result to the current assistant tool announcement."""
-        result_ids = set()
-        for message in reversed(messages):
-            if message.role == "assistant":
-                return any(
-                    call["id"] in result_ids and call["function"]["name"] == tool_name
-                    for call in message.tool_calls or ()
-                )
-            if message.role == "tool" and message.tool_call_id in current_ids and message.get_text_content() == expected_output:
-                result_ids.add(message.tool_call_id)
-        return False
 
     async def on_event(self, event) -> None:
         if not self._runtime_active:
@@ -482,18 +428,11 @@ class RoleplayPlugin(BasePlugin):
             # The host journals a fresh turn before this hook. Migrate old receipts
             # through its predecessor, not through the new input being processed.
             self._upgrade_saved_script_clock(before_current=True)
-        if ((self.mode == "novel" and event.type in ("user_input", "roleplay_opening", "roleplay_resume"))
-                or (self.mode == "npc" and event.type == "channel_message")):
-            self._scene_feedback = None
         if self.mode == "novel" and event.type == "user_input" and self.binding and self.binding.session_store is not None:
             self._reconcile_rewrite()
             self.can_open_scene = self.story().pending is None
             if self.can_open_scene and active_revision(self.binding) is None:
                 self.binding.set_state(PLAYER_INPUT, runtime_prompt.message_text({"content": event.content}))
-            # Never apply an interrupted continuation to a new player turn.
-            self._committed_prose = None
-            self._committed_choices = None
-            self._committed_image = None
         if self.mode == "npc" and event.type == "channel_message" and self.binding is not None and self.binding.host_agent is not None:
             raw = event.context.get("raw_content")
             if event.context.get("channel") == self.binding.agent_name and isinstance(raw, str):
@@ -548,7 +487,10 @@ class RoleplayPlugin(BasePlugin):
             channel.remove_on_send(callback)
             self.report_watch = None
 
-    def _upgrade_saved_script_clock(self, *, before_current: bool = False) -> None:
+    async def on_session_attach(self) -> None:
+        self._upgrade_saved_script_clock(before_current=False)
+
+    def _upgrade_saved_script_clock(self, *, before_current: bool) -> None:
         if self.mode != "tavern" or self.binding is None or self.binding.session_store is None:
             return
         record = self._record()
@@ -573,8 +515,9 @@ class RoleplayPlugin(BasePlugin):
         if not self._publishing_opening:
             self._opening_id = None
         self._web_panel_scope = ''
-        self._next_mvu_sibling = None
-        self._checked_mvu_provider = None
+        if self._director_slip_id and self._active_binding is not None:
+            self._active_binding.withdraw_slip(self._director_slip_id)
+        self._director_slip_id = ''
         self._mvu_inflight = None
         self._unwatch_reports()
         if self._restore_feedback is not None:
@@ -921,6 +864,9 @@ class RoleplayPlugin(BasePlugin):
         self._committed_image = image
         self.can_open_scene = False
         self.ui_emit("state", self.ui_state())
+        # A player message can promote the commit. Its published chapter is already its reply.
+        if context.job_id:
+            group.caller.agent._end_quietly(context.job_id)
 
     def _memory_task_done(self, task):
         self._memory_tasks.discard(task)
@@ -938,8 +884,34 @@ class RoleplayPlugin(BasePlugin):
         if self._owner_action.get():
             self._turn_prompt = None
 
+    def set_director_slip(self, text: str) -> None:
+        binding, _, _ = self.require_runtime()
+        if self._director_slip_id:
+            binding.withdraw_slip(self._director_slip_id)
+        self._director_slip_id = binding.add_slip(text, key='rp_director_note', in_summary=False) if text else ''
+
+    def _waiting_slip(self):
+        binding = self._active_binding
+        if self._director_slip_id and binding and binding.host_agent:
+            slip = binding.host_agent.waiting_slip(self.name, 'rp_director_note')
+            if slip and slip.id == self._director_slip_id:
+                return slip
+        return None
+
+    def _sync_director_slip(self) -> None:
+        if self._director_slip_id and self._waiting_slip() is None:
+            self._director_slip_id = ''
+            runtime_actions.emit_state(self)
+
+    async def on_turn_end(self, event, interrupted: bool) -> None:
+        # A folded input is not a new turn. Keep committed output until the request gate runs.
+        self._scene_feedback = None
+        self._committed_prose = self._committed_choices = self._committed_image = None
+        self._sync_director_slip()
+
     def ui_state(self) -> dict[str, object]:
-        return runtime_views.ui_state(self)
+        slip = self._waiting_slip()
+        return {**runtime_views.ui_state(self), 'director_slip': {'id': slip.id, 'text': slip.text} if slip else None}
 
     def _note_key(self, note: AuthorNote) -> tuple:
         scope = variant_id(self.binding) if self.mode == "novel" else self._web_panel_scope
@@ -982,6 +954,7 @@ class RoleplayPlugin(BasePlugin):
         return await runtime_actions.settle_tavern_reply(self, response)
 
     async def pre_llm_call(self, messages: list[dict], **kwargs: object) -> list[dict] | None:
+        self._sync_director_slip()
         if self.mode == 'persona':
             if not self._runtime_active:
                 return None

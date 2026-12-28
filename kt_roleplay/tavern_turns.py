@@ -36,9 +36,9 @@ def synthetic_input(text: str, metadata: dict | None) -> bool:
 
 
 def generation_trigger(binding: PluginContext) -> str:
-    agent = binding.host_agent
-    if any(item.event.type == 'user_input' and (item.event.context or {}).get('rerun')
-           for item in (getattr(agent, '_active_event_run', None) or ())):
+    turn = binding.host_agent.running_turn if binding.host_agent is not None else None
+    if turn is not None and any(item.event.type == 'user_input' and (item.event.context or {}).get('rerun')
+                                for item in turn.run):
         return 'swipe'
     history = binding.controller.conversation.get_messages() if binding.controller else ()
     player = next((m for m in reversed(history) if m.role == 'user' and not (m.metadata or {}).get('kind')), None)

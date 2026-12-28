@@ -7,8 +7,8 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from kohakuterrarium.core.conversation.continuation import selected_branch_view
 from kohakuterrarium.modules.plugin.base import PluginContext
+from kohakuterrarium.session.conversation.continuation import selected_branch_view
 from kohakuterrarium.session.history.replay import replay_conversation
 
 from .card_scripts import visible_script_buttons

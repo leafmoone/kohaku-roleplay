@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
-from kohakuterrarium.llm.base import fork_llm
 from kohakuterrarium.llm.message import SystemMessage, UserMessage
 from kohakuterrarium.terrarium.tools.context import (
     GroupToolError,
@@ -16,6 +15,7 @@ from pydantic import Field, ValidationError
 
 from .director_state import AuthorNote, ObjectiveItem
 from .memory_tables import MemoryTableStore
+from .mvu_session import fork_completion
 from .novel import (
     Chapter,
     CharacterSheet,
@@ -256,7 +256,7 @@ async def _suggest(host, chapter: Chapter, clean: str, request: SpanSuggestion) 
                 UserMessage(json.dumps(context, ensure_ascii=False))]
     binding = host.binding
     version = request.variantId or variant_id(binding)
-    response = await fork_llm(binding.host_agent.llm).chat_complete(messages)
+    response = await fork_completion(binding, binding.host_agent.llm, messages, 'roleplay_revision')
     story = host.story()
     _check_variant(host.binding, story, request)
     if (host.binding is not binding or story.pending is not None or active_revision(binding)
@@ -383,7 +383,8 @@ def reconcile_interrupted_rewrite(host) -> bool:
     run = active_revision(binding)
     if run is None or host._cancel_rewrite is not None or (run.mode == 'full_rerun' and host.story().pending is not None):
         return True
-    if any((item.event.context or {}).get('pending_id') == run.runId for item in (getattr(binding.host_agent, '_active_event_run', None) or ())):
+    turn = binding.host_agent.running_turn
+    if turn is not None and any((item.event.context or {}).get('pending_id') == run.runId for item in turn.run):
         return False
     origin = binding.get_state(ORIGIN)
     ledger = ledger_for(binding)
