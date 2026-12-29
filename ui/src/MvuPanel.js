@@ -271,13 +271,90 @@ export function flattenMvuGroups(tree, searchQuery, diffIndex) {
     .filter((g) => g.items.length > 0);
 }
 
+const settlementProps = {
+  settlementModel: String,
+  listSettlementModels: Function,
+  setSettlementModel: Function,
+};
+
+// Mounted only inside an expanded MVU or memory toolbar.
+export const SettlementModelSelect = {
+  name: "RoleplaySettlementModelSelect",
+  components: { ActionButton },
+  props: { ...settlementProps, disabled: Boolean },
+  setup(props) {
+    const t = useRoleplayText();
+    const models = ref([]);
+    const listedCurrent = ref("");
+    const busy = ref(false);
+    const error = ref("");
+    const current = computed(() =>
+      props.settlementModel === undefined ? listedCurrent.value : props.settlementModel || "",
+    );
+    const missing = computed(() => current.value && !models.value.some((m) => m.id === current.value));
+
+    async function load() {
+      if (busy.value) return;
+      busy.value = true;
+      error.value = "";
+      try {
+        const result = await props.listSettlementModels();
+        if (!Array.isArray(result?.models)) throw new Error(t("loadFailed"));
+        models.value = result.models;
+        listedCurrent.value = result.current || "";
+      } catch (err) {
+        error.value = t("settlementModelsFailed", { reason: err?.message || String(err) });
+      } finally {
+        busy.value = false;
+      }
+    }
+    onMounted(load);
+
+    async function change(event) {
+      const model = event.target.value;
+      // Only a confirmed state update may move the selection.
+      event.target.value = current.value;
+      if (busy.value || props.disabled || model === current.value) return;
+      busy.value = true;
+      error.value = "";
+      try {
+        await props.setSettlementModel({ model: model || null });
+      } catch (err) {
+        error.value = t("settlementSaveFailed", { reason: err?.message || String(err) });
+      } finally {
+        busy.value = false;
+      }
+    }
+    return { t, models, current, missing, busy, error, load, change };
+  },
+  template: `
+    <div class="ktrp-settlement" :aria-busy="busy">
+      <label class="ktrp-inline-actions">
+        <span class="ktrp-label">{{ t('settlementModelLabel') }}</span>
+        <select class="ktrp-select" data-testid="kt-rp-mvu-settlement-model"
+          :value="current" :disabled="disabled || busy" @change="change">
+          <option value="">{{ t('settlementFollowCurrent') }}</option>
+          <option v-if="missing" :value="current">{{ current }}</option>
+          <option v-for="item in models" :key="item.id" :value="item.id">{{ item.label || item.id }}</option>
+        </select>
+      </label>
+      <p class="ktrp-muted">{{ t('settlementModelHint') }}</p>
+      <div v-if="error" class="ktrp-banner ktrp-banner--error" role="alert" data-testid="kt-rp-settlement-error">
+        <span>{{ error }}</span>
+        <ActionButton size="sm" variant="ghost" :disabled="busy" @click="load">{{ t('refresh') }}</ActionButton>
+      </div>
+    </div>
+  `,
+};
+
 /**
  * Self-contained collapsible MVU variable manager for RoleplayDockPanel.
  */
 export const MvuPanel = {
   name: "RoleplayMvuPanel",
-  components: { ActionButton },
+  components: { ActionButton, SettlementModelSelect },
   props: {
+    ...settlementProps,
     mvu: { type: Object, required: true },
     saveSelection: { type: Function, required: true },
     fetchTree: { type: Function, default: null },
@@ -329,7 +406,12 @@ export const MvuPanel = {
     const canSave = computed(() => !props.disabled && !saving.value && options.value.some(({ id }) => checked.value.has(id) !== savedSelection.value.has(id)));
     const currentRevision = computed(() => (Number.isInteger(treeState.value.revision) ? treeState.value.revision : Number.isInteger(props.mvu?.revision) ? props.mvu.revision : 0));
     const settleMode = computed(() => ((treeState.value.settleMode || props.mvu?.settleMode) === "fork" ? "fork" : "inline"));
-    const forkSupported = computed(() => (typeof treeState.value.forkSupported === "boolean" ? treeState.value.forkSupported : Boolean(props.mvu?.forkSupported)));
+    const selectedModel = computed(() =>
+      props.settlementModel === undefined ? props.mvu?.settlementModel : props.settlementModel,
+    );
+    const forkSupported = computed(() =>
+      Boolean(props.mvu?.forkSupported ?? treeState.value.forkSupported),
+    );
     const historyCount = computed(() => {
       if (Number.isInteger(treeState.value.historyCount) && treeState.value.historyCount >= 0) return treeState.value.historyCount;
       return Number.isInteger(props.mvu?.historyCount) && props.mvu.historyCount >= 0 ? props.mvu.historyCount : 0;
@@ -575,7 +657,7 @@ export const MvuPanel = {
 
     return {
       t, expanded, activeTab, searchQuery, treeLoading, treeError, visibleGroups, totalVarCount,
-      effectiveLastDiff, effectiveLastAttempt, settleMode, forkSupported, historyCount,
+      effectiveLastDiff, effectiveLastAttempt, settleMode, selectedModel, forkSupported, historyCount,
       controlsLocked, canEditTree, canRetryFork, actionBusy, actionError, actionStatus,
       editingPathKey, editDraftValue, editDraftDesc, editDraftMax,
       options, checked, saving, feedback, canSave, setChecked, save, toggleExpanded,
@@ -632,6 +714,13 @@ export const MvuPanel = {
               {{ t('mvuSettleFork') }}
             </button>
           </div>
+          <SettlementModelSelect
+            v-if="listSettlementModels && setSettlementModel"
+            :settlement-model="selectedModel"
+            :list-settlement-models="listSettlementModels"
+            :set-settlement-model="setSettlementModel"
+            :disabled="disabled || actionBusy"
+          />
         </div>
 
         <p v-if="disabled" class="ktrp-muted" data-testid="kt-rp-mvu-busy-hint">{{ t('mvuBusyHint') }}</p>

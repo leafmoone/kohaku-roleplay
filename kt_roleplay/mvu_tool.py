@@ -3,9 +3,10 @@
 from typing import Protocol
 
 from kohakuterrarium.modules.tool.base import ToolResult
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .mvu import MvuChange, MvuDataError
+from .mvu_legacy import parse_mvu_path
 from .novel import SceneError
 from .tool_base import DirectTool
 
@@ -13,6 +14,24 @@ from .tool_base import DirectTool
 class MvuChanges(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     changes: list[MvuChange] = Field(min_length=1)
+
+    @field_validator('changes', mode='before')
+    @classmethod
+    def normalize(cls, changes: object) -> object:
+        if not isinstance(changes, list):
+            return changes
+        result = []
+        for item in changes:
+            if isinstance(item, dict):
+                item = {k: v for k, v in item.items() if k != 'reason'}
+                if isinstance(path := item.get('path'), str):
+                    if '/' in path and not path.startswith('/'):
+                        if any(ch in path for ch in '.[]'):
+                            raise ValueError('Ambiguous MVU path; use a path array or JSON Pointer')
+                        path = '/' + path
+                    item['path'] = parse_mvu_path(path)
+            result.append(item)
+        return result
 
 
 class MvuHost(Protocol):

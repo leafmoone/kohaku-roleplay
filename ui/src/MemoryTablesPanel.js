@@ -797,6 +797,7 @@ export const MemoryTablesPanel = {
               {{ t('memAutoFork') }}
             </button>
           </div>
+          <slot name="settlement" :disabled="disabled || actionBusy" />
         </div>
 
         <div v-if="autoMode === 'fork'" class="ktrp-sub-card ktrp-mem-interval-bar" data-testid="kt-rp-mem-interval-bar">

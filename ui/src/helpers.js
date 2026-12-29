@@ -157,12 +157,24 @@ export function collectGreetings(fields) {
  */
 export function parseChoiceFence(source) {
   if (typeof source !== "string" || !source.trim()) return null;
+  let parsed;
   try {
-    const parsed = JSON.parse(source);
-    return normalizeChoicesPayload(parsed);
-  } catch {
-    return null;
+    parsed = JSON.parse(source);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // Skip quoted strings so punctuation inside a choice stays byte-for-byte intact.
+    const cleaned = source.replace(/"(?:[^"\\]|\\.)*"|,\s*(?=[}\]])/g, (token) =>
+      token.startsWith(",") ? "" : token,
+    );
+    if (cleaned === source) return null;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (retryError) {
+      if (!(retryError instanceof SyntaxError)) throw retryError;
+      return null;
+    }
   }
+  return normalizeChoicesPayload(parsed);
 }
 
 /**

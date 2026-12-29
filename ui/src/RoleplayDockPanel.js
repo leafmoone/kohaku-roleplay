@@ -42,7 +42,7 @@ import { CharacterSheetView } from "./CharacterSheetView.js";
 import { DirectorControls } from "./DirectorControls.js";
 import { DockPersonaStyleBar } from "./DockPersonaStyleBar.js";
 import { MemoryTablesPanel, compareIsoTimestamps } from "./MemoryTablesPanel.js";
-import { MvuPanel } from "./MvuPanel.js";
+import { MvuPanel, SettlementModelSelect } from "./MvuPanel.js";
 import { NativePanels } from "./NativePanels.js";
 import { NovelReaderModalHost } from "./NovelReaderModalHost.js";
 import { PersonaDockPanel } from "./PersonaDockPanel.js";
@@ -85,6 +85,7 @@ export const RoleplayDockPanel = {
     DockPersonaStyleBar,
     MemoryTablesPanel,
     MvuPanel,
+    SettlementModelSelect,
     NativePanels,
     NovelReaderModalHost,
     PersonaDockPanel,
@@ -183,6 +184,9 @@ export const RoleplayDockPanel = {
     const greetingSwipeSeq = { value: 0 };
     const storyChoicesBusy = ref(false);
     const storyChoicesSeq = { value: 0 };
+    const antiRepetitionBusy = ref(false);
+    const antiRepetitionSeq = { value: 0 };
+    const settlementBusy = ref(false);
     const chatStatusWidgetBusy = ref(false);
     const chatStatusWidgetSeq = { value: 0 };
     const defaultStatusBusy = ref(false);
@@ -256,6 +260,7 @@ export const RoleplayDockPanel = {
       return `${current} / ${total}`;
     });
     const enableStoryChoices = computed(() => state.value?.enableStoryChoices !== false);
+    const antiRepetition = computed(() => state.value.antiRepetition === true);
     const enableChatStatusWidget = computed(
       () => state.value?.enableChatStatusWidget !== false,
     );
@@ -587,6 +592,9 @@ export const RoleplayDockPanel = {
       presetScopeKey,
       () => {
         presetScopeGen += 1;
+        settlementBusy.value = false;
+        antiRepetitionSeq.value += 1;
+        antiRepetitionBusy.value = false;
       },
       { flush: "sync" },
     );
@@ -787,6 +795,24 @@ export const RoleplayDockPanel = {
       }
       return res;
     };
+    const listSettlementModels = () => owner.call("list_settlement_models", {});
+    const setSettlementModel = async (payload) => {
+      if (settlementBusy.value) return;
+      const gen = presetScopeGen;
+      settlementBusy.value = true;
+      try {
+        return await callPresetAction("set_settlement_model", payload);
+      } finally {
+        if (gen === presetScopeGen) settlementBusy.value = false;
+      }
+    };
+    const settlementControls = computed(() => ({
+      settlementModel: state.value.settlementModel === undefined
+        ? state.value.mvu?.settlementModel
+        : state.value.settlementModel,
+      listSettlementModels,
+      setSettlementModel,
+    }));
     const refreshSessionState = async () => {
       const scopeSnap = presetScopeKey.value;
       const baseScopeSnap = baseScopeKey.value;
@@ -2057,6 +2083,16 @@ export const RoleplayDockPanel = {
       });
     }
 
+    async function toggleAntiRepetition() {
+      await runBooleanSettingToggle({
+        action: "set_anti_repetition",
+        enabled: !antiRepetition.value,
+        allowedModes: ["tavern", "novel"],
+        busyRef: antiRepetitionBusy,
+        seqCounter: antiRepetitionSeq,
+      });
+    }
+
     async function toggleChatStatusWidget() {
       await runBooleanSettingToggle({
         action: "set_chat_status_widget",
@@ -2360,6 +2396,11 @@ export const RoleplayDockPanel = {
       toggleDefaultStatusFields,
       storyChoicesBusy,
       toggleStoryChoices,
+      antiRepetition,
+      antiRepetitionBusy,
+      toggleAntiRepetition,
+      settlementControls,
+      settlementBusy,
       catalogPersonas,
       tavernSetupEffectiveDefaultPersona,
       onTavernSetupPlayerInput,
@@ -2573,6 +2614,17 @@ export const RoleplayDockPanel = {
                       ? t('storyChoicesStatusOn')
                       : t('storyChoicesStatusOff')
                 }}
+              </ActionButton>
+              <ActionButton
+                size="sm"
+                :variant="antiRepetition ? 'secondary' : 'ghost'"
+                :aria-pressed="String(antiRepetition)"
+                :disabled="busy || antiRepetitionBusy"
+                :title="t('antiRepetitionHint')"
+                data-testid="kt-rp-anti-repetition-toggle"
+                @click="toggleAntiRepetition"
+              >
+                {{ antiRepetition ? t('antiRepetitionOn') : t('antiRepetitionOff') }}
               </ActionButton>
               <ActionButton
                 v-if="sessionDisplayRegexCount > 0"
@@ -2798,9 +2850,13 @@ export const RoleplayDockPanel = {
               :retry-fork="retryMemoryFork"
               :archive-row="archiveMemoryRow"
               :on-library-mutated="loadCatalogWorldbooks"
-              :disabled="busy"
+              :disabled="busy || settlementBusy"
               :runtime-active="runtimeActive"
-            />
+            >
+              <template #settlement="{ disabled }">
+                <SettlementModelSelect v-bind="settlementControls" :disabled="disabled" />
+              </template>
+            </MemoryTablesPanel>
 
             <TelemetryPanel
               :key="'novel-tel:' + tavernScopeKey"
@@ -2861,6 +2917,17 @@ export const RoleplayDockPanel = {
                         ? t('storyChoicesStatusOn')
                         : t('storyChoicesStatusOff')
                   }}
+                </ActionButton>
+                <ActionButton
+                  size="sm"
+                  :variant="antiRepetition ? 'secondary' : 'ghost'"
+                  :aria-pressed="String(antiRepetition)"
+                  :disabled="busy || antiRepetitionBusy"
+                  :title="t('antiRepetitionHint')"
+                  data-testid="kt-rp-anti-repetition-toggle"
+                  @click="toggleAntiRepetition"
+                >
+                  {{ antiRepetition ? t('antiRepetitionOn') : t('antiRepetitionOff') }}
                 </ActionButton>
                 <ActionButton
                   size="sm"
@@ -3296,7 +3363,8 @@ export const RoleplayDockPanel = {
             :rollback-mvu="rollbackMvu"
             :set-mvu-settings="setMvuSettings"
             :retry-mvu-fork="retryMvuFork"
-            :disabled="busy"
+            v-bind="settlementControls"
+            :disabled="busy || settlementBusy"
             :runtime-active="runtimeActive"
           />
 
@@ -3337,9 +3405,13 @@ export const RoleplayDockPanel = {
             :retry-fork="retryMemoryFork"
             :archive-row="archiveMemoryRow"
             :on-library-mutated="loadCatalogWorldbooks"
-            :disabled="busy"
+            :disabled="busy || settlementBusy"
             :runtime-active="runtimeActive"
-          />
+          >
+            <template v-if="!state.mvu" #settlement="{ disabled }">
+              <SettlementModelSelect v-bind="settlementControls" :disabled="disabled" />
+            </template>
+          </MemoryTablesPanel>
 
           <TelemetryPanel
             :key="'tavern-tel:' + tavernScopeKey"

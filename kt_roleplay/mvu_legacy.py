@@ -30,7 +30,8 @@ from .mvu_patch import (
     node_at,
 )
 
-_BLOCK = re.compile(r"<UpdateVariable>\s*(.*?)\s*</UpdateVariable>\s*\Z", re.DOTALL)
+_BLOCK = re.compile(r"<UpdateVariable>\s*(.*?)\s*</UpdateVariable>\s*\Z", re.DOTALL | re.IGNORECASE)
+_UPDATE_TAG = re.compile(r'</?UpdateVariable>', re.IGNORECASE)
 _ANALYSIS = re.compile(r"\A\s*<Analysis>.*?</Analysis>\s*", re.DOTALL)
 _PATCH = re.compile(r"<JSONPatch>\s*(.*?)\s*</JSONPatch>\s*\Z", re.DOTALL)
 _PATH_SEGMENT = re.compile(r"([^.[\]]+)((?:\[(?:0|[1-9][0-9]*)\])*)")
@@ -45,57 +46,86 @@ _JSON = json.JSONDecoder(object_pairs_hook=_json_mapping)
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 
 
-def response_span(text: str) -> tuple[int, int] | None:
-    """Locate a top-level block, not a quote, indented example or Markdown fence."""
-    fence = ""
-    start = None
-    found = None
+def _response(text: str) -> tuple[tuple[int, int] | None, bool]:
+    """Recognize a single update, optionally wrapped in its own XML/text fence."""
+    if not _UPDATE_TAG.search(text):
+        return None, False
+    fence = ''
+    wrapper = start = found = None
     end = 0
     for raw in text.splitlines(keepends=True):
         offset, end = end, end + len(raw)
-        line = raw.rstrip("\r\n")
+        line = raw.rstrip('\r\n')
+        mark = _FENCE.fullmatch(line)
+        if fence and mark and mark[1].startswith(fence) and not mark[2].strip():
+            if wrapper is not None and found and found[0] == wrapper:
+                found = wrapper, end
+            fence, wrapper = '', None
+            continue
+        if start is None and mark and not fence:
+            fence = mark[1]
+            wrapper = offset if mark[2].strip().lower() in ('xml', 'txt', 'text') else None
+            continue
         if start is None:
-            match = _FENCE.fullmatch(line)
-            if fence:
-                if (
-                    match
-                    and match[1][0] == fence[0]
-                    and len(match[1]) >= len(fence)
-                    and not match[2].strip()
-                ):
-                    fence = ""
+            if fence and wrapper is None:
                 continue
-            if match:
-                fence = match[1]
+            if wrapper is not None and line.strip() and not line.lstrip().lower().startswith('<updatevariable>'):
+                wrapper = None
                 continue
-            if not re.match(r" {0,3}</?UpdateVariable\b", line):
+            if line.startswith(('    ', '\t')) or line.lstrip().startswith('>'):
                 continue
-            if found is not None or not line.lstrip().startswith("<UpdateVariable>"):
-                raise MvuDataError("Expected one complete top-level MVU update")
-            start = offset
-        if line.rstrip().endswith("</UpdateVariable>"):
-            found = (start, end)
-            start = None
+        for tag in _UPDATE_TAG.finditer(line):
+            if start is None and line[:tag.start()].count('`') % 2:
+                continue
+            if tag[0].startswith('</'):
+                if start is None:
+                    raise MvuDataError('Unmatched MVU closing tag')
+                trailing = line[tag.end():]
+                if strip_ui_markers(trailing).strip():
+                    raise MvuDataError('Unexpected text after MVU update')
+                found = start, end if not trailing.strip() else offset + tag.end()
+                start = None
+            else:
+                if start is not None or found is not None:
+                    raise MvuDataError('Expected one complete top-level MVU update')
+                start = wrapper if wrapper is not None else offset + tag.start()
     if start is not None:
-        raise MvuDataError("Unclosed MVU update block")
-    return found
+        return (start, len(text)), True
+    return found, False
+
+
+def truncated_span(text: str) -> tuple[int, int] | None:
+    span, truncated = _response(text)
+    return span if truncated else None
+
+
+def response_span(text: str) -> tuple[int, int] | None:
+    span, truncated = _response(text)
+    if truncated:
+        raise MvuDataError('Unclosed MVU update block')
+    return span
 
 
 def response_block(text: str) -> str | None:
     span = response_span(text)
-    return text[span[0] : span[1]].strip() if span else None
+    if not span:
+        return None
+    block = text[span[0]:span[1]]
+    return block[block.index('<'):block.rindex('>') + 1]
 
 
 # Self-closing UI markers (e.g. <StatusPlaceHolderImpl/>) that cards leave after an
 # MVU block; they trigger a status widget and must not reach the chat as literal text.
 _UI_MARKER_TAIL = re.compile(
-    r"(?:<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?=\s*/>))[\w-]+\s*/>\s*)+\Z",
+    r"(?:<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?=\s*/>))[\w-]+\s*/>\s*"
+    r"|<(?P<marker>[\w-]*placeholder[\w-]*)\s*>\s*</(?P=marker)>\s*"
+    r"|(?:^|\n)[ \t]*<[\w-]*placeholder[\w-]*\s*>\s*)+\Z",
     re.IGNORECASE,
 )
 
 
 def strip_ui_markers(text: str) -> str:
-    """Drop trailing self-closing UI markers from displayed text."""
+    """Drop trailing self-closing and empty placeholder markers, not ordinary HTML."""
     match = _UI_MARKER_TAIL.search(text)
     return text[:match.start()].rstrip() if match else text
 

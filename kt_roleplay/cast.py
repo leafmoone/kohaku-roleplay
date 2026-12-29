@@ -85,6 +85,8 @@ class NovelSettings(BaseModel):
     style: Narrator | None = None
     includeCardLore: bool = False
     enableStoryChoices: bool = True
+    settlementModel: str | None = None
+    antiRepetition: bool = False
     apply_display_regex: bool = True
     display_regex_rules: list[PromptRegexRule] = Field(default_factory=list)
     initialActors: list[str] = Field(default_factory=list)

@@ -17,6 +17,7 @@ from kohakuterrarium.core.conversation.elide import (
 from kohakuterrarium.llm.message import UserMessage
 from kohakuterrarium.modules.plugin.base import PluginBlockError, PluginContext
 
+from .anti_repetition import cooldown
 from .card_state import StateField, model_fields
 from .director_state import AuthorNote, director_tail
 from .isolation import without_mcp_section
@@ -274,6 +275,7 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
     )
     world_depth = []
     recent = None
+    cooling: list[str] = []
     trace = LoreTrace()
     record = plugin._record()
     play = TavernSession.model_validate(record) if plugin.mode == 'tavern' and record is not None else None
@@ -321,6 +323,17 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
             card_display_rules = settings.display_regex_rules
             display_enabled = settings.apply_display_regex
             shelves = plugin.novel.worldbooks(plugin.binding)
+            if settings.antiRepetition:
+                members = plugin.novel.members(plugin.binding)
+                refs = [ref for ref in (settings.narrator, settings.style) if ref]
+                cooling = cooldown(
+                    (chapter.prose for chapter in reversed(story_chapters(story))),
+                    [player_name, char_name, *(m.actor for m in members), *(m.card.name for m in members)],
+                    (key for shelf in shelves for entry in shelf.book.entries for key in (*entry.keys, *entry.secondary_keys)),
+                    {},
+                    [*(f'{ref.personality}\n{ref.voice_examples}' for ref in refs),
+                     *(f'{m.card.personality}\n{m.card.mes_example}' for m in members)],
+                )
             timed = [
                 row.id for row in shelves if any(e.sticky_messages or e.cooldown_messages for e in row.book.entries)
             ]
@@ -369,6 +382,14 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         if play.worldbook is not None:
             sources["worldbook"] = play.worldbook
         books = list(sources.values())
+        if play.antiRepetition:
+            cooling = cooldown(
+                (message_text(m) for m in reversed(messages) if m.get('role') == 'assistant' and not m.get('tool_calls')),
+                [player_name, char_name, *(guest.name for guest in play.guests)],
+                (key for book in books for entry in book.entries for key in (*entry.keys, *entry.secondary_keys)),
+                play.mvu.values if play.mvu else {},
+                (f'{card.personality}\n{card.mes_example}' for card in (play.card, *play.guests)),
+            )
         timers = {
             kind
             for kind, book in sources.items()
@@ -452,6 +473,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         else:
             protocols['memoryFork'] = 'Story memory is settled independently; do not edit it during narration.'
     tail += segments['objectivesAndDirector'] + segments['memoryTables']
+    if cooling:
+        tail += '\n本轮旁白换种表达，避免复用：' + '、'.join(cooling) + '。'
     macro_context = MacroContext({'char': char_name, 'user': player_name, **macro_fields, **macro_history},
                                  play.mvu.values if play and play.mvu else {},
                                  {f.key: play.values.get(f.key, f.initial) for f in fields} if play else {})
@@ -502,6 +525,8 @@ async def story_request(plugin: RoleplayPlugin, messages: list[dict]) -> list[di
         plugin.mode, compiled.static_key, plugin._previous_head, compiled.history, trace, mvu_summary(play), segments, message_text,
         preset_info=preset_info, isolation=plugin._isolation, capabilities=caps.model_dump(), compiled=compiled
     )
+    if cooling:
+        plugin._prompt_telemetry['antiRepetitionCooldown'] = cooling
     plugin._prompt_telemetry['system'] = system_usage(messages, compiled, protocol, list(protocols), message_text)
     plugin._prompt_telemetry.update({**regex_counts(preset.regexRules if preset else []),
         'applyDisplayRegex': display_enabled,

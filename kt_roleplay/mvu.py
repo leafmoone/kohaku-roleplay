@@ -2,8 +2,9 @@
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
+from difflib import get_close_matches
 from itertools import islice
 from math import isfinite
 from typing import Literal, NotRequired, Self, TypeGuard
@@ -36,6 +37,16 @@ def _schema_path(parts: list[str]) -> str:
     return ''.join('/' + part.replace('~', '~0').replace('/', '~1') for part in parts)
 
 
+def variable_paths(tree: JsonValue) -> Iterator[str]:
+    """Enumerate existing JSON pointers, including object and array targets."""
+    if isinstance(tree, (dict, list)):
+        for key, value in (tree.items() if isinstance(tree, dict) else enumerate(tree)):
+            pointer = _schema_path([str(key)])
+            yield pointer
+            for suffix in variable_paths(value):
+                yield pointer + suffix
+
+
 def operation_error(exc: MvuDataError, tree: JsonValue, number: int, op: str, path: list[str]) -> MvuDataError:
     """Keep sibling names out of the public receipt; only the repair request needs them."""
     pointer = _schema_path(path) or '/'
@@ -62,6 +73,10 @@ def operation_error(exc: MvuDataError, tree: JsonValue, number: int, op: str, pa
         context = f'parent type: {type(parent).__name__}'
     message = str(exc)
     error = MvuDataError(message if pointer in message else f'{message}: {pointer}')
+    if (isinstance(parent, dict) and segment not in parent) or 'unknown' in message.lower():
+        nearby = get_close_matches(pointer, variable_paths(tree), n=3, cutoff=0.35)
+        if nearby:
+            context += '; closest existing paths: ' + json.dumps(nearby, ensure_ascii=False)
     error.repair_detail = f'#{number} {op} {pointer}: {message}; failed segment {segment!r}; {context}'
     return error
 

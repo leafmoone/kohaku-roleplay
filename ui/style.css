@@ -902,6 +902,20 @@
   gap: 0.4rem;
 }
 
+.ktrp-settlement {
+  flex: 1 0 100%;
+  min-width: 0;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.ktrp-settlement .ktrp-select {
+  flex: 1 1 9rem;
+  min-width: 0;
+  padding: 0.25rem 0.4rem;
+  font-size: var(--kt-fs-xs, 0.8125rem);
+}
+
 .ktrp-mvu-segmented {
   display: inline-flex;
   align-items: center;

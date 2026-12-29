@@ -141,6 +141,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             view['canContinueChapter'] = can_continue_chapter(plugin, story)
             view.update(controls_view(plugin, story))
             settings = plugin.novel.settings(plugin.binding)
+            view.update(settlementModel=settings.settlementModel, antiRepetition=settings.antiRepetition)
             preset, _ = plugin.novel.preset_state(plugin.binding)
             rules = display_rules(settings.display_regex_rules, preset)
             view.update(applyDisplayRegex=settings.apply_display_regex, displayRegexCount=len(rules))
@@ -157,13 +158,13 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
                             chapter['displayProse'] = display
         elif plugin.mode == 'novel':
             view.update(canContinueChapter=False, branchOverview=[], preset=None, presetRevision=0, applyDisplayRegex=True, displayRegexCount=0,
-                        presentationStyle='interactive', playerPersonaId=None)
+                        presentationStyle='interactive', playerPersonaId=None, settlementModel=None, antiRepetition=False)
         return view
     record = plugin._record()
     if record is None:
         return {"mode": plugin.mode, "active": False, **({'preset': None, 'presetRevision': 0,
             'applyDisplayRegex': True, 'displayRegexCount': 0, 'displayPreview': None,
-            'presentationStyle': 'interactive', 'playerPersonaId': None,
+            'presentationStyle': 'interactive', 'playerPersonaId': None, 'settlementModel': None, 'antiRepetition': False,
             'useDefaultStatusFields': True, 'usingDefaultStatusFields': False, 'defaultStatusFieldsEligible': False,
             'canContinue': False, 'canSwipe': False, 'guests': [], 'greetingCount': 0, 'canSwipeGreeting': False, 'enableChatStatusWidget': True} if plugin.mode == 'tavern' else {})}
     if plugin.mode == "persona":
@@ -174,6 +175,7 @@ def roleplay_view(plugin: RoleplayPlugin) -> dict[str, object]:
             "player": play.player.model_dump(), "greeting": play.greeting, "greetingIndex": play.greetingIndex,
             'playerPersonaId': play.personaId, 'presentationStyle': play.presentationStyle,
             'enableChatStatusWidget': play.enableChatStatusWidget,
+            'settlementModel': play.settlementModel, 'antiRepetition': play.antiRepetition,
             'useDefaultStatusFields': play.useDefaultStatusFields, 'usingDefaultStatusFields': bool(fields and not play.state_fields),
             'defaultStatusFieldsEligible': default_status_eligible(play),
             'guests': [guest.model_dump(include={'cardId', 'name', 'hasPortrait', 'entryContext', 'introduced'}) for guest in play.guests],

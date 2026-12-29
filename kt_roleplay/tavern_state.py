@@ -86,6 +86,8 @@ class TavernSession(Arguments):
     openingSent: bool = False
     openingId: str | None = None
     enableStoryChoices: bool = True
+    settlementModel: str | None = None
+    antiRepetition: bool = False
     enableChatStatusWidget: bool = True
     useDefaultStatusFields: bool = True
     apply_display_regex: bool = True

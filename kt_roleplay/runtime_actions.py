@@ -36,9 +36,16 @@ from .memory_fork import finish_tavern
 from .memory_tables_session import ACTIONS as MEMORY_ACTIONS
 from .memory_tables_session import call_memory
 from .mvu import public_options
-from .mvu_legacy import response_span, strip_ui_markers
-from .mvu_session import MVU_ACTIONS, call_mvu, current_answer
-from .novel import SceneError, StoryChoicesToggle
+from .mvu_legacy import response_span, strip_ui_markers, truncated_span
+from .mvu_session import (
+    MVU_ACTIONS,
+    call_mvu,
+    current_answer,
+    list_settlement_models,
+    settlement_model,
+    validate_settlement_model,
+)
+from .novel import SceneError, StoryChoicesToggle, format_choice_fence, split_choices
 from .novel_reader import READER_ACTIONS, call_reader
 from .panels import ChoicePanel
 from .paths import library_dir
@@ -98,6 +105,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(f"{__package__}.runtime")
+
+
+class SettlementSelection(Arguments):
+    model: str | None
 
 
 class Notes(Arguments):
@@ -329,9 +340,29 @@ async def ui_call(plugin: RoleplayPlugin, action: str, args: dict[str, object], 
         'get_memory_tables', 'get_mvu_tree', 'get_prompt_telemetry',
         'get_dice_receipt', 'roll_dice', 'set_author_note', 'upsert_objective', 'delete_objective',
         'set_header_pins', 'set_mvu_public', 'apply_persona', 'remove_persona',
+        'list_settlement_models', 'set_settlement_model', 'set_anti_repetition',
     }:
         raise OwnerArgumentError('Start this creature in KT before using this action')
     try:
+        if action == 'list_settlement_models':
+            Arguments.model_validate(args)
+            return {'models': await to_thread(list_settlement_models), 'current': settlement_model(plugin)}
+        if action in ('set_settlement_model', 'set_anti_repetition'):
+            if plugin.mode not in ('tavern', 'novel') or not binding or binding.session_store is None:
+                raise OwnerArgumentError('Start a persistent tavern or novel before changing settings')
+            if action == 'set_settlement_model':
+                model = SettlementSelection.model_validate(args).model
+                update = {'settlementModel': await to_thread(validate_settlement_model, model)}
+            else:
+                update = {'antiRepetition': StoryChoicesToggle.model_validate(args).enabled}
+            if plugin.binding is not binding or (saved := plugin._record()) is None:
+                raise OwnerArgumentError('Session changed or has not started; reload and retry')
+            if plugin.mode == 'novel' and plugin.novel:
+                settings = plugin.novel.settings(binding).model_copy(update=update)
+                binding.set_state('novelSettings', settings.model_dump())
+            else:
+                plugin._save({**saved, **update})
+            return emit_state(plugin)
         if action in ('set_director_slip', 'clear_director_slip'):
             if plugin.mode not in ('tavern', 'novel') or binding is None or binding.host_agent is None:
                 raise OwnerArgumentError('Director slips require a live tavern or novel director')
@@ -848,7 +879,7 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
         settled = ((plugin._record() or {}).get('mvu') or {}).get('settled_turn')
         if settled is not None and settled == plugin._script_turn_index():
             try:
-                span = response_span(response)
+                span = truncated_span(response) or response_span(response)
             except ValueError:
                 span = None
             if span:
@@ -868,6 +899,12 @@ async def settle_tavern_reply(plugin: RoleplayPlugin, response: str) -> str | No
         if cleaned and cleaned != response:
             rewritten = cleaned
     visible = rewritten if rewritten and isinstance(message.content, str) else response
+    if record.get('enableStoryChoices', True) and '```' in visible and isinstance(message.content, str):
+        prose, choices = split_choices(visible)
+        if choices is not None:
+            canonical = '\n\n'.join(filter(None, (prose, format_choice_fence(choices))))
+            if visible != canonical:
+                visible = rewritten = canonical
     if record.get('scene_media_rules'):
         image = await tavern_scene_image(plugin, None)
         if image is not None and current() and controller.answer is not None:

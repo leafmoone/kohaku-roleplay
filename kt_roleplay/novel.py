@@ -15,7 +15,11 @@ Key = Annotated[str, Field(min_length=1)]
 Visibility = Literal["public", "private"]
 PlayerMode = Literal["protagonist", "director"]
 PLAYER = "__player__"
-CHOICE_FENCE = re.compile(r"(?:^|\n)```kt_roleplay\.choices[^\S\n]*\n((?:(?!\n```).)*)\n```[^\S\n]*\s*\Z", re.DOTALL)
+CHOICE_FENCE = re.compile(
+    r"^ {0,3}```(?:kt_roleplay\.choices|json|choices)[ \t]*\r?\n(.*?)\r?\n {0,3}```(?!`)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+_JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])')
 CHOICE_SHAPE = '{"prompt":"…","options":[{"text":"…","tag":"…","label":"…","summary":"…"}]}'
 CHOICE_DIRECTIONS = (
     'Give exactly 6 distinct options in order: 1–4 advance the plot in different ways, 5 takes a bold risk, '
@@ -214,15 +218,23 @@ def normalize_choices(raw: object) -> ChoicePrompt | None:
 
 
 def split_choices(prose: str) -> tuple[str, ChoicePrompt | None]:
-    match = CHOICE_FENCE.search(prose)
-    if match is None:
-        return prose, None
-    clean = prose[:match.start()].rstrip()
-    try:
-        raw = json.loads(match[1])
-    except (ValueError, RecursionError):
-        return clean, None
-    return clean, normalize_choices(raw)
+    for match in CHOICE_FENCE.finditer(prose):
+        tail = prose[match.end():].strip()
+        if len(tail) > 120 or '```' in tail:
+            continue
+        try:
+            try:
+                raw = json.loads(match[1])
+            except json.JSONDecodeError:
+                # Only drop trailing commas outside quoted JSON strings.
+                raw = json.loads(_JSON_TOKENS.sub(lambda m: '' if m[0] == ',' else m[0], match[1]))
+            choices = normalize_choices(raw)
+        except (ValueError, RecursionError):
+            continue
+        if choices is not None:
+            clean = prose[:match.start()].rstrip()
+            return '\n\n'.join(part for part in (clean, tail) if part), choices
+    return prose, None
 
 
 def format_choice_fence(choices: ChoicePrompt) -> str:
